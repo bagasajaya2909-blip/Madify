@@ -40,6 +40,83 @@ pub fn trim_process() {
     }
 }
 
+fn trim_pid(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let _ = EmptyWorkingSet(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Tentukan apakah proses renderer dengan daftar host frame ini aman dipangkas working set-nya.
+/// Proses yang memuat frame pada host terlindungi (tab aktif, Split View, audio, PiP, baru dipakai) dilewati.
+pub(crate) fn should_trim_renderer(frame_hosts: &[String], protected_hosts: &[String]) -> bool {
+    !frame_hosts.iter().any(|h| protected_hosts.iter().any(|p| p == h))
+}
+
+/// Pangkas working set proses renderer WebView2 yang sedang menganggur tanpa melepas atau memuat ulang tab.
+/// Proses yang memuat frame milik `protected_hosts` atau ekstensi (`chrome-extension://`) tidak disentuh.
+pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
+    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+        return;
+    };
+    let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, list| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list else {
+            return Ok(());
+        };
+        unsafe {
+            let mut n = 0u32;
+            if list.Count(&mut n).is_err() {
+                return Ok(());
+            }
+            for i in 0..n {
+                let Ok(ext) = list.GetValueAtIndex(i) else { continue };
+                let Ok(info) = ext.ProcessInfo() else { continue };
+                let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
+                    continue;
+                }
+                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || pid <= 0 {
+                    continue;
+                }
+                let mut hosts = Vec::new();
+                let mut has_ext = false;
+                if let Ok(frames) = ext.AssociatedFrameInfos() {
+                    if let Ok(iter) = frames.GetIterator() {
+                        let mut has = BOOL(0);
+                        while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                            if let Ok(frame) = iter.GetCurrent() {
+                                let src = read(|p| frame.Source(p));
+                                if src.starts_with("chrome-extension://") || src.starts_with("extension://") {
+                                    has_ext = true;
+                                    break;
+                                }
+                                let h = host_of(&src).to_ascii_lowercase();
+                                if !h.is_empty() {
+                                    hosts.push(h);
+                                }
+                            }
+                            let mut moved = BOOL(0);
+                            if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !has_ext && should_trim_renderer(&hosts, &protected_hosts) {
+                    trim_pid(pid as u32);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
+}
+
 /// Nomor tab untuk jendela kecil ekstensi, yang bukan tab.
 pub const POP_ID: u64 = u64::MAX;
 
@@ -1150,4 +1227,21 @@ pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
     }
     out[1..].sort_by_key(|x| std::cmp::Reverse(x.1));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_trim_renderer;
+
+    #[test]
+    fn pangkas_hanya_renderer_menganggur() {
+        let protected = vec!["www.youtube.com".to_string(), "gemini.google.com".to_string()];
+        // Renderer tab aktif atau berbagi proses dengan tab aktif tidak boleh dipangkas.
+        assert!(!should_trim_renderer(&["www.youtube.com".into()], &protected));
+        assert!(!should_trim_renderer(&["aistudio.google.com".into(), "gemini.google.com".into()], &protected));
+        // Renderer tab tidur dari situs lain aman dipangkas.
+        assert!(should_trim_renderer(&["aistudio.google.com".into()], &protected));
+        // Renderer cadangan tanpa frame aman dipangkas.
+        assert!(should_trim_renderer(&[], &protected));
+    }
 }

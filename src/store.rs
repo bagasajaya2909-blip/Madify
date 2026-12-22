@@ -56,7 +56,7 @@ impl Default for Settings {
             engine: 0,
             adblock: true,
             sleep_secs: 30,
-            discard_min: 15,
+            discard_min: 0,
             restore: true,
             bookmark_bar: true,
             wallpaper: "tema:0".into(),
@@ -441,5 +441,12 @@ mod tests {
         assert!(load::<Settings>(&d, "a.json").is_none());
         assert!(d.join("a.json.rusak").exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn default_tidak_melepas_tab() {
+        let s = Settings::default();
+        assert_eq!(s.discard_min, 0);
+        assert!(s.sleep_secs > 0);
     }
 }

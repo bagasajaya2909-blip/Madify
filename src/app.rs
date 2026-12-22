@@ -432,6 +432,9 @@ pub struct App {
     own_thumb: Option<(String, Surface)>,
     /// Memori sebelum dipadamkan, MB yang hemat (setelah diukur), waktu mulai.
     doused: Option<(u64, Option<u64>, Instant)>,
+    /// Terakhir kali working set renderer latar dipangkas, dan jadwal pangkas tertunda setelah TrySuspend.
+    last_trim: Option<Instant>,
+    trim_due: Option<Instant>,
     /// Tingkat lava Kawah Hidup, 0 sampai 4.
     lava: i32,
     /// Bar ditampilkan sementara di layar penuh karena kursor menyentuh tepi atas.
@@ -649,6 +652,8 @@ impl App {
             thumbs: vec![],
             own_thumb: None,
             doused: None,
+            last_trim: None,
+            trim_due: None,
             lava: 0,
             peek: false,
             timers: (false, false),
@@ -1673,6 +1678,9 @@ impl App {
                         }
                     }
                     engine::trim_process();
+                    self.trim_background_renderers(true);
+                    self.last_trim = Some(Instant::now());
+                    self.trim_due = None;
                 } else if !min && was_min {
                     if let Some(v) = &self.tabs[self.active].view {
                         v.set_low_memory(false);
@@ -1923,12 +1931,21 @@ impl App {
             }
             Ev::Douse => {
                 let mut n = 0;
-                for t in self.tabs.iter_mut().filter(|t| t.can_sleep()) {
-                    if let Some(v) = &mut t.view {
-                        v.suspend();
-                        n += 1;
+                for t in self.tabs.iter_mut() {
+                    if t.can_sleep() {
+                        if let Some(v) = &mut t.view {
+                            v.suspend();
+                            n += 1;
+                        }
+                    } else if t.pinned && !t.shown && !t.audio && !t.pip && !t.loading && t.downloads == 0 {
+                        if let Some(v) = &t.view {
+                            v.set_low_memory(true);
+                        }
                     }
                 }
+                engine::trim_process();
+                self.trim_background_renderers(false);
+                self.trim_due = Some(Instant::now() + Duration::from_secs(2));
                 self.doused = Some((self.mem_total(), if n == 0 { Some(0) } else { None }, Instant::now()));
             }
             Ev::Section(i) => {
@@ -2265,6 +2282,28 @@ impl App {
         }
     }
 
+    /// Pangkas working set proses renderer WebView2 yang sedang menganggur tanpa melepas atau memuat ulang tab.
+    fn trim_background_renderers(&self, minimized: bool) {
+        let Some(env) = &self.env else { return };
+        let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+        let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
+        let sleep = Duration::from_secs(self.set.sleep_secs);
+        let mut protected = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let Some(v) = &t.view else { continue };
+            let active_now = !minimized && is_visible_idx(i);
+            let busy = t.audio || t.pip || t.downloads > 0 || t.loading;
+            let warm = !minimized && !v.is_suspended() && t.seen.elapsed() < sleep;
+            if active_now || busy || warm {
+                let h = host_of(&t.url).to_ascii_lowercase();
+                if !h.is_empty() && !protected.contains(&h) {
+                    protected.push(h);
+                }
+            }
+        }
+        engine::trim_idle_renderers(env, protected);
+    }
+
     /// Penghemat memori: tidurkan tab yang tidak dilihat dan tidak bersuara.
     fn tick(&mut self) -> bool {
         self.save_all();
@@ -2294,6 +2333,7 @@ impl App {
         let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
         let split_pair = self.split_active().map(|(l, r, _)| (l, r));
         let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
+        let mut newly_slept = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if t.shown || t.audio || t.pip || t.downloads > 0 || t.loading {
                 t.seen = Instant::now();
@@ -2310,6 +2350,7 @@ impl App {
             }
             if !v.is_suspended() && idle >= sleep {
                 v.suspend();
+                newly_slept = true;
                 changed = true;
             }
             if self.set.discard_min > 0 && idle >= drop_after && !is_visible_idx(i) {
@@ -2319,30 +2360,19 @@ impl App {
                 changed = true;
             }
         }
-        // Tekanan memori: bila total RAM masih melewati batas, lepas tab latar paling lama menganggur.
-        if over {
-            let victim = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|&(i, t)| {
-                    !is_visible_idx(i)
-                        && !t.pinned
-                        && !t.audio
-                        && !t.pip
-                        && t.downloads == 0
-                        && !t.loading
-                        && t.view.is_some()
-                        && t.seen.elapsed() >= Duration::from_secs(15)
-                })
-                .max_by_key(|(_, t)| t.seen.elapsed())
-                .map(|(i, _)| i);
-            if let Some(i) = victim {
-                self.tabs[i].view = None;
-                self.tabs[i].back = false;
-                self.tabs[i].fwd = false;
-                changed = true;
+        // Pangkas working set renderer yang sedang tidur/menganggur tanpa melepas atau memuat ulang tab.
+        if newly_slept && self.trim_due.is_none() && self.last_trim.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+            self.trim_due = Some(Instant::now() + Duration::from_secs(2));
+        }
+        let due_now = self.trim_due.is_some_and(|at| Instant::now() >= at);
+        let pressure_trim = over && self.last_trim.is_none_or(|t| t.elapsed() >= Duration::from_secs(25));
+        if due_now || pressure_trim {
+            self.trim_due = None;
+            if over {
+                engine::trim_process();
             }
+            self.trim_background_renderers(self.minimized);
+            self.last_trim = Some(Instant::now());
         }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {
             self.wall = None; // bitmap wallpaper hanya disimpan selama home page dipakai
