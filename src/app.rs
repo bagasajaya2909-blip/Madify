@@ -2965,4 +2965,13 @@ mod tests {
         assert!(Page::from_url("madify://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
     }
+
+    #[test]
+    fn profil_memori_preset() {
+        let d = Settings::default();
+        assert_eq!(ui::mem_preset_index(d.mem_limit, d.sleep_secs, d.discard_min), Some(0));
+        assert_eq!(ui::mem_preset_index(500, 15, 0), Some(1));
+        assert_eq!(ui::mem_preset_index(350, 15, 15), Some(2));
+        assert_eq!(ui::mem_preset_index(800, 60, 0), None);
+    }
 }

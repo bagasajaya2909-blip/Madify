@@ -398,3 +398,20 @@ Matikan di situs ini|Disable on this site|Desactivar en este sitio|在此网站�
 Pengaturan pemblokir iklan|Ad blocker settings|Ajustes del bloqueador|广告拦截器设置
 Sematkan / lepas tab|Pin / unpin tab|Fijar / desfijar pestaña|固定 / 取消固定标签页
 Tidur|Sleeping|Inactiva|休眠
+# Madify 1.3.3
+Membaca dan mengubah cookie situs|Read and change site cookies|Leer y cambiar las cookies de los sitios|读取和更改网站 Cookie
+Memantau atau mengubah lalu lintas jaringan|Monitor or modify network traffic|Supervisar o modificar el tráfico de red|监控或修改网络流量
+Akses luas: bisa membaca & mengubah semua situs|Broad access: can read & change all websites|Acceso amplio: puede leer y cambiar todos los sitios|广泛访问：可读取和更改所有网站
+Izin sensitif: pastikan ekstensi ini terpercaya|Sensitive permissions: make sure you trust this extension|Permisos sensibles: asegúrate de confiar en esta extensión|敏感权限：请确认你信任此扩展
+Akses luas & izin sensitif: pastikan ekstensi ini terpercaya|Broad access & sensitive permissions: make sure you trust this extension|Acceso amplio y permisos sensibles: asegúrate de confiar en esta extensión|广泛访问与敏感权限：请确认你信任此扩展
+Akses luas|Broad access|Acceso amplio|广泛访问
+Izin sensitif|Sensitive permissions|Permisos sensibles|敏感权限
+Izin manifest mentah|Raw manifest permissions|Permisos sin procesar del manifiesto|原始清单权限
+Profil memori|Memory profile|Perfil de memoria|内存模式
+Seimbang|Balanced|Equilibrado|均衡
+Hemat RAM|RAM Saver|Ahorro de RAM|省内存
+Super Hemat|Eco Max|Ahorro máximo|极致省内存
+Tanpa reload, seimbang untuk harian|No reload, balanced for everyday use|Sin recargas, equilibrado para uso diario|不刷新标签页，适合日常使用
+Tanpa reload, tidur & pangkas RAM lebih cepat|No reload, faster sleep & RAM trim|Sin recargas, suspensión y recorte de RAM más rápidos|不刷新标签页，更快休眠并精简内存
+Paling ringan, tab lama dilepas setelah 15 menit|Lightest mode, idle tabs unloaded after 15 min|Modo más ligero, las pestañas inactivas se descargan tras 15 min|最轻量模式，闲置 15 分钟后释放标签页
+Pengaturan kustom|Custom settings|Ajustes personalizados|自定义设置

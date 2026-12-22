@@ -55,11 +55,22 @@ const LIMIT: u8 = 8;
 const BURN: u8 = 9;
 pub(super) const LANG: u8 = 10;
 const DNSKEY: u8 = 11;
+const PRESET: u8 = 12;
 
 const SLEEPS: [u64; 4] = [15, 30, 60, 300];
 const DISCARDS: [u64; 4] = [0, 5, 15, 30];
 const LIMITS: [u64; 5] = [0, 350, 500, 800, 1500];
 const BURNS: [u64; 4] = [5, 10, 30, 60];
+/// Preset memori sekali klik: (batas MB, tidur detik, lepas menit).
+const MEM_PRESETS: [(u64, u64, u64); 3] = [
+    (800, 30, 0),  // Seimbang (tanpa reload)
+    (500, 15, 0),  // Hemat RAM (tanpa reload)
+    (350, 15, 15), // Super Hemat (lepas 15 mnt)
+];
+
+pub(crate) fn mem_preset_index(mem_limit: u64, sleep_secs: u64, discard_min: u64) -> Option<usize> {
+    MEM_PRESETS.iter().position(|&p| p == (mem_limit, sleep_secs, discard_min))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
@@ -1200,6 +1211,18 @@ impl App {
                 c.text(&trf("{} tab tidur  ·  {} tab belum dimuat", &[&asleep, &unloaded]), &rect(x + s(140), y + s(86), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
                 self.pill(&c, rect(right - s(132), y + s(48), s(132), s(38)), "\u{E950}", "Rincian", Hit::Set(BUTTON, 2), false);
                 y = card.bottom + gap;
+                {
+                    let labels = ["Seimbang", "Hemat RAM", "Super Hemat"];
+                    let cur = mem_preset_index(self.set.mem_limit, self.set.sleep_secs, self.set.discard_min);
+                    let sub = match cur {
+                        Some(0) => "Tanpa reload, seimbang untuk harian",
+                        Some(1) => "Tanpa reload, tidur & pangkas RAM lebih cepat",
+                        Some(2) => "Paling ringan, tab lama dilepas setelah 15 menit",
+                        _ => "Pengaturan kustom",
+                    };
+                    self.pick_row(&c, row(y), "\u{E945}", "Profil memori", sub, &labels, cur.unwrap_or(usize::MAX), PRESET);
+                    y += rh + gap;
+                }
                 self.limit_row(&c, row(y));
                 y += rh + gap;
                 let labels = ["15 dtk", "30 dtk", "1 mnt", "5 mnt"];
@@ -1641,6 +1664,12 @@ impl App {
             SLEEP => self.set.sleep_secs = SLEEPS[i.min(3)],
             DISCARD => self.set.discard_min = DISCARDS[i.min(3)],
             LIMIT => self.set.mem_limit = LIMITS[i.min(4)],
+            PRESET => {
+                let (lim, slp, dsc) = MEM_PRESETS[i.min(MEM_PRESETS.len() - 1)];
+                self.set.mem_limit = lim;
+                self.set.sleep_secs = slp;
+                self.set.discard_min = dsc;
+            }
             BURN => self.set.burn_min = BURNS[i.min(3)],
             LANG => {
                 self.set.lang = i.min(lang::LANGS.len() - 1);
@@ -2025,6 +2054,9 @@ impl App {
                 }
                 Modal::AskExt(id, i, from_file) => {
                     let mut t = format!("{}\n\n", trf("Pasang {}?", &[&i.name]));
+                    if let Some(warn) = i.risk_warning() {
+                        t.push_str(&format!("⚠  {}\n\n", tr(warn)));
+                    }
                     if i.access.is_empty() {
                         t.push_str(tr("Ekstensi ini tidak meminta izin khusus."));
                     } else {

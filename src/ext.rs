@@ -803,7 +803,7 @@ impl App {
             let hover_card = self.glow(Hit::Ext(i, DETAIL));
             self.card(&c, &r, hover_card * 0.5);
             self.hits.push((r, Hit::Ext(i, DETAIL)));
-            let (on, name, about, more, is_folder) = {
+            let (on, name, about, more, is_folder, risk_badge) = {
                 let e = &self.exts[i];
                 (
                     e.on,
@@ -811,6 +811,7 @@ impl App {
                     e.info.about.clone(),
                     !e.info.options.is_empty(),
                     e.source == Source::Folder,
+                    e.info.risk_badge(),
                 )
             };
             let cy = (r.top + r.bottom) / 2;
@@ -843,7 +844,19 @@ impl App {
             self.button(&c, rect(end - s(34), cy - s(17), s(34), s(34)), "\u{E718}", Hit::Ext(i, PIN), true, Some(pc));
             end -= s(38);
             let l = x + s(70);
-            c.text(&name, &RECT { left: l, top: cy - s(22), right: end - s(8), bottom: cy }, &self.fonts.bold, if on { k.text } else { k.dim }, LEFT);
+            let mut name_right = end - s(8);
+            if let Some(badge) = risk_badge {
+                let bt = tr(badge);
+                let bw = c.text_width(bt, &self.fonts.small) + s(16);
+                let nw = c.text_width(&name, &self.fonts.bold);
+                if l + nw + s(10) + bw <= name_right {
+                    let br = rect(l + nw + s(10), cy - s(21), bw, s(20));
+                    c.round(&br, s(10), op(lerp(k.field, 0xe85a2c, if self.dark { 0.24 } else { 0.14 })));
+                    c.text(bt, &br, &self.fonts.small, if self.dark { 0xffa06b } else { 0xc23a12 }, CENTER);
+                    name_right = br.left - s(8);
+                }
+            }
+            c.text(&name, &RECT { left: l, top: cy - s(22), right: name_right, bottom: cy }, &self.fonts.bold, if on { k.text } else { k.dim }, LEFT);
             c.text(&about, &RECT { left: l, top: cy, right: end - s(8), bottom: cy + s(20) }, &self.fonts.small, k.dim, LEFT);
         }
         let total = y + self.scroll - area.top + s(24);
@@ -868,7 +881,7 @@ impl App {
         self.pill(&c, rect(x, y, bw, s(36)), "\u{E72B}", "Kembali", Hit::Ext(0, BACK), false);
         y += s(48);
 
-        let (id, name, version, about, on, pin, source, origin, more, access) = {
+        let (id, name, version, about, on, pin, source, origin, more, access, wants, risk_badge, risk_warn) = {
             let e = &self.exts[i];
             (
                 e.id.clone(),
@@ -881,6 +894,9 @@ impl App {
                 e.origin.clone(),
                 !e.info.options.is_empty(),
                 e.info.access.clone(),
+                e.info.wants().to_vec(),
+                e.info.risk_badge(),
+                e.info.risk_warning(),
             )
         };
 
@@ -931,19 +947,46 @@ impl App {
         c.text(&format!("{}:  {src_text}", tr("Sumber")), &rect(x + s(18), iy, w - s(36), s(22)), &self.fonts.small, k.dim, LEFT);
         y = info_card.bottom + s(12);
 
-        // Kartu izin lengkap
+        // Kartu izin lengkap (+ peringatan izin luas/sensitif & izin manifest mentah saat Mode pengembang aktif)
         let perm_lines = access.len().max(1) as i32;
-        let perm_card = rect(x, y, w, s(56) + perm_lines * s(24));
+        let warn_h = if risk_warn.is_some() { s(42) } else { 0 };
+        let raw_text = (self.set.dev_ext && !wants.is_empty()).then(|| wants.join(", "));
+        let raw_para_h = raw_text.as_deref().map_or(0, |rt| c.para_height(rt, w - s(36), &self.fonts.small));
+        let raw_h = if raw_text.is_some() { s(34) + raw_para_h } else { 0 };
+        let perm_card = rect(x, y, w, s(56) + warn_h + perm_lines * s(24) + raw_h);
         self.card(&c, &perm_card, 0.0);
         c.text(tr("Izin"), &rect(x + s(18), perm_card.top + s(14), w - s(36), s(26)), &self.fonts.bold, k.text, LEFT);
+        if let Some(badge) = risk_badge {
+            let bt = tr(badge);
+            let bw = c.text_width(bt, &self.fonts.small) + s(18);
+            let br = rect(perm_card.right - s(18) - bw, perm_card.top + s(15), bw, s(22));
+            c.round(&br, s(11), op(lerp(k.field, 0xe85a2c, if self.dark { 0.26 } else { 0.14 })));
+            c.text(bt, &br, &self.fonts.small, if self.dark { 0xffa06b } else { 0xc23a12 }, CENTER);
+        }
         let mut py = perm_card.top + s(46);
+        if let Some(warn) = risk_warn {
+            let wr = rect(x + s(18), py, w - s(36), s(32));
+            let warn_col = if self.dark { 0xffa06b } else { 0xc23a12 };
+            c.round(&wr, s(10), op(lerp(k.field, 0xe85a2c, if self.dark { 0.20 } else { 0.10 })));
+            c.ring(&wr, s(10), s(1), op(0xe85a2c), op(0xe85a2c));
+            c.text("\u{E7BA}", &rect(wr.left + s(10), wr.top, s(20), s(32)), &self.fonts.icon, warn_col, CENTER);
+            c.text(tr(warn), &RECT { left: wr.left + s(34), top: wr.top, right: wr.right - s(10), bottom: wr.bottom }, &self.fonts.small, warn_col, LEFT);
+            py += warn_h;
+        }
         if access.is_empty() {
             c.text(tr("Ekstensi ini tidak meminta izin khusus."), &rect(x + s(18), py, w - s(36), s(22)), &self.fonts.ui, k.dim, LEFT);
+            py += s(24);
         } else {
             for a in &access {
                 c.text(&format!("·  {a}"), &rect(x + s(18), py, w - s(36), s(22)), &self.fonts.ui, k.text, LEFT);
                 py += s(24);
             }
+        }
+        if let Some(rt) = &raw_text {
+            py += s(8);
+            c.text(tr("Izin manifest mentah"), &rect(x + s(18), py, w - s(36), s(20)), &self.fonts.semi, k.dim, LEFT);
+            py += s(22);
+            c.para(rt, &rect(x + s(18), py, w - s(36), raw_para_h), &self.fonts.small, k.dim);
         }
         y = perm_card.bottom + s(14);
 

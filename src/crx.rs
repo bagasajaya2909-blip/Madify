@@ -24,6 +24,59 @@ pub struct Info {
     wants: Vec<String>,
 }
 
+const SENSITIVE_PERMS: &[&str] = &[
+    "cookies",
+    "webRequest",
+    "webRequestBlocking",
+    "proxy",
+    "debugger",
+    "nativeMessaging",
+    "management",
+    "clipboardRead",
+];
+
+fn is_broad_pattern(w: &str) -> bool {
+    w == "<all_urls>" || w.split_once("://").is_some_and(|(_, r)| r == "*" || r.starts_with("*/"))
+}
+
+impl Info {
+    /// Daftar izin mentah dari manifest (permissions, host_permissions, content_scripts matches).
+    pub fn wants(&self) -> &[String] {
+        &self.wants
+    }
+
+    /// Benar bila ekstensi meminta akses baca/ubah ke semua situs (`<all_urls>`, `*://*/*`, dll.).
+    pub fn has_broad_access(&self) -> bool {
+        self.wants.iter().any(|w| is_broad_pattern(w))
+    }
+
+    /// Benar bila ekstensi meminta API sensitif (cookie, jaringan, proxy, debugger, dll.).
+    pub fn has_sensitive_perm(&self) -> bool {
+        self.wants.iter().any(|w| SENSITIVE_PERMS.contains(&w.as_str()))
+    }
+
+    /// Label singkat untuk lencana peringatan di daftar & halaman detail ekstensi.
+    pub fn risk_badge(&self) -> Option<&'static str> {
+        if self.has_broad_access() {
+            Some("Akses luas")
+        } else if self.has_sensitive_perm() {
+            Some("Izin sensitif")
+        } else {
+            None
+        }
+    }
+
+    /// Pesan peringatan lengkap untuk dialog pasang & kartu izin.
+    pub fn risk_warning(&self) -> Option<&'static str> {
+        match (self.has_broad_access(), self.has_sensitive_perm()) {
+            (true, true) => Some("Akses luas & izin sensitif: pastikan ekstensi ini terpercaya"),
+            (true, false) => Some("Akses luas: bisa membaca & mengubah semua situs"),
+            (false, true) => Some("Izin sensitif: pastikan ekstensi ini terpercaya"),
+            (false, false) => None,
+        }
+    }
+}
+
 pub enum Msg {
     /// Unduhan/pembongkaran siap dikonfirmasi: (id, info, dari berkas .crx lokal).
     Ready(String, Info, bool),
@@ -334,9 +387,8 @@ fn page(v: &Value) -> String {
 
 fn access(wants: &[String]) -> Vec<String> {
     let host = |w: &&String| w.contains("://") || *w == "<all_urls>";
-    let every = |w: &String| w == "<all_urls>" || w.split_once("://").is_some_and(|(_, r)| r.starts_with("*/"));
     let mut out = vec![];
-    if wants.iter().any(every) {
+    if wants.iter().any(|w| is_broad_pattern(w)) {
         out.push(tr("Membaca dan mengubah isi semua situs yang kamu buka").to_string());
     } else {
         let mut sites: Vec<&str> = wants.iter().filter(host).filter_map(|w| w.split("://").nth(1)?.split('/').next()).map(|h| h.trim_start_matches("*.")).collect();
@@ -349,6 +401,8 @@ fn access(wants: &[String]) -> Vec<String> {
     }
     let has = |n: &[&str]| wants.iter().any(|w| n.contains(&w.as_str()));
     for (names, line) in [
+        (&["cookies"][..], "Membaca dan mengubah cookie situs"),
+        (&["webRequest", "webRequestBlocking"][..], "Memantau atau mengubah lalu lintas jaringan"),
         (&["tabs", "webNavigation", "history"][..], "Melihat alamat yang kamu kunjungi"),
         (&["downloads"][..], "Mengatur unduhan"),
         (&["clipboardRead"][..], "Membaca papan klip"),
@@ -709,6 +763,13 @@ mod tests {
     fn izin_dan_versi() {
         let w = |v: &[&str]| access(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).len();
         assert_eq!((w(&["storage"]), w(&["<all_urls>", "*://*/*", "tabs"]), w(&["https://a.com/*"])), (0, 2, 1));
+        assert_eq!(w(&["cookies", "webRequest"]), 2);
+        let mk = |v: &[&str]| Info { wants: v.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        assert_eq!(mk(&["storage"]).risk_badge(), None);
+        assert_eq!(mk(&["<all_urls>"]).risk_badge(), Some("Akses luas"));
+        assert_eq!(mk(&["https://*/*"]).risk_warning(), Some("Akses luas: bisa membaca & mengubah semua situs"));
+        assert_eq!(mk(&["cookies"]).risk_badge(), Some("Izin sensitif"));
+        assert_eq!(mk(&["<all_urls>", "proxy"]).risk_warning(), Some("Akses luas & izin sensitif: pastikan ekstensi ini terpercaya"));
         assert_eq!(offered("<app><updatecheck codebase=\"x\" version=\"1.2\" status=\"ok\"/></app>"), Some("1.2"));
         assert_eq!(offered("<app><updatecheck status=\"noupdate\"/></app>"), None);
         assert_eq!(page(&"../x.html".into()), "");
