@@ -305,6 +305,7 @@ impl App {
     }
 
     /// Kartu baris pengaturan: ikon, judul, keterangan. `end` = batas kanan teks.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn row_card(&self, c: &Canvas, r: RECT, glyph: &str, title: &str, sub: &str, end: i32, g: f32) {
         let k = self.col();
         let s = |v: i32| self.s(v);
@@ -316,6 +317,7 @@ impl App {
         c.text(tr(sub), &RECT { left: l, top: cy, right: end - s(12), bottom: cy + s(20) }, &self.fonts.small, k.dim, LEFT);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn badge(&self, c: &Canvas, url: &str, title: &str, x: i32, y: i32, d: i32, icon: Option<&Rc<Image>>) {
         let r = rect(x, y, d, d);
         if let Some(i) = icon {
@@ -523,6 +525,7 @@ impl App {
             self.button(&c, rect(o.right - s(34), o.top + s(3), s(28), s(28)), g, Hit::Star, true, Some(col));
         }
 
+        let prev_offer = self.offer_w;
         self.offer_w = 0;
         if let Some(label) = self.ext_offer() {
             let bw = c.text_width(tr(label), &self.fonts.semi) + s(28);
@@ -539,6 +542,13 @@ impl App {
                 c.text(tr(label), &r, &self.fonts.semi, if main { 0xffffff } else { k.text }, CENTER);
                 self.hits.push((r, hit));
                 self.offer_w = bw + s(8);
+            }
+        }
+        if self.offer_w != prev_offer {
+            let h = s(19);
+            let (ex, ew) = (o.left + s(34), o.right - o.left - s(72) - self.offer_w);
+            unsafe {
+                let _ = SetWindowPos(self.edit, None, ex, o.top + (o.bottom - o.top - h) / 2, ew.max(0), h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
 
@@ -672,11 +682,9 @@ impl App {
             let (m, half) = ((r.left + r.right) / 2, s(13).min(tw / 4));
             c.round2(&rect(m - half, r.bottom - s(3), half * 2, s(3)), s(2), ga, gb);
         }
-        if t.group != 0 {
-            if let Some(col) = self.groups.get(t.group as usize - 1).map(|g| g.color) {
-                let gc = 0xff00_0000 | Self::GROUP_COLS[(col as usize - 1) % 6];
-                c.round(&rect(r.left + s(7), r.top + s(2), (r.right - r.left - s(14)).max(s(4)), s(3)), s(2), gc);
-            }
+        if let Some(col) = t.group.checked_sub(1).and_then(|idx| self.groups.get(idx as usize)).map(|g| g.color) {
+            let gc = 0xff00_0000 | Self::GROUP_COLS[col.saturating_sub(1) as usize % 6];
+            c.round(&rect(r.left + s(7), r.top + s(2), (r.right - r.left - s(14)).max(s(4)), s(3)), s(2), gc);
         }
         self.hits.push((down(r), Hit::Tab(id)));
         let mut x = r.left + s(11);
@@ -810,7 +818,7 @@ impl App {
         if self.wall.as_ref().is_some_and(|(k, s)| *k == key && s.w == w && s.h == h) {
             return;
         }
-        if let Some(i) = key.strip_prefix("file:").and_then(|n| Image::from_file(&self.dir.join(n))) {
+        if let Some(i) = key.strip_prefix("file:").and_then(|n| store::wall_file(&self.dir, n)).and_then(|p| Image::from_file(&p)) {
             let sf = Surface::new(dc, w, h);
             let c = Canvas::new(sf.dc);
             c.cover(&i, w, h);
@@ -993,11 +1001,11 @@ impl App {
                 self.chip(&c, x + s(16), y + s(30), s(34), "\u{E790}");
                 c.text(tr("Wallpaper home page"), &rect(x + s(62), y + s(8), w - s(80), s(44)), &self.fonts.bold, k.text, LEFT);
                 self.make_thumbs(buf.dc, tw, th);
-                let own = self.set.wallpaper.strip_prefix("file:").map(str::to_string);
+                let own = self.set.wallpaper.strip_prefix("file:").filter(|n| store::wall_file(&self.dir, n).is_some()).map(str::to_string);
                 if own.is_some() && self.own_thumb.as_ref().is_none_or(|(n, t)| Some(n) != own.as_ref() || t.w != tw) {
                     let sf = Surface::new(buf.dc, tw, th);
                     let name = own.clone().unwrap_or_default();
-                    if let Some(i) = Image::from_file(&self.dir.join(&name)) {
+                    if let Some(i) = store::wall_file(&self.dir, &name).and_then(|p| Image::from_file(&p)) {
                         Canvas::new(sf.dc).cover(&i, tw, th);
                     }
                     self.own_thumb = Some((name, sf));
@@ -1484,6 +1492,9 @@ impl App {
                 0 => {
                     self.set.adblock = !self.set.adblock;
                     engine::ADBLOCK.set(self.set.adblock);
+                    for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                        v.set_adblock(self.set.adblock);
+                    }
                 }
                 1 => self.set.bookmark_bar = !self.set.bookmark_bar,
                 2 => self.set.restore = !self.set.restore,
@@ -1796,7 +1807,7 @@ impl App {
                         self.open_menu(v, 240, 8, Some(Hit::Ext(i, super::ext::OPEN)));
                     }
                 }
-                Modal::AskExt(id, i) => {
+                Modal::AskExt(id, i, from_file) => {
                     let mut t = format!("{}\n\n", trf("Pasang {}?", &[&i.name]));
                     if i.access.is_empty() {
                         t.push_str(tr("Ekstensi ini tidak meminta izin khusus."));
@@ -1804,7 +1815,7 @@ impl App {
                         t.push_str(tr("Ekstensi ini bisa:"));
                         i.access.iter().for_each(|a| t.push_str(&format!("\n·  {a}")));
                     }
-                    self.open_ask(t, "Pasang", Some(Ev::Ext(ExtEv::Install(id))), true)
+                    self.open_ask(t, "Pasang", Some(Ev::Ext(ExtEv::Install(id, from_file))), true)
                 }
                 Modal::AskExtGone(id) => {
                     let name = self.ext_items().into_iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or_default();
@@ -1922,7 +1933,7 @@ impl App {
 
     /// Dialog ganti nama grup tab.
     pub(super) fn open_rename(&mut self, group: u8) {
-        let Some(name) = self.groups.get(group as usize - 1).map(|g| g.name.clone()) else { return };
+        let Some(name) = group.checked_sub(1).and_then(|idx| self.groups.get(idx as usize)).map(|g| g.name.clone()) else { return };
         let (w, h) = (self.s(430), self.s(156));
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
@@ -2238,17 +2249,17 @@ impl App {
                 c.text(tr("Ganti nama grup"), &rect(s(20), s(16), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Nama grup"), &rect(s(22), s(34), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 let b = self.ask_buttons(p);
-                for i in 0..2 {
+                for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;
                     if on {
-                        c.round2(&inset(&b[i], -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
                     }
                     if i == 1 {
-                        c.round2(&b[i], s(19), ga, gb);
+                        c.round2(rect_b, s(19), ga, gb);
                     } else {
-                        c.round(&b[i], s(19), op(k.hover));
+                        c.round(rect_b, s(19), op(k.hover));
                     }
-                    c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), &b[i], &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                    c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::AddMark { .. } => {
@@ -2257,17 +2268,17 @@ impl App {
                 c.text(tr("Nama"), &rect(s(22), s(34), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 c.text(tr("Alamat"), &rect(s(22), s(104), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 let b = self.ask_buttons(p);
-                for i in 0..2 {
+                for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;
                     if on {
-                        c.round2(&inset(&b[i], -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
                     }
                     if i == 1 {
-                        c.round2(&b[i], s(19), ga, gb);
+                        c.round2(rect_b, s(19), ga, gb);
                     } else {
-                        c.round(&b[i], s(19), op(k.hover));
+                        c.round(rect_b, s(19), op(k.hover));
                     }
-                    c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), &b[i], &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                    c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::Ask(text, ok, ev, cancel) => {
@@ -2275,20 +2286,20 @@ impl App {
                 self.chip(&c, s(22), s(24) + s(22), s(44), if ev.is_some() { "\u{E7BA}" } else { "\u{E946}" });
                 c.para(text, &RECT { left: s(84), top: s(30), right: p.w - s(24), bottom: p.h - s(66) }, &self.fonts.bold, k.text);
                 let b = self.ask_buttons(p);
-                for i in 0..2 {
+                for (i, rect_b) in b.iter().enumerate() {
                     if i == 0 && !cancel {
                         continue;
                     }
                     let on = p.sel == i as i32;
                     if on {
-                        c.round2(&inset(&b[i], -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
                     }
                     if i == 1 {
-                        c.round2(&b[i], s(19), ga, gb);
+                        c.round2(rect_b, s(19), ga, gb);
                     } else {
-                        c.round(&b[i], s(19), op(k.hover));
+                        c.round(rect_b, s(19), op(k.hover));
                     }
-                    c.text(tr(if i == 1 { ok } else { "Batal" }), &b[i], &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                    c.text(tr(if i == 1 { ok } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
         }

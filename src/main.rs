@@ -20,7 +20,7 @@ use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -29,6 +29,7 @@ use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("MadifyJendela");
@@ -113,6 +114,9 @@ pub fn system_dark() -> bool {
 }
 
 /// Samakan bingkai jendela dengan tema aplikasi (warna judul: Windows 11 saja).
+///
+/// # Safety
+/// `hwnd` harus handle jendela Win32 yang valid.
 pub unsafe fn frame_mode(hwnd: HWND, dark: bool, bar: u32) {
     let (on, cap) = (BOOL::from(dark), gfx::cr(bar));
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
@@ -143,6 +147,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);
+    DragAcceptFiles(hwnd, true);
     if !private {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
     }
@@ -386,6 +391,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             return LRESULT(1);
         }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wp.0 as _);
+            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..n {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 && len < 4096 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                    let p = PathBuf::from(String::from_utf16_lossy(&buf[..got]));
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) {
+                        app::post(Ev::Ext(app::ExtEv::InstallCrxFile(p)));
+                        break;
+                    }
+                }
+            }
+            DragFinish(hdrop);
+        }
         WM_ENDSESSION => dispatch(Ev::Save),
         WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
@@ -476,9 +498,18 @@ unsafe extern "system" fn ext_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Dialog pilih gambar untuk wallpaper.
 pub fn pick_image(owner: HWND) -> Option<PathBuf> {
+    pick_file(owner, "Pilih wallpaper", "JPG, PNG, BMP\0*.jpg;*.jpeg;*.png;*.bmp\0\0")
+}
+
+/// Dialog pilih berkas ekstensi `.crx`.
+pub fn pick_crx(owner: HWND) -> Option<PathBuf> {
+    pick_file(owner, "Pilih berkas ekstensi (.crx)", "Chrome Extension (*.crx)\0*.crx\0\0")
+}
+
+fn pick_file(owner: HWND, title_key: &str, filter_s: &str) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
-    let title = HSTRING::from(lang::tr("Pilih wallpaper"));
-    let filter: Vec<u16> = "JPG, PNG, BMP\0*.jpg;*.jpeg;*.png;*.bmp\0\0".encode_utf16().collect();
+    let title = HSTRING::from(lang::tr(title_key));
+    let filter: Vec<u16> = filter_s.encode_utf16().collect();
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -494,4 +525,21 @@ pub fn pick_image(owner: HWND) -> Option<PathBuf> {
     }
     let n = buf.iter().position(|c| *c == 0)?;
     Some(String::from_utf16_lossy(&buf[..n]).into())
+}
+
+/// Dialog pilih folder ekstensi untuk mode pengembang.
+pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let title = HSTRING::from(lang::tr("Pilih folder ekstensi"));
+        let _ = dlg.SetTitle(&title);
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(p.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(p.0 as _));
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
 }

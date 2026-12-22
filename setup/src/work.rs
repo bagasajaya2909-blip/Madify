@@ -228,7 +228,18 @@ pub fn move_to_temp() -> bool {
 }
 
 fn delete_later(exe: &Path) {
-    let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & del \"{}\"", exe.display())).creation_flags(HIDDEN).spawn();
+    let ok = exe.file_name().is_some_and(|n| {
+        let s = n.to_string_lossy();
+        s.starts_with("madify-uninstall-") && s.ends_with(".exe")
+    });
+    if !ok {
+        return;
+    }
+    let _ = Command::new("cmd")
+        .env("MADIFY_DEL", exe)
+        .raw_arg("/v:on /c \"ping -n 3 127.0.0.1 >nul & del \"!MADIFY_DEL!\"\"")
+        .creation_flags(HIDDEN)
+        .spawn();
 }
 
 /// Hapus salinan sementara sesaat setelah jendela ditutup.

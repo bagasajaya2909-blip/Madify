@@ -46,6 +46,8 @@ pub struct Settings {
     pub welcomed: bool,
     /// Tab berjajar ke bawah di sisi kiri.
     pub side_tabs: bool,
+    /// Mode pengembang di halaman Ekstensi (muat folder dan berkas .crx lokal).
+    pub dev_ext: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +71,7 @@ impl Default for Settings {
             updates: true,
             welcomed: false,
             side_tabs: false,
+            dev_ext: false,
         }
     }
 }
@@ -250,11 +253,11 @@ pub const BLOCKED: &[&str] = &[
     // Bursa dan jaringan iklan tambahan (cakupan lebih luas, gaya Brave).
     "2mdn.net", "indexww.com", "contextweb.com", "lijit.com", "sonobi.com", "spotxchange.com",
     "spotx.tv", "adsafeprotected.com", "adsymptotic.com", "agkn.com", "rlcdn.com", "crwdcntrl.net",
-    "everesttech.net", "gumgum.com", "districtm.io", "sharethrough.com", "yieldlab.net",
+    "everesttech.net", "gumgum.com", "districtm.io", "yieldlab.net",
     "improvedigital.com", "onetag.com", "richaudience.com", "adyoulike.com", "connatix.com",
     "vidazoo.com", "aniview.com", "primis.tech", "smaato.net", "inmobi.com", "applovin.com",
     "vungle.com", "chartboost.com", "mopub.com", "tapad.com", "liadm.com", "id5-sync.com",
-    "pubnative.net", "adkernel.com", "smartclip.net", "adtelligent.com", "yieldmo.com",
+    "pubnative.net", "adkernel.com", "smartclip.net", "adtelligent.com",
     // Pelacak / analitik tambahan.
     "clarity.ms", "mc.yandex.ru", "matomo.cloud", "stats.wp.com", "quantcast.com",
     "cxense.com", "permutive.com", "tynt.com", "parsely.com", "nr-data.net", "bugsnag.com",
@@ -300,15 +303,44 @@ pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Ve
     out
 }
 
+/// Berkas wallpaper milik pengguna di folder data; tolak path dengan subfolder atau traversal.
+pub fn wall_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(f)), None) if f == std::ffi::OsStr::new(name) => Some(dir.join(f)),
+        _ => None,
+    }
+}
+
 /// Rapikan alamat server DoH. "1.1.1.1" atau nama server saja dilengkapi menjadi alamat penuh.
 pub fn doh_url(t: &str) -> Option<String> {
     let t = t.trim().trim_end_matches('/');
     let rest = t.strip_prefix("https://").unwrap_or(t);
-    let (host, path) = rest.split_once('/').map_or((rest, "dns-query"), |(h, p)| (h, p));
-    let good = host.contains('.')
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
-        && path.chars().all(|c| c.is_ascii_graphic());
-    good.then(|| format!("https://{host}/{path}"))
+    let (auth, path) = rest.split_once('/').map_or((rest, "dns-query"), |(h, p)| (h, p));
+    let (host, port) = if let Some(after) = auth.strip_prefix('[') {
+        let end = after.find(']')?;
+        let h = &after[..end];
+        let rem = &after[end + 1..];
+        let p = if rem.is_empty() { None } else { Some(rem.strip_prefix(':')?) };
+        (h, p)
+    } else {
+        match auth.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (auth, None),
+        }
+    };
+    let host_ok = if auth.starts_with('[') {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.contains("..")
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    };
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    let path_ok = !path.is_empty() && path.chars().all(|c| c.is_ascii_graphic());
+    (host_ok && port_ok && path_ok).then(|| format!("https://{auth}/{path}"))
 }
 
 #[cfg(test)]
@@ -319,9 +351,27 @@ mod tests {
     fn alamat_dns() {
         assert_eq!(doh_url(" 1.1.1.1 ").as_deref(), Some("https://1.1.1.1/dns-query"));
         assert_eq!(doh_url("https://dns.nextdns.io/abc12").as_deref(), Some("https://dns.nextdns.io/abc12"));
+        assert_eq!(doh_url("https://dns.example.com:8443/dns-query").as_deref(), Some("https://dns.example.com:8443/dns-query"));
+        assert_eq!(doh_url("https://[2606:4700:4700::1111]/dns-query").as_deref(), Some("https://[2606:4700:4700::1111]/dns-query"));
         assert_eq!(doh_url("http://dns.google/dns-query"), None);
+        assert_eq!(doh_url("a.b:bukanport"), None);
+        assert_eq!(doh_url("a.b:0"), None);
         assert_eq!(doh_url("https://"), None);
         assert_eq!(doh_url("bukan alamat"), None);
+    }
+
+    #[test]
+    fn daftar_blokir_unik_dan_wallpaper_aman() {
+        let mut seen = std::collections::HashSet::new();
+        for d in BLOCKED {
+            assert!(seen.insert(*d), "domain ganda di BLOCKED: {d}");
+        }
+        let d = Path::new("C:\\data");
+        assert_eq!(wall_file(d, "wallpaper-1.jpg"), Some(d.join("wallpaper-1.jpg")));
+        assert!(wall_file(d, "../rahasia.jpg").is_none());
+        assert!(wall_file(d, "sub\\a.jpg").is_none());
+        assert!(wall_file(d, "C:\\a.jpg").is_none());
+        assert!(wall_file(d, "").is_none());
     }
 
     #[test]

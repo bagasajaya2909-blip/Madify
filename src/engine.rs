@@ -3,9 +3,10 @@
 use crate::app::{key_to_cmd, post, Ev, ExtEv};
 use crate::gfx::Image;
 use crate::store::{is_blocked, BLOCKED};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::path::Path;
+use std::rc::Rc;
 use windows::Win32::System::Com::IStream;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
@@ -161,6 +162,7 @@ pub struct View {
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
     pub suspended: bool,
+    ad_script: Rc<RefCell<Option<String>>>,
 }
 
 impl Drop for View {
@@ -174,7 +176,7 @@ impl Drop for View {
 impl View {
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false };
+        let v = Self { ctl, web, suspended: false, ad_script: Rc::new(RefCell::new(None)) };
         v.hook(env, id)?;
         let _ = v.identity();
         v.scheme();
@@ -296,6 +298,20 @@ impl View {
                     &DownloadStartingEventHandler::create(Box::new(move |_, a| {
                         let Some(a) = a else { return Ok(()) };
                         let op = a.DownloadOperation()?;
+                        let uri = read(|p| op.Uri(p));
+                        let path = read(|p| a.ResultFilePath(p));
+                        // WebView2 memblokir unduhan .crx langsung dari Chrome Web Store ke permanently-removed.invalid.
+                        // Tangkap unduhan .crx tersebut dan alihkan ke alur pemasangan resmi Madify.
+                        let crx_id = crate::crx::id_from_crx_name(&path)
+                            .or_else(|| crate::crx::id_from_crx_name(&uri));
+                        let blocked_store = uri.contains("permanently-removed.invalid")
+                            || uri.contains("clients2.google.com/service/update2/crx");
+                        if blocked_store || (crx_id.is_some() && path.to_ascii_lowercase().ends_with(".crx")) {
+                            a.SetCancel(true)?;
+                            a.SetHandled(true)?;
+                            post(Ev::Ext(ExtEv::InstallFromStore(crx_id, id)));
+                            return Ok(());
+                        }
                         a.SetHandled(true)?; // panel bawaan diganti halaman Unduhan
                         post(Ev::Download(id, 1));
                         post(Ev::DlNew(id, op.clone()));
@@ -432,8 +448,7 @@ impl View {
             self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(STOREFIX), &d3)?;
             // Pembersih iklan untuk YouTube dan Spotify, bagian dari pemblokir iklan.
             if ADBLOCK.get() {
-                let d2 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
+                self.set_adblock(true);
             }
             let meta = serde_json::json!({
                 "userAgent": ua,
@@ -449,6 +464,37 @@ impl View {
                 },
             });
             self.web.CallDevToolsProtocolMethod(windows::core::w!("Emulation.setUserAgentOverride"), &HSTRING::from(meta.to_string()), None)
+        }
+    }
+    /// Pasang atau lepas skrip pembersih iklan untuk dokumen berikutnya dan halaman saat ini.
+    pub fn set_adblock(&self, on: bool) {
+        unsafe {
+            if on {
+                if self.ad_script.borrow().is_some() {
+                    return;
+                }
+                let slot = self.ad_script.clone();
+                let web = self.web.clone();
+                let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id| {
+                    if hr.is_ok() && !id.is_empty() {
+                        if ADBLOCK.get() {
+                            *slot.borrow_mut() = Some(id);
+                        } else {
+                            let _ = web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                        }
+                    }
+                    Ok(())
+                }));
+                let _ = self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &done);
+            } else {
+                if let Some(id) = self.ad_script.borrow_mut().take() {
+                    let _ = self.web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                }
+                let _ = self.web.ExecuteScript(
+                    windows::core::w!("document.getElementById('mad-ad-css')?.remove()"),
+                    None,
+                );
+            }
         }
     }
     /// Situs yang mendukung mode gelap ikut tema Madify.
@@ -576,10 +622,11 @@ impl View {
                         let key = id.clone();
                         let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
                             let r = hr.and_then(|_| e.ok_or_else(|| E_POINTER.into())).map(|e| {
+                                let real = read(|p| unsafe { e.Id(p) });
                                 if !on {
                                     let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                                 }
-                                on
+                                (if real.is_empty() { id.clone() } else { real }, on)
                             });
                             post(Ev::Ext(ExtEv::Added(id, r)));
                             Ok(())
@@ -589,6 +636,61 @@ impl View {
                         }
                     }
                 }
+            }
+            Ok(())
+        }));
+        let _ = unsafe { p.GetBrowserExtensions(&done) };
+    }
+
+    /// Lepas lalu muat ulang satu ekstensi dari foldernya (mode pengembang).
+    pub fn reload_ext(&self, id: String, dir: PathBuf, on: bool) {
+        let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()) else {
+            return;
+        };
+        let q = p.clone();
+        let done = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            hr?;
+            let add = move |q: ICoreWebView2Profile7, id: String, dir: PathBuf, on: bool| {
+                let key = id.clone();
+                let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
+                    let r = hr.and_then(|_| e.ok_or_else(|| E_POINTER.into())).map(|e| {
+                        let real = read(|p| unsafe { e.Id(p) });
+                        if !on {
+                            let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
+                        }
+                        (if real.is_empty() { id.clone() } else { real }, false)
+                    });
+                    post(Ev::Ext(ExtEv::Added(id, r)));
+                    Ok(())
+                }));
+                if let Err(e) = unsafe { q.AddBrowserExtension(&HSTRING::from(dir.as_path()), &done) } {
+                    post(Ev::Ext(ExtEv::Added(key, Err(e))));
+                }
+            };
+            let mut found = None;
+            if let Some(list) = list {
+                let mut n = 0;
+                unsafe { list.Count(&mut n)? };
+                for i in 0..n {
+                    if let Ok(e) = unsafe { list.GetValueAtIndex(i) } {
+                        if read(|p| unsafe { e.Id(p) }) == id {
+                            found = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = found {
+                let q2 = q.clone();
+                let id2 = id.clone();
+                let dir2 = dir.clone();
+                let rem = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                    add(q2, id2, dir2, on);
+                    Ok(())
+                }));
+                let _ = unsafe { e.Remove(&rem) };
+            } else {
+                add(q, id, dir, on);
             }
             Ok(())
         }));
@@ -654,7 +756,15 @@ if(!best||score(best)<400){let b=null,s=0;for(const e of document.querySelectorA
 if(!best||score(best)<200)return 'none';
 const title=(document.querySelector('h1')||{}).innerText||document.title||'';
 const art=best.cloneNode(true);
-art.querySelectorAll('script,style,noscript,iframe,form,button,input,nav,aside,footer,header,[role=navigation],[aria-hidden=true]').forEach(x=>x.remove());
+art.querySelectorAll('script,style,noscript,iframe,object,embed,template,form,button,input,nav,aside,footer,header,[role=navigation],[aria-hidden=true]').forEach(x=>x.remove());
+const badUrl=v=>{const s=(v||'').trim().toLowerCase();return s.startsWith('javascript:')||s.startsWith('vbscript:')||(s.startsWith('data:')&&!s.startsWith('data:image/'));};
+art.querySelectorAll('*').forEach(e=>{
+ for(const a of [...e.attributes]){
+  const n=a.name.toLowerCase();
+  if(n.startsWith('on')||n==='srcdoc'||n==='class'||n==='width'||n==='height'||((n==='href'||n==='src'||n==='xlink:href'||n==='formaction')&&badUrl(a.value)))e.removeAttribute(a.name);
+ }
+ e.style.maxWidth='100%';
+});
 const dark=__DARK__;const bg=dark?'#15110f':'#faf7f2',fg=dark?'#e8e3dc':'#20242c',lk=dark?'#ff9a5a':'#c23a2b';
 const wrap=document.createElement('div');wrap.id=ID;
 wrap.setAttribute('style',`position:fixed;inset:0;z-index:2147483647;overflow:auto;background:${bg};color:${fg};`);
@@ -662,12 +772,13 @@ const col=document.createElement('div');
 col.setAttribute('style','max-width:720px;margin:0 auto;padding:64px 24px 120px;font:19px/1.7 Georgia,\'Times New Roman\',serif;');
 const h=document.createElement('h1');h.textContent=title;h.setAttribute('style',`font:700 34px/1.25 Georgia,serif;margin:0 0 28px;color:${fg};`);
 col.appendChild(h);
-const body=document.createElement('div');body.innerHTML=art.innerHTML;
-body.querySelectorAll('*').forEach(e=>{e.style.maxWidth='100%';e.removeAttribute('class');e.removeAttribute('width');e.removeAttribute('height');});
+const body=document.createElement('div');
+while(art.firstChild)body.appendChild(art.firstChild);
 body.querySelectorAll('img').forEach(i=>i.setAttribute('style','max-width:100%;height:auto;border-radius:8px;margin:16px 0;display:block;'));
 body.querySelectorAll('a').forEach(a=>a.style.color=lk);
 col.appendChild(body);wrap.appendChild(col);
 document.documentElement.style.overflow='hidden';document.body.appendChild(wrap);
+wrap.tabIndex=-1;wrap.focus();
 wrap.addEventListener('keydown',e=>{if(e.key==='Escape'){wrap.remove();document.documentElement.style.overflow='';}});
 return 'on';}catch(e){return String(e);}})()"#;
 
@@ -706,7 +817,10 @@ if(yt){
   if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
  setInterval(skip,250);
-}else{setInterval(mount,1500);}
+}else{
+ var obs=function(){try{var q=false;new MutationObserver(function(){if(!q&&!document.getElementById("mad-ad-css")){q=true;setTimeout(function(){q=false;mount();},300);}}).observe(document.documentElement,{childList:true});}catch(e){}};
+ if(document.documentElement)obs();else document.addEventListener("DOMContentLoaded",obs);
+}
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
@@ -721,24 +835,24 @@ P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=funct
 /// "Add to Chrome" ke peramban non-Chrome. Madify punya tombol "Pasang di Madify" sendiri di kotak
 /// alamat, jadi semua rayuan itu disembunyikan agar halaman toko bersih dan identitas tetap Madify.
 const STOREFIX: &str = r#"(()=>{try{
-if(!/(^|\.)chromewebstore\.google\.com$/.test(location.hostname))return;
-const BAD=['switch to chrome','add to chrome','get chrome','choose chrome','download chrome','install chrome',"available on chrome",'to add this extension'];
+if(!/(^|\.)(chromewebstore\.google\.com|chrome\.google\.com)$/.test(location.hostname))return;
+const BAD=['switch to chrome','get chrome','choose chrome','download chrome','install chrome','available on chrome','to add this extension','beralih ke chrome','dapatkan chrome','unduh chrome','pasang chrome','tersedia di chrome','cambiar a chrome','obtener chrome','descargar chrome','切换到 chrome','获取 chrome','下载 chrome'];
 const bad=s=>{s=(s||'').toLowerCase();return BAD.some(b=>s.includes(b))};
 const scrub=()=>{
-  for(const d of document.querySelectorAll('[role=dialog],[role=alertdialog]')){ if(bad(d.innerText)) d.remove(); }
+  for(const d of document.querySelectorAll('[role=dialog],[role=alertdialog]')){ if(bad(d.textContent)) d.remove(); }
   for(const el of document.querySelectorAll('a,button,[role=button]')){
-    const t=(el.innerText||el.getAttribute('aria-label')||'').trim();
-    if(t && t.length<40 && bad(t)) el.style.display='none';
+    const t=(el.textContent||el.getAttribute('aria-label')||'').trim();
+    if(t && t.length<48 && bad(t)) el.style.display='none';
   }
-  for(const el of document.querySelectorAll('div[role=alert],section,div')){
-    const t=(el.innerText||'').trim();
-    if(t && t.length<90 && /^switch to chrome/i.test(t)) el.style.display='none';
+  for(const el of document.querySelectorAll('[role=alert],[role=banner]')){
+    const t=(el.textContent||'').trim();
+    if(t && t.length<120 && bad(t)) el.style.display='none';
   }
 };
 const go=()=>{try{scrub()}catch(e){}};
 go(); document.addEventListener('DOMContentLoaded',go);
-let q=false; const run=()=>{q=false;go()};
-new MutationObserver(()=>{if(!q){q=true;requestAnimationFrame(run)}}).observe(document.documentElement,{childList:true,subtree:true});
+let timer=0;
+new MutationObserver(()=>{if(!timer){timer=setTimeout(()=>{timer=0;go()},150)}}).observe(document.documentElement,{childList:true,subtree:true});
 }catch(e){}})()"#;
 
 /// Nomor versi Windows seperti yang dilaporkan browser Chromium.

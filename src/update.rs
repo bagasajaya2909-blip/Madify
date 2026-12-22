@@ -1,6 +1,8 @@
 //! Pembaruan: baca rilis terbaru di GitHub, unduh installernya, dan cocokkan sidik SHA-256.
 //! Alamat repo diambil dari `repository` di Cargo.toml.
-use crate::google::{http, sha256};
+use crate::google::{http, random_hex, sha256};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -12,7 +14,7 @@ pub struct News {
 
 pub enum Msg {
     News(News),
-    Ready(PathBuf),
+    Ready(PathBuf, String),
     Failed(String),
 }
 
@@ -58,16 +60,51 @@ pub fn check(api: &str, trusted: &str) -> Option<News> {
 }
 
 /// Unduh installer ke `dir`. Berkas yang sidiknya tidak cocok tidak pernah ditulis.
-pub fn fetch(n: &News, dir: &Path) -> Result<PathBuf, String> {
+pub fn fetch(n: &News, dir: &Path) -> Result<(PathBuf, String), String> {
     let raw = http("GET", &n.url, "", &[])?;
     let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
     if got != n.sha {
         return Err("SHA-256".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let file = dir.join(SETUP);
+    let ver: String = n.version.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let file = dir.join(format!("Madify-Setup-{ver}-{}.exe", random_hex(4)));
     std::fs::write(&file, raw).map_err(|e| e.to_string())?;
-    Ok(file)
+    Ok((file, n.sha.clone()))
+}
+
+/// Pastikan berkas installer di disk belum berubah sambil menguncinya dari penulisan, lalu jalankan.
+pub fn launch_verified(file: &Path, expected_sha: &str, current_exe: &Path) -> Result<(), String> {
+    const FILE_SHARE_READ: u32 = 1;
+    let mut locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(file)
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    locked.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    if got != expected_sha {
+        return Err("SHA-256".into());
+    }
+    std::process::Command::new(file)
+        .arg("--update")
+        .arg(current_exe)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    drop(locked);
+    Ok(())
+}
+
+/// Bersihkan sisa installer pembaruan sebelumnya di folder data.
+pub fn clean(dir: &Path) {
+    let folder = dir.join("pembaruan");
+    if let Ok(entries) = std::fs::read_dir(&folder) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(folder);
 }
 
 #[cfg(test)]

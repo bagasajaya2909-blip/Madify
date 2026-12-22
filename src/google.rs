@@ -64,6 +64,12 @@ fn random() -> Result<String, String> {
     }
 }
 
+pub fn random_hex(bytes: usize) -> String {
+    let mut b = vec![0u8; bytes];
+    let _ = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 pub fn sha256(s: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, s, &mut out) };
@@ -107,26 +113,94 @@ impl Drop for H {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Url<'a> {
+    host: &'a str,
+    port: u16,
+    path: String,
+    tls: bool,
+}
+
+fn split_url(url: &str) -> Result<Url<'_>, &'static str> {
+    let (scheme, rest) = url.split_once("://").ok_or("alamat")?;
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(cut);
+    if auth.is_empty() || auth.contains('@') || auth.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("alamat");
+    }
+    let (host, port_s) = if let Some(after) = auth.strip_prefix('[') {
+        let end = after.find(']').ok_or("alamat")?;
+        let h = &after[..end];
+        let rem = &after[end + 1..];
+        let p = if rem.is_empty() {
+            None
+        } else {
+            Some(rem.strip_prefix(':').ok_or("port")?)
+        };
+        (h, p)
+    } else {
+        match auth.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (auth, None),
+        }
+    };
+    if host.is_empty() || (!auth.starts_with('[') && host.contains(':')) {
+        return Err("alamat");
+    }
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => {
+            let local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+            if !local {
+                return Err("skema");
+            }
+            false
+        }
+        _ => return Err("skema"),
+    };
+    let port = match port_s {
+        Some(p) => {
+            let n: u16 = p.parse().map_err(|_| "port")?;
+            if n == 0 {
+                return Err("port");
+            }
+            n
+        }
+        None => if tls { 443 } else { 80 },
+    };
+    let path = if tail.is_empty() {
+        "/".into()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.into()
+    };
+    Ok(Url { host, port, path, tls })
+}
+
 pub fn http(method: &str, url: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     http_max(method, url, headers, body, 20_000_000)
 }
 
 pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize) -> Result<Vec<u8>, String> {
-    let (scheme, rest) = url.split_once("://").ok_or("alamat")?;
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let tls = scheme == "https";
-    let (host, port) = match host.split_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| "port")?),
-        None => (host, if tls { 443 } else { 80 }),
-    };
+    let u = split_url(url)?;
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
         let s = H(WinHttpOpen(w!("Madify"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
-        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000);
-        let c = H(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
-        let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        if s.0.is_null() {
+            return Err("sesi".into());
+        }
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+        let _ = WinHttpSetOption(Some(s.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
+        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 30_000, 30_000);
+        let c = H(WinHttpConnect(s.0, &HSTRING::from(u.host), u.port, 0));
+        if c.0.is_null() {
+            return Err("koneksi".into());
+        }
+        let flags = if u.tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let r = H(WinHttpOpenRequest(
-            c.0, &HSTRING::from(method), &HSTRING::from(if path.is_empty() { "/" } else { path }),
+            c.0, &HSTRING::from(method), &HSTRING::from(&u.path),
             PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags,
         ));
         if r.0.is_null() {
@@ -230,6 +304,21 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urai_url_http() {
+        assert_eq!(split_url("https://example.com?a=1#frag"), Ok(Url { host: "example.com", port: 443, path: "/?a=1".into(), tls: true }));
+        assert_eq!(split_url("https://[::1]:8443/x"), Ok(Url { host: "::1", port: 8443, path: "/x".into(), tls: true }));
+        assert_eq!(split_url("http://127.0.0.1:8080/cb?code=1"), Ok(Url { host: "127.0.0.1", port: 8080, path: "/cb?code=1".into(), tls: false }));
+        assert_eq!(split_url("http://localhost/x"), Ok(Url { host: "localhost", port: 80, path: "/x".into(), tls: false }));
+        assert_eq!(split_url("http://[::1]:9000"), Ok(Url { host: "::1", port: 9000, path: "/".into(), tls: false }));
+        assert!(split_url("http://example.com/x").is_err());
+        assert!(split_url("ftp://example.com/x").is_err());
+        assert!(split_url("https://example.com:0/x").is_err());
+        assert!(split_url("https://example.com:abc/x").is_err());
+        assert!(split_url("https://user@example.com/x").is_err());
+        assert!(split_url("https://::1/x").is_err());
+    }
 
     #[test]
     fn penyandian() {

@@ -355,3 +355,28 @@ Lipat grup|Collapse group|Contraer grupo|折叠分组
 Buka grup|Expand group|Expandir grupo|展开分组
 Keluarkan dari grup|Remove from group|Quitar del grupo|移出分组
 Nama grup|Group name|Nombre del grupo|分组名称
+# Ekstensi 1.2.0
+Pilih berkas ekstensi (.crx)|Choose extension file (.crx)|Elegir archivo de extensión (.crx)|选择扩展文件 (.crx)
+Pilih folder ekstensi|Choose extension folder|Elegir carpeta de extensión|选择扩展文件夹
+Mode pengembang|Developer mode|Modo desarrollador|开发者模式
+Muat folder|Load folder|Cargar carpeta|加载文件夹
+Pasang .crx|Install .crx|Instalar .crx|安装 .crx
+Periksa pembaruan|Check for updates|Buscar actualizaciones|检查更新
+Memeriksa…|Checking…|Buscando…|正在检查…
+Terakhir dicek {}|Last checked {}|Última comprobación {}|上次检查 {}
+{} butuh izin baru|{} needs new permissions|{} necesita nuevos permisos|{} 需要新权限
+Versi {} ke {}|Version {} to {}|Versión {} a {}|版本 {} 到 {}
+Setujui|Approve|Aprobar|批准
+Tolak|Decline|Rechazar|拒绝
+Pembaruan {} disetujui. Buka ulang Madify atau muat ulang halaman agar versi baru aktif.|Update for {} approved. Restart Madify or reload pages to use the new version.|Actualización de {} aprobada. Reinicia Madify o recarga las páginas para usar la nueva versión.|已批准 {} 的更新。请重启 Madify 或刷新页面以启用新版本。
+Semua ekstensi sudah versi terbaru.|All extensions are up to date.|Todas las extensiones están actualizadas.|所有扩展均为最新版本。
+{} pembaruan siap dipasang saat Madify dibuka ulang.|{} updates ready to install on next restart.|{} actualizaciones listas para el próximo reinicio.|{} 个更新将在下次重启时安装。
+Opsi|Options|Opciones|选项
+Detail ekstensi|Extension details|Detalles de la extensión|扩展详情
+Sumber|Source|Origen|来源
+Folder lokal|Local folder|Carpeta local|本地文件夹
+Berkas .crx|Local .crx file|Archivo .crx local|本地 .crx 文件
+Izin|Permissions|Permisos|权限
+ID Ekstensi|Extension ID|ID de extensión|扩展 ID
+Folder sumber tidak ditemukan.|Source folder not found.|No se encontró la carpeta de origen.|未找到源文件夹。
+{} sudah dimuat ulang.|{} has been reloaded.|Se recargó {}.|已重新加载 {}。

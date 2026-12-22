@@ -4,6 +4,7 @@ use crate::lang::{tr, trf};
 use serde_json::Value;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use windows::Win32::Security::Cryptography::*;
 
 pub const STORE: &str = "https://chromewebstore.google.com/category/extensions";
 const MAX: usize = 120_000_000;
@@ -24,23 +25,65 @@ pub struct Info {
 }
 
 pub enum Msg {
-    Ready(String, Info),
+    /// Unduhan/pembongkaran siap dikonfirmasi: (id, info, dari berkas .crx lokal).
+    Ready(String, Info, bool),
     Failed(String),
+    Refreshed {
+        updated: usize,
+        approvals: Vec<(String, Info, Vec<String>)>,
+        manual: bool,
+        checked_at: u64,
+    },
+}
+
+pub enum Refresh {
+    None,
+    Staged,
+    NeedsApproval(Box<Info>, Vec<String>),
 }
 
 fn valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
-/// Id ekstensi bila alamat ini halaman ekstensi di Chrome Web Store.
+/// Id ekstensi bila alamat ini halaman ekstensi di Chrome Web Store (domain baru/lama, termasuk `/u/N/`).
 pub fn store_id(url: &str) -> Option<&str> {
-    let path = url.strip_prefix("https://chromewebstore.google.com/")?;
+    let path = url
+        .strip_prefix("https://chromewebstore.google.com/")
+        .or_else(|| url.strip_prefix("https://chrome.google.com/"))?;
     let path = path.split(['?', '#']).next()?;
-    path.starts_with("detail/").then(|| path.split('/').find(|p| valid(p)))?
+    let path = match path.strip_prefix("u/") {
+        Some(rest) => rest.split_once('/').map_or(path, |(_, tail)| tail),
+        None => path,
+    };
+    let rest = path.strip_prefix("detail/").or_else(|| path.strip_prefix("webstore/detail/"))?;
+    rest.split('/').find(|p| valid(p))
+}
+
+/// Ekstrak ID ekstensi 32 huruf dari nama berkas `.crx` (mis. `gighmmpiobklfepjocnamgkkbiglidom_28306.crx`).
+pub fn id_from_crx_name(name: &str) -> Option<String> {
+    let base = Path::new(name).file_name()?.to_str()?;
+    let stem = base.strip_suffix(".crx").or_else(|| base.strip_suffix(".CRX"))?;
+    let cand = stem.split(['_', '-', '.']).next()?.to_ascii_lowercase();
+    valid(&cand).then_some(cand)
 }
 
 pub fn folder(dir: &Path, id: &str) -> PathBuf {
     dir.join("ekstensi").join(id)
+}
+
+pub fn pending_folder(dir: &Path, id: &str) -> PathBuf {
+    dir.join("ekstensi").join(format!("{id}.baru"))
+}
+
+/// Izin baru yang diminta `new` dibandingkan `old`, dalam bahasa pengguna.
+pub fn extra_access(old: &Info, new: &Info) -> Vec<String> {
+    let added: Vec<String> = new.wants.iter().filter(|w| !old.wants.contains(w)).cloned().collect();
+    if added.is_empty() { vec![] } else { access(&added) }
+}
+
+pub fn has_extra_wants(old: &Info, new: &Info) -> bool {
+    new.wants.iter().any(|w| !old.wants.contains(w))
 }
 
 fn varint(b: &mut &[u8]) -> Option<u64> {
@@ -56,36 +99,199 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// Isian bertipe byte dari satu pesan protobuf: (nomor, isi).
+/// Isian bertipe byte dari satu pesan protobuf: (nomor, isi). Field tipe lain dilewati.
 fn fields(mut b: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut out = vec![];
     while !b.is_empty() {
         let tag = varint(&mut b)?;
-        if tag & 7 != 2 {
-            return None;
+        match tag & 7 {
+            0 => {
+                varint(&mut b)?;
+            }
+            1 => b = b.get(8..)?,
+            2 => {
+                let n = varint(&mut b)? as usize;
+                out.push((tag >> 3, b.get(..n)?));
+                b = &b[n..];
+            }
+            5 => b = b.get(4..)?,
+            _ => return None,
         }
-        let n = varint(&mut b)? as usize;
-        out.push((tag >> 3, b.get(..n)?));
-        b = &b[n..];
     }
     Some(out)
 }
 
-/// Pisahkan paket CRX3 menjadi kunci publik pemiliknya dan arsip ZIP-nya.
-/// Paket yang kuncinya bukan milik `id` ditolak.
-fn split<'a>(raw: &'a [u8], id: &str) -> Option<(&'a [u8], &'a [u8])> {
+fn id_from_raw(raw16: &[u8]) -> Option<String> {
+    if raw16.len() != 16 {
+        return None;
+    }
+    Some(raw16.iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect())
+}
+
+fn sha256_parts(parts: &[&[u8]]) -> Option<[u8; 32]> {
+    struct HashGuard(BCRYPT_HASH_HANDLE);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                let _ = unsafe { BCryptDestroyHash(self.0) };
+            }
+        }
+    }
+    unsafe {
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        if BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0).is_err() {
+            return None;
+        }
+        let guard = HashGuard(h);
+        for p in parts {
+            if BCryptHashData(guard.0, p, 0).is_err() {
+                return None;
+            }
+        }
+        let mut out = [0u8; 32];
+        if BCryptFinishHash(guard.0, &mut out, 0).is_err() {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+fn asn1_len(b: &mut &[u8]) -> Option<usize> {
+    let (&first, rest) = b.split_first()?;
+    *b = rest;
+    if first & 0x80 == 0 {
+        return Some(first as usize);
+    }
+    let count = (first & 0x7f) as usize;
+    if count == 0 || count > 4 {
+        return None;
+    }
+    let len_bytes = b.get(..count)?;
+    *b = &b[count..];
+    let mut n = 0usize;
+    for &x in len_bytes {
+        n = (n << 8) | x as usize;
+    }
+    Some(n)
+}
+
+/// Konversi tanda tangan ECDSA DER (`SEQUENCE { INTEGER r, INTEGER s }`) ke format P1363 (`r || s`).
+fn der_ecdsa_to_p1363(mut der: &[u8], coord: usize) -> Option<Vec<u8>> {
+    if *der.first()? != 0x30 {
+        return None;
+    }
+    der = &der[1..];
+    let seq_len = asn1_len(&mut der)?;
+    if seq_len != der.len() {
+        return None;
+    }
+    let mut out = vec![0u8; coord * 2];
+    for part in 0..2 {
+        if *der.first()? != 0x02 {
+            return None;
+        }
+        der = &der[1..];
+        let n = asn1_len(&mut der)?;
+        let mut val = der.get(..n)?;
+        der = &der[n..];
+        if val.is_empty() {
+            return None;
+        }
+        if val.len() > 1 && val[0] == 0 {
+            val = &val[1..];
+        }
+        if val.len() > coord {
+            return None;
+        }
+        let start = part * coord + (coord - val.len());
+        out[start..start + val.len()].copy_from_slice(val);
+    }
+    der.is_empty().then_some(out)
+}
+
+/// Verifikasi satu bukti tanda tangan CRX3 (RSA PKCS#1 v1.5 SHA-256 atau ECDSA SHA-256) via CNG.
+fn verify_proof(is_rsa: bool, key_der: &[u8], sig: &[u8], digest: &[u8; 32]) -> bool {
+    struct KeyGuard(BCRYPT_KEY_HANDLE);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                let _ = unsafe { BCryptDestroyKey(self.0) };
+            }
+        }
+    }
+    unsafe {
+        let mut cb = 0u32;
+        if CryptDecodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, key_der, 0, None, None, &mut cb).is_err() || cb == 0 {
+            return false;
+        }
+        let words = (cb as usize).div_ceil(size_of::<usize>());
+        let mut aligned = vec![0usize; words];
+        if CryptDecodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, key_der, 0, None, Some(aligned.as_mut_ptr() as *mut _), &mut cb).is_err() {
+            return false;
+        }
+        let mut hkey = BCRYPT_KEY_HANDLE::default();
+        if CryptImportPublicKeyInfoEx2(
+            X509_ASN_ENCODING,
+            aligned.as_ptr() as *const CERT_PUBLIC_KEY_INFO,
+            CRYPT_IMPORT_PUBLIC_KEY_FLAGS(0),
+            None,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let guard = KeyGuard(hkey);
+        if is_rsa {
+            let pad = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: BCRYPT_SHA256_ALGORITHM };
+            BCryptVerifySignature(guard.0, Some(&pad as *const _ as *const _), digest, sig, BCRYPT_PAD_PKCS1).is_ok()
+        } else {
+            let mut bits = [0u8; 4];
+            let mut got = 0u32;
+            if BCryptGetProperty(BCRYPT_HANDLE(guard.0 .0), BCRYPT_KEY_LENGTH, Some(&mut bits), &mut got, 0).is_err() || got != 4 {
+                return false;
+            }
+            let coord = (u32::from_ne_bytes(bits) as usize).div_ceil(8);
+            if coord == 0 {
+                return false;
+            }
+            let Some(p1363) = der_ecdsa_to_p1363(sig, coord) else { return false };
+            BCryptVerifySignature(guard.0, None, digest, &p1363, BCRYPT_FLAGS(0)).is_ok()
+        }
+    }
+}
+
+/// Pisahkan paket CRX3 menjadi (id, kunci publik pemilik, arsip ZIP) setelah memverifikasi
+/// bahwa `signed_header_data.crx_id` cocok dengan kunci publik dan tanda tangan kriptografinya valid.
+fn split<'a>(raw: &'a [u8], expected_id: Option<&str>) -> Option<(String, &'a [u8], &'a [u8])> {
     let num = |at: usize| Some(u32::from_le_bytes(raw.get(at..at + 4)?.try_into().ok()?) as usize);
     if !raw.starts_with(b"Cr24") || num(4)? != 3 {
         return None;
     }
     let end = num(8)?.checked_add(12)?;
     let (head, zip) = (raw.get(12..end)?, raw.get(end..)?);
-    let key = fields(head)?.into_iter().filter(|f| f.0 == 2 || f.0 == 3).find_map(|(_, proof)| {
-        let key = fields(proof)?.into_iter().find(|f| f.0 == 1)?.1;
-        let own: String = sha256(key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
-        (own == id).then_some(key)
+    if !zip.starts_with(b"PK") {
+        return None;
+    }
+    let head_fields = fields(head)?;
+    let signed_header_data = head_fields.iter().find(|f| f.0 == 10_000)?.1;
+    let crx_id = fields(signed_header_data)?.into_iter().find(|f| f.0 == 1)?.1;
+    let id = id_from_raw(crx_id)?;
+    if expected_id.is_some_and(|want| want != id) {
+        return None;
+    }
+    let shd_len = u32::try_from(signed_header_data.len()).ok()?.to_le_bytes();
+    let digest = sha256_parts(&[b"CRX3 SignedData\0", &shd_len, signed_header_data, zip])?;
+    let key = head_fields.iter().filter(|f| f.0 == 2 || f.0 == 3).find_map(|(tag, proof)| {
+        let pf = fields(proof)?;
+        let key = pf.iter().find(|f| f.0 == 1)?.1;
+        let sig = pf.iter().find(|f| f.0 == 2)?.1;
+        if &sha256(key)[..16] != crx_id {
+            return None;
+        }
+        verify_proof(*tag == 2, key, sig, &digest).then_some(key)
     })?;
-    zip.starts_with(b"PK").then_some((key, zip))
+    Some((id, key, zip))
 }
 
 fn b64(b: &[u8]) -> String {
@@ -192,7 +398,7 @@ pub fn read(dir: &Path) -> Result<Info, String> {
 }
 
 fn address(id: &str, version: &str, response: &str) -> String {
-    let engine = crate::engine::version().split(' ').next().unwrap_or("120.0.0.0");
+    let engine = crate::engine::version().split(' ').next().filter(|s| !s.is_empty()).unwrap_or("120.0.0.0");
     format!(
         "https://clients2.google.com/service/update2/crx?response={response}&os=win&arch=x64&os_arch=x86_64&prod=chromiumcrx\
          &prodchannel=&prodversion={engine}&lang={}&acceptformat=crx3&x=id%3D{id}{version}%26uc",
@@ -211,7 +417,7 @@ pub fn fetch(dir: &Path, id: &str) -> Result<Info, String> {
         "HTTP 204" | "HTTP 404" => tr("Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.").into(),
         _ => e,
     })?;
-    let (key, zip) = split(&raw, id).ok_or_else(bad)?;
+    let (_, key, zip) = split(&raw, Some(id)).ok_or_else(bad)?;
     unpack(dir, id, key, zip)
 }
 
@@ -282,17 +488,79 @@ fn offered(xml: &str) -> Option<&str> {
     (t.contains("status=\"ok\"") && !v.is_empty()).then_some(v)
 }
 
+/// Baca berkas `.crx` lokal, verifikasi tanda tangan CRX3, lalu siapkan di `<id>.baru`.
+pub fn fetch_file(dir: &Path, path: &Path) -> Result<(String, Info), String> {
+    let bad = || tr("Paket ekstensinya rusak.").to_string();
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() as usize > MAX {
+        return Err(bad());
+    }
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (id, key, zip) = split(&raw, None).ok_or_else(bad)?;
+    let info = unpack(dir, &id, key, zip)?;
+    Ok((id, info))
+}
+
+fn copy_tree(src: &Path, dst: &Path, depth: u32) -> std::io::Result<()> {
+    if depth > 32 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "_metadata" || name == ".git" {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(&name);
+        if ft.is_dir() {
+            copy_tree(&entry.path(), &target, depth + 1)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validasi folder ekstensi pengembang, salin ke `ekstensi/<slot>`, dan kembalikan infonya.
+pub fn stage_folder(dir: &Path, src: &Path, slot: &str) -> Result<Info, String> {
+    let _ = read(src)?;
+    let e = |e: std::io::Error| e.to_string();
+    let new = dir.join("ekstensi").join(format!("{slot}.baru"));
+    if new.exists() {
+        std::fs::remove_dir_all(&new).map_err(e)?;
+    }
+    let res = copy_tree(src, &new, 0).map_err(e).and_then(|_| {
+        let info = read(&new)?;
+        swap(dir, slot).map_err(e)?;
+        Ok(info)
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&new);
+    }
+    res
+}
+
 /// Siapkan versi baru sebuah ekstensi; dipakai saat Madify dibuka berikutnya.
-/// Versi yang meminta izin tambahan tidak dipasang diam-diam.
-pub fn refresh(dir: &Path, id: &str, now: &Info) {
+/// Bila versi baru meminta izin tambahan, paket tetap disimpan di `.baru` untuk diminta persetujuan pengguna.
+pub fn refresh(dir: &Path, id: &str, now: &Info) -> Refresh {
     let ask = address(id, &format!("%26v%3D{}", now.version), "updatecheck");
-    let Ok(raw) = http_max("GET", &ask, "", &[], 1_000_000) else { return };
+    let Ok(raw) = http_max("GET", &ask, "", &[], 1_000_000) else { return Refresh::None };
     let xml = String::from_utf8_lossy(&raw);
     if offered(&xml).is_none_or(|v| v == now.version) {
-        return;
+        return Refresh::None;
     }
-    if fetch(dir, id).is_ok_and(|i| i.wants.iter().any(|w| !now.wants.contains(w))) {
-        discard(dir, id);
+    match fetch(dir, id) {
+        Ok(new) if has_extra_wants(now, &new) => {
+            let added = extra_access(now, &new);
+            Refresh::NeedsApproval(Box::new(new), added)
+        }
+        Ok(_) => Refresh::Staged,
+        Err(_) => Refresh::None,
     }
 }
 
@@ -305,28 +573,136 @@ mod tests {
         let id = "ddkjiahejlhfcafbddmgiahcphecmpfh";
         assert_eq!(store_id(&format!("https://chromewebstore.google.com/detail/ublock-origin-lite/{id}?hl=en")), Some(id));
         assert_eq!(store_id(&format!("https://chromewebstore.google.com/detail/{id}")), Some(id));
+        assert_eq!(store_id(&format!("https://chromewebstore.google.com/u/0/detail/adblock/{id}")), Some(id));
+        assert_eq!(store_id(&format!("https://chrome.google.com/webstore/detail/adblock/{id}?hl=id")), Some(id));
         assert_eq!(store_id("https://chromewebstore.google.com/category/extensions"), None);
         assert_eq!(store_id(&format!("https://palsu.com/detail/x/{id}")), None);
+        assert_eq!(id_from_crx_name("gighmmpiobklfepjocnamgkkbiglidom_28306.crx").as_deref(), Some("gighmmpiobklfepjocnamgkkbiglidom"));
+        assert_eq!(id_from_crx_name("C:\\Downloads\\GIGHMMPIOBKLFEPJOCNAMGKKBIGLIDOM_6_58_1_0.crx").as_deref(), Some("gighmmpiobklfepjocnamgkkbiglidom"));
+        assert_eq!(id_from_crx_name("biasa.zip"), None);
+    }
+
+    fn pb_bytes(field: u64, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
+        let mut v = (field << 3) | 2;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        let mut n = data.len() as u64;
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn der_int(mut b: &[u8]) -> Vec<u8> {
+        while b.len() > 1 && b[0] == 0 {
+            b = &b[1..];
+        }
+        let mut out = vec![0x02];
+        let pad = b[0] & 0x80 != 0;
+        out.push((b.len() + pad as usize) as u8);
+        if pad {
+            out.push(0);
+        }
+        out.extend_from_slice(b);
+        out
     }
 
     #[test]
     fn paket_crx() {
-        let key = b"kunci-publik";
-        let id: String = sha256(key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
-        let mut proof = vec![0x0a, key.len() as u8];
-        proof.extend(key);
-        let mut head = vec![0x12, proof.len() as u8];
-        head.extend(&proof);
+        // Bangun paket CRX3 bertanda tangan ECDSA P-256 sungguhan memakai CNG.
+        let mut hkey = BCRYPT_KEY_HANDLE::default();
+        unsafe {
+            assert!(BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut hkey, 256, 0).is_ok());
+            assert!(BCryptFinalizeKeyPair(hkey, 0).is_ok());
+        }
+        let mut blob_len = 0u32;
+        unsafe { assert!(BCryptExportKey(hkey, None, BCRYPT_ECCPUBLIC_BLOB, None, &mut blob_len, 0).is_ok()) };
+        let mut blob = vec![0u8; blob_len as usize];
+        unsafe { assert!(BCryptExportKey(hkey, None, BCRYPT_ECCPUBLIC_BLOB, Some(&mut blob), &mut blob_len, 0).is_ok()) };
+        // BCRYPT_ECCKEY_BLOB header = 8 byte (dwMagic + cbKey), diikuti X (32 byte) dan Y (32 byte).
+        assert_eq!(blob.len(), 8 + 64);
+        let mut spki: Vec<u8> = vec![
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+            0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        ];
+        spki.extend_from_slice(&blob[8..]);
+        let crx_id_raw = &sha256(&spki)[..16];
+        let id = id_from_raw(crx_id_raw).unwrap();
+        let shd = pb_bytes(1, crx_id_raw);
+        let zip = b"PK isi zip uji";
+        let digest = sha256_parts(&[b"CRX3 SignedData\0", &(shd.len() as u32).to_le_bytes(), &shd, zip]).unwrap();
+        let mut sig_raw = [0u8; 64];
+        let mut sig_len = 0u32;
+        unsafe {
+            assert!(BCryptSignHash(hkey, None, &digest, Some(&mut sig_raw), &mut sig_len, BCRYPT_FLAGS(0)).is_ok());
+            let _ = BCryptDestroyKey(hkey);
+        }
+        assert_eq!(sig_len, 64);
+        let mut der_body = der_int(&sig_raw[..32]);
+        der_body.extend(der_int(&sig_raw[32..]));
+        let mut sig_der = vec![0x30, der_body.len() as u8];
+        sig_der.extend(der_body);
+
+        let mut proof = pb_bytes(1, &spki);
+        proof.extend(pb_bytes(2, &sig_der));
+        let mut head = pb_bytes(3, &proof);
+        head.extend(pb_bytes(10_000, &shd));
+
         let mut raw = b"Cr24\x03\0\0\0".to_vec();
         raw.extend((head.len() as u32).to_le_bytes());
         raw.extend(&head);
-        raw.extend(b"PK isi");
-        assert_eq!(split(&raw, &id), Some((&key[..], &b"PK isi"[..])));
-        assert_eq!(split(&raw, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), None);
-        for n in 0..raw.len() - 6 {
-            assert_eq!(split(&raw[..n], &id), None);
+        raw.extend(zip);
+
+        assert_eq!(split(&raw, Some(&id)), Some((id.clone(), spki.as_slice(), &zip[..])));
+        assert_eq!(split(&raw, None), Some((id.clone(), spki.as_slice(), &zip[..])));
+        assert_eq!(split(&raw, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), None);
+        // Ubah 1 byte di ZIP -> tanda tangan harus menolak.
+        let mut tampered = raw.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(split(&tampered, Some(&id)), None);
+        // Ubah 1 byte di header -> tanda tangan harus menolak.
+        let mut bad_sig = raw.clone();
+        let last_head = 12 + head.len() - 1;
+        bad_sig[last_head] ^= 1;
+        assert_eq!(split(&bad_sig, Some(&id)), None);
+        // Potong di mana saja sebelum akhir ZIP -> ditolak.
+        for n in 0..raw.len() - 1 {
+            assert_eq!(split(&raw[..n], Some(&id)), None);
         }
         assert_eq!((b64(b"abcd"), b64(b"abc")), ("YWJjZA==".into(), "YWJj".into()));
+    }
+
+    #[test]
+    fn paket_crx_nyata() {
+        let Some(p) = std::env::var_os("MADIFY_UJI_CRX") else { return };
+        let raw = std::fs::read(&p).expect("baca crx");
+        let (id, key, zip) = split(&raw, None).expect("verifikasi CRX3 nyata gagal");
+        assert_eq!(id.len(), 32);
+        assert!(!key.is_empty());
+        assert!(zip.starts_with(b"PK"));
+        let dir = std::env::temp_dir().join(format!("madify-uji-crx-{}", std::process::id()));
+        let info = unpack(&dir, &id, key, zip).expect("unpack CRX3 nyata gagal");
+        assert!(!info.name.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -67,10 +67,27 @@ mod tests {
     /// Setiap teks yang dilewatkan ke tr/trf di kode harus ada di kamus.
     #[test]
     fn semua_kunci_ada() {
-        for src in [include_str!("app.rs"), include_str!("ui.rs"), include_str!("dl.rs"), include_str!("intro.rs"), include_str!("../setup/src/main.rs")] {
-            for part in src.split("tr(\"").skip(1).chain(src.split("trf(\"").skip(1)) {
-                let key = part.split('"').next().unwrap_or("").replace("\\u{", "");
-                assert!(table().contains_key(key.as_str()), "belum diterjemahkan: {key}");
+        for src in [
+            include_str!("app.rs"),
+            include_str!("ui.rs"),
+            include_str!("dl.rs"),
+            include_str!("intro.rs"),
+            include_str!("ext.rs"),
+            include_str!("crx.rs"),
+            include_str!("main.rs"),
+            include_str!("../setup/src/main.rs"),
+        ] {
+            for pat in ["tr(\"", "trf(\""] {
+                let mut rest = src;
+                while let Some(pos) = rest.find(pat) {
+                    let prev = rest[..pos].chars().next_back();
+                    rest = &rest[pos + pat.len()..];
+                    if prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let key = rest.split('"').next().unwrap_or("").replace("\\u{", "");
+                    assert!(table().contains_key(key.as_str()), "belum diterjemahkan: {key}");
+                }
             }
         }
         assert_eq!(trf("{} mnt {} dtk", &[&1, &2]), "1 min 2 s");

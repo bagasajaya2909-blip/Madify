@@ -198,7 +198,7 @@ fn batik(x: f32, y: f32, ar: f32) -> Rgb {
     let ember = mix(hex(0x4a0f1c), hex(0xff5a2a), 0.10 + 0.90 * light);
     let mut c = cloth;
     // empat kelopak lonjong ke arah diagonal
-    let (a, b) = ((fx + fy) * 0.7071, (fx - fy) * 0.7071);
+    let (a, b) = ((fx + fy) * std::f32::consts::FRAC_1_SQRT_2, (fx - fy) * std::f32::consts::FRAC_1_SQRT_2);
     let petal = |along: f32, across: f32| ((along.abs() - 0.36) / 0.29).powi(2) + (across / 0.165).powi(2);
     let p = petal(a, b).min(petal(b, a)).sqrt();
     c = mix(c, ember, smooth(1.0, 0.94, p) * 0.55);

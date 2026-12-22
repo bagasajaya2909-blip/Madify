@@ -170,6 +170,10 @@ impl App {
         let Some(d) = self.dls.get_mut(i) else { return };
         match (what, &d.op) {
             (0 | 3, _) if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
+            (0, _) if d.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) => {
+                let p = d.path.clone();
+                self.ext_event(ExtEv::InstallCrxFile(p));
+            }
             (0, _) => unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },

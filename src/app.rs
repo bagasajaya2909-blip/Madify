@@ -68,10 +68,21 @@ pub enum Cmd {
 }
 
 pub enum ExtEv {
-    /// Pengguna setuju memasang ekstensi yang sudah disiapkan.
-    Install(String),
-    /// Mesin selesai memuatnya, atau menolaknya.
-    Added(String, windows::core::Result<bool>),
+    /// Pengguna setuju memasang ekstensi yang sudah disiapkan: (id, dari berkas .crx lokal).
+    Install(String, bool),
+    /// Mesin selesai memuatnya (id asli dari mesin, aktif), atau menolaknya.
+    Added(String, windows::core::Result<(String, bool)>),
+    /// Unduhan .crx dari Chrome Web Store ditangkap WebView2 -> pasang lewat alur Madify.
+    InstallFromStore(Option<String>, u64),
+    /// Pasang berkas `.crx` lokal (dialog atau seret-lepas).
+    InstallCrxFile(PathBuf),
+    /// Pasang folder ekstensi pengembang.
+    InstallFolder(PathBuf),
+    /// Setujui atau tolak pembaruan ekstensi yang meminta izin tambahan.
+    ApproveUpdate(String),
+    RejectUpdate(String),
+    /// Muat ulang ekstensi mode pengembang dari folder asalnya.
+    Reload(String),
     Remove(String),
     Gone(String),
     Open(String),
@@ -181,8 +192,10 @@ pub enum Modal {
     ExtMenu,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
     ExtOne(usize),
-    AskExt(String, crate::crx::Info),
+    AskExt(String, Box<crate::crx::Info>, bool),
     AskExtGone(String),
+    PickCrx,
+    PickExtFolder,
     Meter,
     PickImage,
     Msg(String),
@@ -340,8 +353,10 @@ pub struct App {
     next_id: u64,
     closed: Vec<(String, String)>,
     icons: HashMap<String, Rc<Image>>,
+    icon_order: VecDeque<String>,
     /// Byte PNG favicon terbaru per host, untuk disimpan saat situs di-bookmark.
     fav_bytes: HashMap<String, Vec<u8>>,
+    fav_order: VecDeque<String>,
     /// Daftar grup tab (indeks = id grup - 1).
     groups: Vec<store::Group>,
     modals: Vec<Modal>,
@@ -411,6 +426,9 @@ pub struct App {
     /// Daftar ekstensi sudah dicocokkan dengan mesin yang sedang menyala.
     ext_synced: bool,
     ext_asked: Option<Instant>,
+    ext_checked_at: Option<u64>,
+    ext_checking: bool,
+    ext_detail: Option<String>,
     ext_tx: std::sync::mpsc::Sender<crate::crx::Msg>,
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
 }
@@ -527,7 +545,9 @@ impl App {
             next_id: 1,
             closed: vec![],
             icons: HashMap::new(),
+            icon_order: VecDeque::new(),
             fav_bytes: HashMap::new(),
+            fav_order: VecDeque::new(),
             groups: Vec::new(),
             modals: vec![],
             dpi: dpi as i32,
@@ -586,10 +606,16 @@ impl App {
             ext_busy: None,
             ext_synced: false,
             ext_asked: None,
+            ext_checked_at: None,
+            ext_checking: false,
+            ext_detail: None,
             ext_tx,
             ext_rx,
         };
         lang::set(app.set.lang);
+        if !app.private {
+            update::clean(&app.dir);
+        }
         app.load_dls();
         app.load_exts();
         app.load_icons();
@@ -761,10 +787,8 @@ impl App {
         let i = i.min(self.tabs.len() - 1);
         self.cur().seen = Instant::now();
         self.active = i;
-        if self.tabs[i].group != 0 {
-            if let Some(g) = self.groups.get_mut(self.tabs[i].group as usize - 1) {
-                g.collapsed = false;
-            }
+        if let Some(g) = self.tabs[i].group.checked_sub(1).and_then(|idx| self.groups.get_mut(idx as usize)) {
+            g.collapsed = false;
         }
         self.scroll = 0;
         self.typed = false;
@@ -877,10 +901,10 @@ impl App {
             return;
         }
         self.fetching = true;
-        let dir = std::env::temp_dir().join("Madify-Update");
+        let dir = self.dir.join("pembaruan");
         self.update_job(move || {
             Some(match update::fetch(&n, &dir) {
-                Ok(f) => update::Msg::Ready(f),
+                Ok((f, sha)) => update::Msg::Ready(f, sha),
                 Err(e) => update::Msg::Failed(e),
             })
         });
@@ -891,13 +915,15 @@ impl App {
         let fail = |e: String| Modal::Msg(format!("{}\n\n{e}", tr("Pembaruan gagal. Coba lagi nanti.")));
         match m {
             update::Msg::News(n) => self.news = Some(n),
-            update::Msg::Ready(setup) => {
+            update::Msg::Ready(setup, sha) => {
                 // Installer menunggu Madify tertutup, mengganti exe ini, lalu membukanya lagi.
                 self.fetching = false;
-                let r = std::env::current_exe().and_then(|e| std::process::Command::new(setup).arg("--update").arg(e).spawn());
+                let r = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|e| update::launch_verified(&setup, &sha, &e));
                 match r {
-                    Ok(_) => self.handle(Ev::ForceQuit),
-                    Err(e) => self.modals.push(fail(e.to_string())),
+                    Ok(()) => self.handle(Ev::ForceQuit),
+                    Err(e) => self.modals.push(fail(e)),
                 }
             }
             update::Msg::Failed(e) => {
@@ -1220,8 +1246,15 @@ impl App {
                     let host = host_of(&self.tabs[i].url).to_string();
                     let img = img.map(Rc::new);
                     if let Some(m) = &img {
-                        if self.icons.len() > 200 {
-                            self.icons.clear();
+                        if !self.icons.contains_key(&host) {
+                            while self.icons.len() >= 200 {
+                                if let Some(old) = self.icon_order.pop_front() {
+                                    self.icons.remove(&old);
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.icon_order.push_back(host.clone());
                         }
                         self.icons.insert(host.clone(), m.clone());
                     }
@@ -1230,8 +1263,15 @@ impl App {
                         if self.marks.iter().any(|b| host_of(&b.url) == host) {
                             let _ = std::fs::write(store::icon_file(&self.dir, &host), &bytes);
                         }
-                        if self.fav_bytes.len() > 60 {
-                            self.fav_bytes.clear();
+                        if !self.fav_bytes.contains_key(&host) {
+                            while self.fav_bytes.len() >= 60 {
+                                if let Some(old) = self.fav_order.pop_front() {
+                                    self.fav_bytes.remove(&old);
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.fav_order.push_back(host.clone());
                         }
                         self.fav_bytes.insert(host, bytes);
                     }
@@ -1333,20 +1373,21 @@ impl App {
                 }
             }
             Ev::Recolor(g, c) => {
-                if let Some(info) = self.groups.get_mut(g as usize - 1) {
+                if let Some(info) = g.checked_sub(1).and_then(|idx| self.groups.get_mut(idx as usize)) {
                     info.color = c;
                     self.save_all();
                 }
             }
             Ev::Collapse(g) => {
-                let collapsing = self.groups.get(g as usize - 1).is_some_and(|i| !i.collapsed);
+                let Some(idx) = g.checked_sub(1).map(|i| i as usize) else { return };
+                let collapsing = self.groups.get(idx).is_some_and(|i| !i.collapsed);
                 if collapsing && self.tabs[self.active].group == g {
                     match (0..self.tabs.len()).find(|&j| self.tabs[j].group != g) {
                         Some(j) => self.activate(j),
                         None => return,
                     }
                 }
-                if let Some(info) = self.groups.get_mut(g as usize - 1) {
+                if let Some(info) = self.groups.get_mut(idx) {
                     info.collapsed = collapsing;
                     self.save_all();
                 }
@@ -1458,11 +1499,9 @@ impl App {
             }
             Ev::UrlEnter => {
                 let t = self.edit_text();
-                if !t.trim().is_empty() {
-                    if !self.typed_dns(&t) {
-                        let u = store::resolve(&t, self.set.engine);
-                        self.navigate(&u);
-                    }
+                if !t.trim().is_empty() && !self.typed_dns(&t) {
+                    let u = store::resolve(&t, self.set.engine);
+                    self.navigate(&u);
                 }
             }
             Ev::UrlEsc => {
@@ -1482,8 +1521,9 @@ impl App {
                     self.sugg_sel = if self.sugg_sel < 0 && d < 0 { n - 1 } else { (self.sugg_sel + d).rem_euclid(n) };
                     let u = self.sugg[self.sugg_sel as usize].url.clone();
                     self.set_edit(&u);
+                    let pos = u.encode_utf16().count();
                     unsafe {
-                        SendMessageW(self.edit, 0x00B1, Some(WPARAM(u.len())), Some(LPARAM(u.len() as isize)));
+                        SendMessageW(self.edit, 0x00B1, Some(WPARAM(pos)), Some(LPARAM(pos as isize)));
                         let _ = InvalidateRect(Some(self.popup), None, false);
                     }
                 }
@@ -1932,7 +1972,7 @@ impl App {
         let name = format!("wallpaper-{}.{ext}", now());
         match std::fs::copy(&src, self.dir.join(&name)) {
             Ok(_) => {
-                let old = self.set.wallpaper.strip_prefix("file:").map(|n| self.dir.join(n));
+                let old = self.set.wallpaper.strip_prefix("file:").and_then(|n| store::wall_file(&self.dir, n));
                 self.set.wallpaper = format!("file:{name}");
                 self.wall = None;
                 self.save_settings();
@@ -2283,6 +2323,16 @@ fn run_modal(m: Modal) {
         Modal::PickImage => {
             if let Some(p) = crate::pick_image(MAIN.get()) {
                 dispatch(Ev::PickedImage(p));
+            }
+        }
+        Modal::PickCrx => {
+            if let Some(p) = crate::pick_crx(MAIN.get()) {
+                dispatch(Ev::Ext(ExtEv::InstallCrxFile(p)));
+            }
+        }
+        Modal::PickExtFolder => {
+            if let Some(p) = crate::pick_folder(MAIN.get()) {
+                dispatch(Ev::Ext(ExtEv::InstallFolder(p)));
             }
         }
         Modal::Msg(t) => unsafe {

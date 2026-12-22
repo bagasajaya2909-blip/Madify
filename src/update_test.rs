@@ -40,11 +40,12 @@ fn unduh_dan_cocokkan_sidik() {
     let dir = std::env::temp_dir().join(format!("madify-uji-update-{}", std::process::id()));
     let n = check(&format!("{base}0"), &base).unwrap();
     assert_eq!(n.version, "9.1.0");
-    let f = fetch(&n, &dir).unwrap();
+    let (f, sha) = fetch(&n, &dir).unwrap();
     assert_eq!(std::fs::read(&f).unwrap(), b"ISI INSTALLER");
+    assert_eq!(sha.len(), 64);
     std::fs::remove_file(&f).unwrap();
     assert!(fetch(&check(&format!("{base}1"), &base).unwrap(), &dir).is_err());
-    assert!(!f.exists());
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     assert!(check(&format!("{base}2"), &base).is_none());
     let _ = std::fs::remove_dir(&dir);
 }
