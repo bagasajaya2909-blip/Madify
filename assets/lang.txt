@@ -380,3 +380,21 @@ Izin|Permissions|Permisos|权限
 ID Ekstensi|Extension ID|ID de extensión|扩展 ID
 Folder sumber tidak ditemukan.|Source folder not found.|No se encontró la carpeta de origen.|未找到源文件夹。
 {} sudah dimuat ulang.|{} has been reloaded.|Se recargó {}.|已重新加载 {}。
+# Madify 1.3.0
+Cari di halaman|Find in page|Buscar en la página|在页面中查找
+Situs dikecualikan|Allowed sites|Sitios permitidos|已允许的网站
+Tidak ada hasil yang cocok.|No matching results.|No hay resultados coincidentes.|没有匹配的结果。
+Command Palette|Command Palette|Paleta de comandos|命令面板
+Split View|Split View|Vista dividida|分屏视图
+Tukar kiri–kanan|Swap left and right|Intercambiar izquierda y derecha|左右互换
+Tutup Split View|Close Split View|Cerrar vista dividida|关闭分屏视图
+Buka di Split View|Open in Split View|Abrir en vista dividida|在分屏视图中打开
+{} permintaan diblokir|{} requests blocked|{} solicitudes bloqueadas|已拦截 {} 个请求
+Pemblokir iklan sedang mati|Ad blocker is turned off|El bloqueador de anuncios está desactivado|广告拦截器已关闭
+Dimatikan untuk {}|Paused for {}|Pausado para {}|已对 {} 暂停
+Aktif untuk {}|Active for {}|Activo para {}|已对 {} 启用
+Aktifkan di situs ini|Enable on this site|Activar en este sitio|在此网站启用
+Matikan di situs ini|Disable on this site|Desactivar en este sitio|在此网站停用
+Pengaturan pemblokir iklan|Ad blocker settings|Ajustes del bloqueador|广告拦截器设置
+Sematkan / lepas tab|Pin / unpin tab|Fijar / desfijar pestaña|固定 / 取消固定标签页
+Tidur|Sleeping|Inactiva|休眠

@@ -65,6 +65,7 @@ pub enum Cmd {
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader,
+    PinTab, Find, FindNext, FindPrev, Split, Palette,
 }
 
 pub enum ExtEv {
@@ -179,6 +180,22 @@ pub enum Ev {
     Import(PathBuf),
     Ext(ExtEv),
     ExtMsg,
+    /// Cari di halaman & filter riwayat/bookmark.
+    FindTyped,
+    FindClose,
+    FindCase,
+    FindCount(u64, i32, i32),
+    /// Adblock per-situs (allowlist).
+    ToggleAllow(String),
+    DelAllow(usize),
+    /// Split View (2 tab berdampingan).
+    SplitWith(u64),
+    SwapSplit,
+    ExitSplit,
+    PaneFocus(u64),
+    /// Command Palette / Quick Tab Switcher.
+    PalTyped,
+    SwitchTab(u64),
 }
 
 pub enum Modal {
@@ -189,6 +206,8 @@ pub enum Modal {
     WallMenu,
     ImportMenu,
     RowMenu(usize),
+    ShieldMenu,
+    Palette,
     ExtMenu,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
     ExtOne(usize),
@@ -213,6 +232,7 @@ enum Hit {
     Mark(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
+    FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -276,7 +296,7 @@ struct Tab {
 
 impl Tab {
     fn can_sleep(&self) -> bool {
-        !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && self.view.as_ref().is_some_and(|v| !v.suspended)
+        !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && self.view.as_ref().is_some_and(|v| !v.is_suspended())
     }
     fn address(&self) -> &str {
         match self.page.info() {
@@ -336,12 +356,14 @@ impl Fonts {
 pub struct App {
     hwnd: HWND,
     pub edit: HWND,
+    find_edit: HWND,
     popup: HWND,
     dir: PathBuf,
     private: bool,
     set: Settings,
     marks: Vec<Bookmark>,
     history: Vec<Visit>,
+    allowlist: Vec<String>,
     history_dirty: bool,
     saved_session: String,
     save_warned: bool,
@@ -367,6 +389,9 @@ pub struct App {
     hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    drag_start: Option<(i32, i32)>,
+    pub(super) drag_delta: (i32, i32),
+    pub(super) dragging_tab: bool,
     tab_w: i32,
     scroll: i32,
     typed: bool,
@@ -378,6 +403,9 @@ pub struct App {
     user_full: bool,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
     wall: Option<(String, Surface)>,
+    backbuf: Option<Surface>,
+    sidebuf: Option<Surface>,
+    partbuf: Option<Surface>,
     painting: Option<std::sync::mpsc::Receiver<Painted>>,
     mem: Vec<(String, u64)>,
     minute: u16,
@@ -431,6 +459,15 @@ pub struct App {
     ext_detail: Option<String>,
     ext_tx: std::sync::mpsc::Sender<crate::crx::Msg>,
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
+    /// Cari di halaman (Ctrl+F) & filter halaman daftar (Riwayat/Bookmark).
+    find_open: bool,
+    find_case: bool,
+    find_term: String,
+    find_match: (i32, i32),
+    list_filter: String,
+    list_rows: Vec<usize>,
+    /// Split View: (id tab kiri, id tab kanan, rasio kiri 0.25..0.75).
+    split: Option<(u64, u64, f32)>,
 }
 
 pub fn post(ev: Ev) {
@@ -479,6 +516,8 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_T | VK_N => NewTab,
             VK_W | VK_F4 => CloseTab,
             VK_L | VK_K => FocusUrl,
+            VK_F => Find,
+            VK_SPACE => Palette,
             VK_R => Reload,
             VK_D => Star,
             VK_H => History,
@@ -494,8 +533,18 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_B => ToggleBar,
             VK_O => Bookmarks,
             VK_E => Burn,
+            VK_P => Palette,
+            VK_S => Split,
             VK_OEM_COMMA => SideTabs,
             VK_TAB => PrevTab,
+            _ => return None,
+        },
+        (false, true, true) => match v {
+            VK_P => PinTab,
+            _ => return None,
+        },
+        (false, true, false) => match v {
+            VK_F3 => FindPrev,
             _ => return None,
         },
         (false, false, true) => match v {
@@ -507,6 +556,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             _ => return None,
         },
         (false, false, false) => match v {
+            VK_F3 => FindNext,
             VK_F5 => Reload,
             VK_F6 => FocusUrl,
             VK_F11 => Fullscreen,
@@ -517,12 +567,15 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
 }
 
 impl App {
-    pub fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(hwnd: HWND, edit: HWND, find_edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
         let mut set: Settings = load(&dir, "pengaturan.json").unwrap_or_default();
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
+        let allowlist: Vec<String> = load(&dir, "allowlist.json").unwrap_or_default();
+        engine::set_allowlist(&allowlist);
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into() })
@@ -531,8 +584,9 @@ impl App {
         let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let mut app = Self {
-            hwnd, edit, popup, private, set, marks,
+            hwnd, edit, find_edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
+            allowlist,
             dir,
             history_dirty: false,
             saved_session: String::new(),
@@ -557,6 +611,9 @@ impl App {
             hits: vec![],
             hover: None,
             pressed: None,
+            drag_start: None,
+            drag_delta: (0, 0),
+            dragging_tab: false,
             tab_w: 1,
             scroll: 0,
             typed: false,
@@ -568,6 +625,9 @@ impl App {
             user_full: false,
             windowed: None,
             wall: None,
+            backbuf: None,
+            sidebuf: None,
+            partbuf: None,
             painting: None,
             mem: vec![],
             minute: 99,
@@ -611,6 +671,13 @@ impl App {
             ext_detail: None,
             ext_tx,
             ext_rx,
+            find_open: false,
+            find_case: false,
+            find_term: String::new(),
+            find_match: (0, 0),
+            list_filter: String::new(),
+            list_rows: Vec::new(),
+            split: None,
         };
         lang::set(app.set.lang);
         if !app.private {
@@ -644,6 +711,7 @@ impl App {
         if self.tabs.is_empty() {
             self.add_tab("madify://home", "");
         }
+        self.reorder();
         self.activate(self.active);
         if !self.private && !self.set.welcomed {
             self.intro_start();
@@ -675,8 +743,11 @@ impl App {
                 v.scheme();
             }
             crate::frame_mode(self.hwnd, self.dark, self.col().bar);
-            let _ = SetWindowTheme(self.edit, if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
+            let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+            let _ = SetWindowTheme(self.edit, theme, None);
+            let _ = SetWindowTheme(self.find_edit, theme, None);
             let _ = InvalidateRect(Some(self.edit), None, true);
+            let _ = InvalidateRect(Some(self.find_edit), None, true);
         }
     }
     /// Memori seluruh proses, dalam MB.
@@ -707,6 +778,7 @@ impl App {
     fn set_edit_font(&self) {
         unsafe {
             SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(self.fonts.bold.0 .0 as usize)), Some(LPARAM(1)));
+            SendMessageW(self.find_edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
         }
     }
     fn index(&self, id: u64) -> Option<usize> {
@@ -722,12 +794,43 @@ impl App {
     fn bar_hidden(&self) -> bool {
         self.intro.is_some() || self.full() && !self.peek
     }
+    pub(super) fn find_bar_visible(&self) -> bool {
+        !self.bar_hidden() && self.find_open && self.tabs[self.active].page == Page::Web
+    }
+    pub(super) fn list_filter_visible(&self) -> bool {
+        !self.bar_hidden() && matches!(self.tabs[self.active].page, Page::History | Page::Bookmarks) && self.split_active().is_none()
+    }
     fn chrome_h(&self) -> i32 {
         if self.bar_hidden() {
             0
         } else {
-            self.s(88) - self.lift() + if self.set.bookmark_bar && !self.marks.is_empty() { self.s(32) } else { 0 } + if self.news.is_some() { self.s(NOTICE) } else { 0 }
+            self.s(88) - self.lift()
+                + if self.set.bookmark_bar && !self.marks.is_empty() { self.s(32) } else { 0 }
+                + if self.news.is_some() { self.s(NOTICE) } else { 0 }
+                + if self.find_bar_visible() { self.s(42) } else { 0 }
         }
+    }
+
+    /// Pasangan tab Split View yang sedang aktif: (indeks kiri, indeks kanan, rasio kiri).
+    pub(super) fn split_active(&self) -> Option<(usize, usize, f32)> {
+        let (lid, rid, ratio) = self.split?;
+        if lid == rid {
+            return None;
+        }
+        let (li, ri) = (self.index(lid)?, self.index(rid)?);
+        (self.active == li || self.active == ri).then_some((li, ri, ratio))
+    }
+
+    /// Bagi `area` menjadi (panel kiri, pembatas geser 6 px, panel kanan).
+    pub(super) fn split_rects(&self, area: RECT) -> Option<(RECT, RECT, RECT)> {
+        let (_, _, ratio) = self.split_active()?;
+        let sw = self.s(6);
+        let total = (area.right - area.left - sw).max(0);
+        let lw = ((total as f32 * ratio).round() as i32).clamp(self.s(120).min(total / 2), (total - self.s(120)).max(total / 2));
+        let left = RECT { right: area.left + lw, ..area };
+        let div = RECT { left: left.right, right: left.right + sw, ..area };
+        let right = RECT { left: div.right, ..area };
+        Some((left, div, right))
     }
 
     /// Dengan tab vertikal, toolbar naik mengisi tempat bar tab.
@@ -783,7 +886,7 @@ impl App {
         self.tabs.len() - 1
     }
 
-    fn activate(&mut self, i: usize) {
+    fn activate_keep_focus(&mut self, i: usize) {
         let i = i.min(self.tabs.len() - 1);
         self.cur().seen = Instant::now();
         self.active = i;
@@ -793,9 +896,15 @@ impl App {
         self.scroll = 0;
         self.typed = false;
         self.page_full = false;
+        self.find_match = (0, 0);
         self.hide_suggest();
         self.cur().seen = Instant::now();
         self.entered_page();
+        self.rebuild_list_rows();
+    }
+
+    fn activate(&mut self, i: usize) {
+        self.activate_keep_focus(i);
         self.focus_content();
     }
 
@@ -803,7 +912,14 @@ impl App {
         match self.cur().page {
             Page::Web => self.ensure_view(self.active),
             Page::Memory => self.mem = engine::memory_report(self.env.as_ref()),
+            Page::History | Page::Bookmarks => self.rebuild_list_rows(),
             _ => {}
+        }
+        if let Some((li, ri, _)) = self.split_active() {
+            let other = if self.active == li { ri } else { li };
+            if self.tabs[other].page == Page::Web {
+                self.ensure_view(other);
+            }
         }
     }
 
@@ -1014,6 +1130,10 @@ impl App {
             self.quit();
             return;
         }
+        let cid = self.tabs[i].id;
+        if self.split.is_some_and(|(l, r, _)| l == cid || r == cid) {
+            self.split = None;
+        }
         let t = self.tabs.remove(i);
         if t.page == Page::Web && t.burn.is_none() {
             self.closed.push((t.url.clone(), t.title.clone()));
@@ -1057,6 +1177,102 @@ impl App {
     fn save_marks(&mut self) {
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "bookmark.json", &self.marks);
+        }
+        self.rebuild_list_rows();
+    }
+    fn save_allowlist(&mut self) {
+        engine::set_allowlist(&self.allowlist);
+        if !self.private {
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "allowlist.json", &self.allowlist);
+        }
+    }
+    fn set_find_edit(&self, s: &str) {
+        SETTING_TEXT.set(true);
+        let _ = unsafe { SetWindowTextW(self.find_edit, &HSTRING::from(s)) };
+        SETTING_TEXT.set(false);
+    }
+    fn focus_find_edit(&self) {
+        unsafe {
+            let _ = SetFocus(Some(self.find_edit));
+            SendMessageW(self.find_edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+    pub(super) fn rebuild_list_rows(&mut self) {
+        self.list_rows.clear();
+        let q = self.list_filter.trim().to_lowercase();
+        match self.tabs[self.active].page {
+            Page::History => {
+                let n = self.history.len();
+                for i in 0..n {
+                    let v = &self.history[n - 1 - i];
+                    if q.is_empty() || v.title.to_lowercase().contains(&q) || v.url.to_lowercase().contains(&q) {
+                        self.list_rows.push(i);
+                    }
+                }
+            }
+            Page::Bookmarks => {
+                for (i, b) in self.marks.iter().enumerate() {
+                    if q.is_empty() || b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) {
+                        self.list_rows.push(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn list_index(&self, shown: usize) -> Option<usize> {
+        match self.tabs[self.active].page {
+            Page::History | Page::Bookmarks => self.list_rows.get(shown).copied(),
+            Page::Memory => (shown < self.mem.len()).then_some(shown),
+            _ => None,
+        }
+    }
+    fn trigger_find(&mut self) {
+        let term = self.find_term.clone();
+        let case = self.find_case;
+        let id = self.tabs[self.active].id;
+        if let Some(v) = &self.tabs[self.active].view {
+            v.find_start(id, &term, case);
+        }
+    }
+    fn close_find(&mut self) {
+        if self.find_bar_visible() {
+            self.find_open = false;
+            self.find_match = (0, 0);
+            if let Some(v) = &self.tabs[self.active].view {
+                v.find_stop();
+            }
+            self.focus_content();
+        } else if self.list_filter_visible() && !self.list_filter.is_empty() {
+            self.list_filter.clear();
+            self.set_find_edit("");
+            self.scroll = 0;
+            self.rebuild_list_rows();
+        }
+    }
+    fn toggle_allow_host(&mut self, host: String) {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.allowlist.iter().position(|h| h.eq_ignore_ascii_case(&host)) {
+            self.allowlist.remove(pos);
+        } else {
+            self.allowlist.push(host.clone());
+        }
+        self.save_allowlist();
+        let global = self.set.adblock;
+        for t in &self.tabs {
+            if t.page == Page::Web && host_of(&t.url).eq_ignore_ascii_case(&host) {
+                if let Some(v) = &t.view {
+                    v.set_adblock(global && !engine::is_host_allowed(&host));
+                }
+            }
+        }
+        if self.cur().page == Page::Web && host_of(&self.cur().url).eq_ignore_ascii_case(&host) {
+            if let Some(v) = &self.cur().view {
+                v.reload();
+            }
         }
     }
     /// Tata ulang tab: yang disematkan ke kiri, lalu dikelompokkan per warna grup, sisanya mengikuti.
@@ -1314,9 +1530,12 @@ impl App {
             Ev::CloseOthers(id) => {
                 if let Some(i) = self.index(id) {
                     self.activate(i);
-                    // Tab yang sedang mengunduh tidak ikut ditutup.
-                    self.tabs.retain(|t| t.id == id || t.downloads > 0);
+                    // Tab disematkan dan tab yang sedang mengunduh tidak ikut ditutup.
+                    self.tabs.retain(|t| t.id == id || t.pinned || t.downloads > 0);
                     self.active = self.index(id).unwrap_or(0);
+                    if self.split.is_some_and(|(l, r, _)| self.index(l).is_none() || self.index(r).is_none()) {
+                        self.split = None;
+                    }
                 }
             }
             Ev::Duplicate(id) => {
@@ -1404,6 +1623,7 @@ impl App {
                 if i < n {
                     self.history.remove(n - 1 - i);
                     self.history_dirty = true;
+                    self.rebuild_list_rows();
                     self.save_all();
                 }
             }
@@ -1418,6 +1638,7 @@ impl App {
                 self.history_dirty = true;
                 self.closed.clear();
                 self.scroll = 0;
+                self.rebuild_list_rows();
                 self.save_all();
             }
             Ev::ClearData => match self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
@@ -1433,9 +1654,37 @@ impl App {
                 self.open_new(&u);
             }
             Ev::Size(min) => {
+                let was_min = self.minimized;
                 self.minimized = min;
                 self.cur().seen = Instant::now();
                 self.hide_suggest();
+                if min && !was_min {
+                    self.backbuf = None;
+                    self.sidebuf = None;
+                    self.partbuf = None;
+                    self.wall = None;
+                    self.thumbs.clear();
+                    self.own_thumb = None;
+                    for t in &self.tabs {
+                        if !t.audio && !t.pip {
+                            if let Some(v) = &t.view {
+                                v.set_low_memory(true);
+                            }
+                        }
+                    }
+                    engine::trim_process();
+                } else if !min && was_min {
+                    if let Some(v) = &self.tabs[self.active].view {
+                        v.set_low_memory(false);
+                    }
+                    if let Some((li, ri, _)) = self.split_active() {
+                        for idx in [li, ri] {
+                            if let Some(v) = &self.tabs[idx].view {
+                                v.set_low_memory(false);
+                            }
+                        }
+                    }
+                }
             }
             Ev::Moved => {
                 self.hide_suggest();
@@ -1488,6 +1737,88 @@ impl App {
             Ev::Import(f) => self.import(&f),
             Ev::Ext(e) => self.ext_event(e),
             Ev::ExtMsg => self.ext_msg(),
+            Ev::FindTyped => {
+                let text = win_text(self.find_edit);
+                if self.find_bar_visible() {
+                    self.find_term = text;
+                    self.trigger_find();
+                } else if self.list_filter_visible() {
+                    self.list_filter = text;
+                    self.scroll = 0;
+                    self.rebuild_list_rows();
+                }
+            }
+            Ev::FindClose => self.close_find(),
+            Ev::FindCase => {
+                self.find_case = !self.find_case;
+                if self.find_bar_visible() {
+                    self.trigger_find();
+                }
+            }
+            Ev::FindCount(id, active, count) => {
+                if self.tabs[self.active].id == id {
+                    self.find_match = (active, count);
+                }
+            }
+            Ev::ToggleAllow(host) => self.toggle_allow_host(host),
+            Ev::DelAllow(i) => {
+                if i < self.allowlist.len() {
+                    let host = self.allowlist.remove(i);
+                    self.save_allowlist();
+                    let global = self.set.adblock;
+                    for t in &self.tabs {
+                        if t.page == Page::Web && host_of(&t.url).eq_ignore_ascii_case(&host) {
+                            if let Some(v) = &t.view {
+                                v.set_adblock(global && !engine::is_host_allowed(&host));
+                            }
+                        }
+                    }
+                }
+            }
+            Ev::SplitWith(id) => {
+                let cur_id = self.tabs[self.active].id;
+                if id != cur_id && self.index(id).is_some() {
+                    self.split = Some((cur_id, id, 0.5));
+                    self.entered_page();
+                }
+            }
+            Ev::SwapSplit => {
+                if let Some((l, r, ratio)) = self.split {
+                    self.split = Some((r, l, (1.0 - ratio).clamp(0.25, 0.75)));
+                }
+            }
+            Ev::ExitSplit => {
+                self.split = None;
+            }
+            Ev::PaneFocus(id) => {
+                if self.pop.is_some() {
+                    self.close_pop();
+                }
+                if let Some((li, ri, _)) = self.split_active() {
+                    let target = if self.tabs[li].id == id { Some(li) } else if self.tabs[ri].id == id { Some(ri) } else { None };
+                    if let Some(idx) = target.filter(|&idx| idx != self.active) {
+                        self.tabs[self.active].seen = Instant::now();
+                        self.active = idx;
+                        self.tabs[idx].seen = Instant::now();
+                        self.typed = false;
+                        self.find_match = (0, 0);
+                        self.hide_suggest();
+                    } else {
+                        paint = false;
+                    }
+                } else {
+                    paint = false;
+                }
+            }
+            Ev::PalTyped => {
+                self.palette_refresh();
+                paint = false;
+            }
+            Ev::SwitchTab(id) => {
+                if let Some(i) = self.index(id) {
+                    self.activate(i);
+                }
+            }
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
@@ -1505,7 +1836,9 @@ impl App {
                 }
             }
             Ev::UrlEsc => {
-                if self.sugg.is_empty() {
+                if self.pop.is_some() {
+                    self.close_pop();
+                } else if self.sugg.is_empty() {
                     self.typed = false;
                     self.shown_url.1 = "\0".into();
                     self.sync();
@@ -1576,6 +1909,7 @@ impl App {
                 self.peek = want;
             }
             Ev::Key(k) => match VIRTUAL_KEY(k) {
+                VK_ESCAPE if self.pop.is_some() => self.close_pop(),
                 VK_RETURN | VK_RIGHT => self.intro_go(0),
                 VK_LEFT => self.intro_go(1),
                 _ => paint = false,
@@ -1622,8 +1956,12 @@ impl App {
                 paint = false;
             }
             Ev::PopBlur => {
-                // Abaikan kabar basi bila menu lain sudah terbuka lagi.
-                if unsafe { GetForegroundWindow() } != self.menu {
+                // Abaikan kabar basi bila menu lain sudah terbuka lagi atau fokus masih di dalam menu.
+                let fg = unsafe { GetForegroundWindow() };
+                let act = unsafe { GetActiveWindow() };
+                let foc = unsafe { GetFocus() };
+                let in_menu = foc == self.menu || unsafe { GetParent(foc) } == Ok(self.menu);
+                if !in_menu && fg != self.menu && act != self.menu {
                     self.close_pop();
                 }
                 paint = false;
@@ -1738,7 +2076,16 @@ impl App {
                 self.tabs[i].burn = Some(self.fuse());
                 self.activate(i);
             }
-            Cmd::CloseTab => self.close(self.active, false),
+            Cmd::CloseTab => {
+                if self.cur().pinned {
+                    // Tab tersemat dilindungi dari Ctrl+W tak sengaja; pindah ke tab biasa bila ada.
+                    if let Some(other) = (0..self.tabs.len()).find(|&j| !self.tabs[j].pinned) {
+                        self.activate(other);
+                    }
+                } else {
+                    self.close(self.active, false);
+                }
+            }
             Cmd::Reopen => {
                 if let Some((u, _)) = self.closed.pop() {
                     self.open_new(&u);
@@ -1825,6 +2172,54 @@ impl App {
                 self.set.side_tabs = !self.set.side_tabs;
                 self.save_settings();
             }
+            Cmd::PinTab => {
+                let id = self.tabs[self.active].id;
+                self.handle(Ev::Pin(id));
+            }
+            Cmd::Find => {
+                if self.list_filter_visible() {
+                    self.focus_find_edit();
+                } else if self.cur().page == Page::Web {
+                    if self.user_full {
+                        self.user_full = false;
+                    }
+                    self.find_open = true;
+                    self.set_find_edit(&self.find_term);
+                    self.sync();
+                    self.focus_find_edit();
+                    if !self.find_term.is_empty() {
+                        self.trigger_find();
+                    }
+                }
+            }
+            Cmd::FindNext | Cmd::FindPrev => {
+                if self.find_bar_visible() {
+                    let back = c == Cmd::FindPrev;
+                    let term = self.find_term.clone();
+                    let case = self.find_case;
+                    let id = self.tabs[self.active].id;
+                    if let Some(v) = &self.tabs[self.active].view {
+                        v.find_next(id, &term, case, back);
+                    }
+                }
+            }
+            Cmd::Split => {
+                if self.split_active().is_some() {
+                    self.split = None;
+                } else {
+                    let cur_id = self.tabs[self.active].id;
+                    let other_id = if self.tabs.len() > 1 {
+                        let next = if self.active + 1 < self.tabs.len() { self.active + 1 } else { self.active - 1 };
+                        self.tabs[next].id
+                    } else {
+                        let i = self.add_tab("madify://home", "");
+                        self.tabs[i].id
+                    };
+                    self.split = Some((cur_id, other_id, 0.5));
+                    self.entered_page();
+                }
+            }
+            Cmd::Palette => self.modals.push(Modal::Palette),
             Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 let dark = self.dark;
                 let t = self.cur();
@@ -1897,6 +2292,8 @@ impl App {
         let over = self.set.mem_limit > 0 && total > self.set.mem_limit;
         let sleep_secs = if over { self.set.sleep_secs.min(5) } else { self.set.sleep_secs };
         let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
+        let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+        let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if t.shown || t.audio || t.pip || t.downloads > 0 || t.loading {
                 t.seen = Instant::now();
@@ -1904,14 +2301,46 @@ impl App {
             }
             let idle = t.seen.elapsed();
             let Some(v) = &mut t.view else { continue };
-            if !v.suspended && idle >= sleep {
+            if t.pinned {
+                // Tab tersemat tidak ditidurkan/dilepas diam-diam, cukup diturunkan ke target memori rendah.
+                if idle >= sleep {
+                    v.set_low_memory(true);
+                }
+                continue;
+            }
+            if !v.is_suspended() && idle >= sleep {
                 v.suspend();
                 changed = true;
             }
-            if self.set.discard_min > 0 && idle >= drop_after && i != self.active {
+            if self.set.discard_min > 0 && idle >= drop_after && !is_visible_idx(i) {
                 t.view = None;
                 t.back = false;
                 t.fwd = false;
+                changed = true;
+            }
+        }
+        // Tekanan memori: bila total RAM masih melewati batas, lepas tab latar paling lama menganggur.
+        if over {
+            let victim = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| {
+                    !is_visible_idx(i)
+                        && !t.pinned
+                        && !t.audio
+                        && !t.pip
+                        && t.downloads == 0
+                        && !t.loading
+                        && t.view.is_some()
+                        && t.seen.elapsed() >= Duration::from_secs(15)
+                })
+                .max_by_key(|(_, t)| t.seen.elapsed())
+                .map(|(i, _)| i);
+            if let Some(i) = victim {
+                self.tabs[i].view = None;
+                self.tabs[i].back = false;
+                self.tabs[i].fwd = false;
                 changed = true;
             }
         }
@@ -2003,11 +2432,21 @@ impl App {
             self.content = content;
         }
         let (active, min, intro) = (self.active, self.minimized, self.intro.is_some());
+        let split_pair = self.split_active();
+        let split_bounds = self.split_rects(self.content);
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            let on = i == active && t.page == Page::Web && !min && !intro && t.err.is_none();
+            let target_rect = match (split_pair, split_bounds) {
+                (Some((li, _, _)), Some((lr, _, _))) if i == li => Some(lr),
+                (Some((_, ri, _)), Some((_, _, rr))) if i == ri => Some(rr),
+                (None, _) if i == active => Some(self.content),
+                _ => None,
+            };
+            let on = target_rect.is_some() && t.page == Page::Web && !min && !intro && t.err.is_none();
             let Some(v) = &mut t.view else { continue };
-            if on && (resized || !t.shown) {
-                v.bounds(self.content);
+            if let Some(b) = target_rect.filter(|_| on) {
+                if resized || !t.shown || split_pair.is_some() {
+                    v.bounds(b);
+                }
             }
             if on != t.shown {
                 v.show(on);
@@ -2023,6 +2462,30 @@ impl App {
             let want = !self.bar_hidden();
             if IsWindowVisible(self.edit).as_bool() != want && !min {
                 let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
+            }
+            // Kotak ketik bersama untuk Find Bar (Ctrl+F) dan filter Riwayat/Bookmark.
+            let find_rect = if self.find_bar_visible() {
+                let bar_top = self.chrome_h() - self.s(42);
+                let fw = self.s(260).min((r.right - self.s(260)).max(self.s(100)));
+                let fx = r.right - self.s(18) - self.s(196) - fw;
+                Some(rect(fx + self.s(30), bar_top + self.s(12), (fw - self.s(38)).max(0), self.s(19)))
+            } else if self.list_filter_visible() {
+                let lw = self.s(860).min(self.content.right - self.content.left - self.s(40));
+                let lx = self.content.left + (self.content.right - self.content.left - lw) / 2;
+                let fy = self.content.top + self.s(14);
+                Some(rect(lx + self.s(42), fy + self.s(10), (lw - self.s(64)).max(0), self.s(19)))
+            } else {
+                None
+            };
+            if let Some(fr) = find_rect {
+                let _ = SetWindowPos(self.find_edit, None, fr.left, fr.top, (fr.right - fr.left).max(0), (fr.bottom - fr.top).max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+                if !IsWindowVisible(self.find_edit).as_bool() && !min {
+                    let text = if self.find_bar_visible() { self.find_term.clone() } else { self.list_filter.clone() };
+                    self.set_find_edit(&text);
+                    let _ = ShowWindow(self.find_edit, SW_SHOWNA);
+                }
+            } else if IsWindowVisible(self.find_edit).as_bool() {
+                let _ = ShowWindow(self.find_edit, SW_HIDE);
             }
         }
         let t = &self.tabs[active];
@@ -2109,12 +2572,16 @@ impl App {
     }
 
     fn mouse_down(&mut self, x: i32, y: i32, button: u8) {
+        if self.pop.is_some() {
+            self.close_pop();
+        }
         let h = self.find(x, y);
         match (button, h) {
             (0, Some(Hit::Tab(id))) => {
                 if let Some(i) = self.index(id) {
                     if i != self.active {
-                        self.activate(i);
+                        // Jangan pindahkan fokus ke WebView2 dulu agar SetCapture tetap aktif bila pengguna menyeret tab.
+                        self.activate_keep_focus(i);
                     }
                 }
             }
@@ -2126,7 +2593,9 @@ impl App {
             }
             (1, Some(Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id))) => {
                 if let Some(i) = self.index(id) {
-                    self.close(i, false);
+                    if !self.tabs[i].pinned {
+                        self.close(i, false);
+                    }
                 }
             }
             (1, Some(Hit::Mark(i))) => {
@@ -2144,11 +2613,26 @@ impl App {
         }
         if button == 0 {
             self.pressed = h;
+            self.drag_start = Some((x, y));
+            self.drag_delta = (0, 0);
+            self.dragging_tab = false;
         }
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) {
         let p = self.pressed.take();
+        let dragged = std::mem::take(&mut self.dragging_tab);
+        self.drag_start = None;
+        self.drag_delta = (0, 0);
+        if dragged {
+            self.save_all();
+            self.focus_content();
+            return;
+        }
+        if matches!(p, Some(Hit::Tab(_))) {
+            self.focus_content();
+            return;
+        }
         let h = self.find(x, y);
         if p != h {
             return;
@@ -2185,7 +2669,17 @@ impl App {
             },
             Hit::Meter => self.modals.push(Modal::Meter),
             Hit::Burn => self.command(Cmd::Burn),
-            Hit::Shield => self.handle(Ev::Section(3)),
+            Hit::Shield => self.modals.push(Modal::ShieldMenu),
+            Hit::FindBox => self.focus_find_edit(),
+            Hit::FindPrev => self.command(Cmd::FindPrev),
+            Hit::FindNext => self.command(Cmd::FindNext),
+            Hit::FindCase => self.handle(Ev::FindCase),
+            Hit::FindClose => self.close_find(),
+            Hit::AllowDel(i) => self.handle(Ev::DelAllow(i)),
+            Hit::Splitter => {}
+            Hit::SplitSwap => self.handle(Ev::SwapSplit),
+            Hit::SplitClose => self.handle(Ev::ExitSplit),
+            Hit::Palette => self.modals.push(Modal::Palette),
             Hit::Nav(i) => {
                 self.section = i;
                 self.scroll = 0;
@@ -2212,26 +2706,85 @@ impl App {
             Hit::Row(i) => self.row_click(i),
             Hit::RowDel(i) => match self.cur().page {
                 Page::History => {
-                    let n = self.history.len();
-                    if i < n {
-                        self.history.remove(n - 1 - i);
-                        self.history_dirty = true;
+                    if let Some(real) = self.list_index(i) {
+                        self.handle(Ev::DelHistory(real));
                     }
                 }
-                Page::Bookmarks => self.handle(Ev::DelBookmark(i)),
+                Page::Bookmarks => {
+                    if let Some(real) = self.list_index(i) {
+                        self.handle(Ev::DelBookmark(real));
+                    }
+                }
                 _ => {}
             },
         }
     }
 
     fn mouse_move(&mut self, x: i32, y: i32, left: bool) -> bool {
+        if let (true, Some(Hit::Splitter)) = (left, self.pressed) {
+            if let Some((l, r, _)) = self.split {
+                let w = (self.content.right - self.content.left).max(1) as f32;
+                let ratio = ((x - self.content.left) as f32 / w).clamp(0.25, 0.75);
+                self.split = Some((l, r, ratio));
+                return true;
+            }
+        }
         if let (true, Some(Hit::Tab(id))) = (left, self.pressed) {
-            let at = if self.set.side_tabs { (y - self.content.top - self.s(46) + self.side_scroll).max(0) / self.s(37) } else { (x - self.s(10)) / self.tab_w.max(1) };
-            let to = at.clamp(0, self.tabs.len() as i32 - 1) as usize;
-            if let Some(from) = self.index(id).filter(|f| *f != to) {
-                let t = self.tabs.remove(from);
-                self.tabs.insert(to, t);
-                self.active = to;
+            if !self.dragging_tab {
+                if let Some((sx, sy)) = self.drag_start {
+                    // Jangan geser tab sebelum kursor benar-benar diseret melewati ambang 6 px.
+                    if (x - sx).abs().max((y - sy).abs()) < self.s(6) {
+                        return false;
+                    }
+                    self.dragging_tab = true;
+                }
+            }
+            if self.dragging_tab {
+                if let Some((sx, sy)) = self.drag_start {
+                    self.drag_delta = (x - sx, y - sy);
+                }
+                if let Some(from) = self.index(id) {
+                    let from_pinned = self.tabs[from].pinned;
+                    let target = self.hits.iter().rev().find_map(|(r, h)| match *h {
+                        Hit::Tab(other_id) if other_id != id => {
+                            let to = self.index(other_id)?;
+                            if self.tabs[to].pinned != from_pinned {
+                                return None;
+                            }
+                            let hit_ok = if self.set.side_tabs && !from_pinned {
+                                y >= r.top && y < r.bottom
+                            } else if self.set.side_tabs {
+                                hit(r, x, y)
+                            } else {
+                                x >= r.left && x < r.right
+                            };
+                            if !hit_ok {
+                                return None;
+                            }
+                            let crossed = if self.set.side_tabs && !from_pinned {
+                                let mid = (r.top + r.bottom) / 2;
+                                if to > from { y >= mid } else { y <= mid }
+                            } else {
+                                let mid = (r.left + r.right) / 2;
+                                if to > from { x >= mid } else { x <= mid }
+                            };
+                            crossed.then_some((to, *r))
+                        }
+                        _ => None,
+                    });
+                    if let Some((to, tr)) = target {
+                        let own_r = self.hits.iter().rev().find_map(|(r, h)| (*h == Hit::Tab(id)).then_some(*r));
+                        let t = self.tabs.remove(from);
+                        self.tabs.insert(to, t);
+                        self.active = to;
+                        if let (Some((sx, sy)), Some(or)) = (self.drag_start, own_r) {
+                            let dx = tr.left - or.left;
+                            let dy = tr.top - or.top;
+                            self.drag_start = Some((sx + dx, sy + dy));
+                            self.drag_delta = (x - (sx + dx), y - (sy + dy));
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -2245,8 +2798,7 @@ impl App {
 
     fn row_count(&self) -> usize {
         match self.tabs[self.active].page {
-            Page::History => self.history.len(),
-            Page::Bookmarks => self.marks.len(),
+            Page::History | Page::Bookmarks => self.list_rows.len(),
             Page::Memory => self.mem.len(),
             _ => 0,
         }
@@ -2254,27 +2806,29 @@ impl App {
 
     /// Judul, keterangan, teks kanan, bisa dihapus.
     fn row(&self, i: usize) -> (String, String, String, bool) {
+        let real = self.list_index(i).unwrap_or(i);
         match self.tabs[self.active].page {
             Page::History => {
-                let v = &self.history[self.history.len() - 1 - i];
+                let v = &self.history[self.history.len() - 1 - real];
                 (v.title.clone(), v.url.clone(), when(v.time), true)
             }
-            Page::Bookmarks => (self.marks[i].title.clone(), self.marks[i].url.clone(), String::new(), true),
+            Page::Bookmarks => (self.marks[real].title.clone(), self.marks[real].url.clone(), String::new(), true),
             _ => (tr(&self.mem[i].0).to_string(), String::new(), format!("{:.1} MB", self.mem[i].1 as f64 / 1048576.0), false),
         }
     }
 
     fn row_click(&mut self, i: usize) {
+        let Some(real) = self.list_index(i) else { return };
         match self.cur().page {
             Page::History => {
-                if i < self.history.len() {
-                    let u = self.history[self.history.len() - 1 - i].url.clone();
+                if real < self.history.len() {
+                    let u = self.history[self.history.len() - 1 - real].url.clone();
                     self.open_new(&u);
                 }
             }
             Page::Bookmarks => {
-                if i < self.marks.len() {
-                    let u = self.marks[i].url.clone();
+                if real < self.marks.len() {
+                    let u = self.marks[real].url.clone();
                     self.open_new(&u);
                 }
             }
@@ -2360,6 +2914,13 @@ mod tests {
         assert_eq!(map_key(VK_T.0, true, false, false), Some(Cmd::NewTab));
         assert_eq!(map_key(VK_T.0, true, true, false), Some(Cmd::Reopen));
         assert_eq!(map_key(VK_E.0, true, true, false), Some(Cmd::Burn));
+        assert_eq!(map_key(VK_F.0, true, false, false), Some(Cmd::Find));
+        assert_eq!(map_key(VK_F3.0, false, false, false), Some(Cmd::FindNext));
+        assert_eq!(map_key(VK_F3.0, false, true, false), Some(Cmd::FindPrev));
+        assert_eq!(map_key(VK_S.0, true, true, false), Some(Cmd::Split));
+        assert_eq!(map_key(VK_P.0, true, true, false), Some(Cmd::Palette));
+        assert_eq!(map_key(VK_SPACE.0, true, false, false), Some(Cmd::Palette));
+        assert_eq!(map_key(VK_P.0, false, true, true), Some(Cmd::PinTab));
         assert_eq!(map_key(VK_P.0, false, false, true), Some(Cmd::Pip));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));
         assert_eq!(map_key(VK_T.0, false, false, false), None);

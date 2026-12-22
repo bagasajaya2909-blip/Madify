@@ -2,7 +2,7 @@
 //! Callback di sini tidak pernah menyentuh state aplikasi langsung; semuanya lewat `post`.
 use crate::app::{key_to_cmd, post, Ev, ExtEv};
 use crate::gfx::Image;
-use crate::store::{is_blocked, BLOCKED};
+use crate::store::{host_of, is_allowed, is_blocked, BLOCKED};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::path::Path;
@@ -17,10 +17,27 @@ use windows::Win32::System::Threading::*;
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
+    /// Daftar domain yang dikecualikan dari pemblokir iklan (per situs).
+    static ALLOWLIST: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Tema gelap, dan warna latar sebelum halaman pertama tampil.
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn set_allowlist(hosts: &[String]) {
+    ALLOWLIST.with(|a| *a.borrow_mut() = hosts.to_vec());
+}
+
+pub fn is_host_allowed(host: &str) -> bool {
+    ALLOWLIST.with(|a| is_allowed(host, &a.borrow()))
+}
+
+/// Lepas working set proses Madify (Rust) saat jendela diminimize agar pemakaian RAM minimal.
+pub fn trim_process() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 /// Nomor tab untuk jendela kecil ekstensi, yang bukan tab.
@@ -161,8 +178,10 @@ pub fn create_view(env: &Env, hwnd: HWND, id: u64, private: bool) -> Res<()> {
 pub struct View {
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
-    pub suspended: bool,
+    env: Env,
+    suspended: Rc<Cell<bool>>,
     ad_script: Rc<RefCell<Option<String>>>,
+    host: Rc<RefCell<String>>,
 }
 
 impl Drop for View {
@@ -176,12 +195,25 @@ impl Drop for View {
 impl View {
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false, ad_script: Rc::new(RefCell::new(None)) };
+        let v = Self {
+            ctl,
+            web,
+            env: env.clone(),
+            suspended: Rc::new(Cell::new(false)),
+            ad_script: Rc::new(RefCell::new(None)),
+            host: Rc::new(RefCell::new(String::new())),
+        };
         v.hook(env, id)?;
-        let _ = v.identity();
+        if id != POP_ID {
+            let _ = v.identity();
+        }
         v.scheme();
         v.paper(LOOK.get().1);
         Ok(v)
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.get()
     }
 
     fn hook(&self, env: &Env, id: u64) -> Res<()> {
@@ -198,10 +230,13 @@ impl View {
                 })),
                 t,
             )?;
+            let host_src = self.host.clone();
             web.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |w, a| {
                     if let (Some(w), Some(a)) = (w, a) {
-                        post(Ev::Source(id, read(|p| w.Source(p)), flag(|p| a.IsNewDocument(p))));
+                        let url = read(|p| w.Source(p));
+                        *host_src.borrow_mut() = host_of(&url).to_ascii_lowercase();
+                        post(Ev::Source(id, url, flag(|p| a.IsNewDocument(p))));
                     }
                     Ok(())
                 })),
@@ -365,35 +400,78 @@ impl View {
                 )?;
             }
             // Filter per domain dicocokkan di proses mesin, jadi permintaan biasa tidak melambat.
-            for d in BLOCKED {
-                for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
-                    web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            // Jangan pasang pemblokir iklan pada jendela popup ekstensi agar API internal ekstensi tidak terganggu.
+            if id != POP_ID {
+                for d in BLOCKED {
+                    for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
+                        web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+                    }
+                }
+                let env = env.clone();
+                let host_req = self.host.clone();
+                let web_req = web.clone();
+                web.add_WebResourceRequested(
+                    &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
+                        let Some(a) = a else { return Ok(()) };
+                        let doc_url = read(|p| web_req.Source(p));
+                        if doc_url.starts_with("chrome-extension://") {
+                            return Ok(());
+                        }
+                        let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                        a.ResourceContext(&mut ctx)?;
+                        let req = a.Request()?;
+                        if ADBLOCK.get()
+                            && !is_host_allowed(&host_req.borrow())
+                            && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                            && is_blocked(&read(|p| req.Uri(p)))
+                        {
+                            let r = env.CreateWebResourceResponse(
+                                None,
+                                403,
+                                &HSTRING::from("Blocked"),
+                                &HSTRING::new(),
+                            )?;
+                            a.SetResponse(&r)?;
+                            BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                        }
+                        Ok(())
+                    })),
+                    t,
+                )?;
+            }
+            if id != POP_ID {
+                let _ = ctl.add_GotFocus(
+                    &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                        post(Ev::PaneFocus(id));
+                        Ok(())
+                    })),
+                    t,
+                );
+                if let Ok(find) = web.cast::<ICoreWebView2_28>().and_then(|w28| w28.Find()) {
+                    let report = move |f: &ICoreWebView2Find| {
+                        let (mut idx, mut cnt) = (0, 0);
+                        let _ = f.ActiveMatchIndex(&mut idx);
+                        let _ = f.MatchCount(&mut cnt);
+                        post(Ev::FindCount(id, idx, cnt));
+                    };
+                    let f1 = find.clone();
+                    let _ = find.add_MatchCountChanged(
+                        &FindMatchCountChangedEventHandler::create(Box::new(move |_, _| {
+                            report(&f1);
+                            Ok(())
+                        })),
+                        t,
+                    );
+                    let f2 = find.clone();
+                    let _ = find.add_ActiveMatchIndexChanged(
+                        &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |_, _| {
+                            report(&f2);
+                            Ok(())
+                        })),
+                        t,
+                    );
                 }
             }
-            let env = env.clone();
-            web.add_WebResourceRequested(
-                &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
-                    let Some(a) = a else { return Ok(()) };
-                    let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
-                    a.ResourceContext(&mut ctx)?;
-                    let req = a.Request()?;
-                    if ADBLOCK.get()
-                        && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                        && is_blocked(&read(|p| req.Uri(p)))
-                    {
-                        let r = env.CreateWebResourceResponse(
-                            None,
-                            403,
-                            &HSTRING::from("Blocked"),
-                            &HSTRING::new(),
-                        )?;
-                        a.SetResponse(&r)?;
-                        BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
-                    }
-                    Ok(())
-                })),
-                t,
-            )?;
             ctl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
                     let Some(a) = a else { return Ok(()) };
@@ -447,7 +525,7 @@ impl View {
             let d3 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
             self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(STOREFIX), &d3)?;
             // Pembersih iklan untuk YouTube dan Spotify, bagian dari pemblokir iklan.
-            if ADBLOCK.get() {
+            if ADBLOCK.get() && !is_host_allowed(&self.host.borrow()) {
                 self.set_adblock(true);
             }
             let meta = serde_json::json!({
@@ -515,6 +593,10 @@ impl View {
         read(|p| unsafe { self.web.Source(p) })
     }
     pub fn go(&self, url: &str) -> bool {
+        let h = host_of(url).to_ascii_lowercase();
+        *self.host.borrow_mut() = h.clone();
+        let is_ext = url.starts_with("chrome-extension://");
+        self.set_adblock(!is_ext && ADBLOCK.get() && !is_host_allowed(&h));
         unsafe { self.web.Navigate(&HSTRING::from(url)).is_ok() }
     }
     pub fn back(&self) {
@@ -540,14 +622,25 @@ impl View {
     }
     pub fn show(&mut self, on: bool) {
         unsafe {
-            if on && self.suspended {
-                if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                    let _ = w.Resume();
+            if on {
+                if self.suspended.get() {
+                    if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
+                        let _ = w.Resume();
+                    }
+                    self.suspended.set(false);
                 }
                 self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-                self.suspended = false;
             }
             let _ = self.ctl.SetIsVisible(on);
+        }
+    }
+    pub fn set_low_memory(&self, low: bool) {
+        unsafe {
+            self.memory(if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            });
         }
     }
     unsafe fn memory(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
@@ -559,8 +652,12 @@ impl View {
     pub fn suspend(&mut self) {
         unsafe {
             if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                let h = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.suspended = w.TrySuspend(&h).is_ok();
+                let slot = self.suspended.clone();
+                let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                    slot.set(hr.is_ok() && ok);
+                    Ok(())
+                }));
+                let _ = w.TrySuspend(&h);
             }
             self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         }
@@ -731,6 +828,82 @@ impl View {
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
     }
+    /// Cari teks di halaman: pakai API native `ICoreWebView2Find`, jatuh ke `window.find` bila runtime lama.
+    pub fn find_start(&self, id: u64, term: &str, match_case: bool) {
+        if term.is_empty() {
+            self.find_stop();
+            post(Ev::FindCount(id, 0, 0));
+            return;
+        }
+        unsafe {
+            if let (Ok(find), Ok(env15)) = (
+                self.web.cast::<ICoreWebView2_28>().and_then(|w| w.Find()),
+                self.env.cast::<ICoreWebView2Environment15>(),
+            ) {
+                if let Ok(opts) = env15.CreateFindOptions() {
+                    let _ = opts.SetFindTerm(&HSTRING::from(term));
+                    let _ = opts.SetIsCaseSensitive(match_case);
+                    let _ = opts.SetShouldHighlightAllMatches(true);
+                    let _ = opts.SetSuppressDefaultFindDialog(true);
+                    let f = find.clone();
+                    let done = FindStartCompletedHandler::create(Box::new(move |_| {
+                        let (mut idx, mut cnt) = (0, 0);
+                        let _ = f.ActiveMatchIndex(&mut idx);
+                        let _ = f.MatchCount(&mut cnt);
+                        post(Ev::FindCount(id, idx, cnt));
+                        Ok(())
+                    }));
+                    if find.Start(&opts, &done).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+        self.find_js(id, term, match_case, false);
+    }
+
+    pub fn find_next(&self, id: u64, term: &str, match_case: bool, backward: bool) {
+        if term.is_empty() {
+            return;
+        }
+        unsafe {
+            if let Ok(find) = self.web.cast::<ICoreWebView2_28>().and_then(|w| w.Find()) {
+                let ok = if backward { find.FindPrevious() } else { find.FindNext() }.is_ok();
+                if ok {
+                    let (mut idx, mut cnt) = (0, 0);
+                    let _ = find.ActiveMatchIndex(&mut idx);
+                    let _ = find.MatchCount(&mut cnt);
+                    post(Ev::FindCount(id, idx, cnt));
+                    return;
+                }
+            }
+        }
+        self.find_js(id, term, match_case, backward);
+    }
+
+    pub fn find_stop(&self) {
+        unsafe {
+            if let Ok(find) = self.web.cast::<ICoreWebView2_28>().and_then(|w| w.Find()) {
+                let _ = find.Stop();
+                return;
+            }
+            let _ = self.web.ExecuteScript(windows::core::w!("window.getSelection?.()?.removeAllRanges?.()"), None);
+        }
+    }
+
+    fn find_js(&self, id: u64, term: &str, match_case: bool, backward: bool) {
+        let q = serde_json::to_string(term).unwrap_or_else(|_| "\"\"".into());
+        let js = format!("window.find({q},{match_case},{backward},true,false,false,false)?1:0");
+        let ask = serde_json::json!({ "expression": js, "returnByValue": true });
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, r| {
+            let v: serde_json::Value = serde_json::from_str(&r).unwrap_or_default();
+            let hit = v["result"]["value"].as_i64().unwrap_or(0) as i32;
+            post(Ev::FindCount(id, hit, hit));
+            Ok(())
+        }));
+        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
+    }
+
     pub fn zoom_now(&self) -> f64 {
         let mut z = 1.0;
         let _ = unsafe { self.ctl.ZoomFactor(&mut z) };

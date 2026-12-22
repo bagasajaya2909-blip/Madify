@@ -56,7 +56,7 @@ impl Default for Settings {
             engine: 0,
             adblock: true,
             sleep_secs: 30,
-            discard_min: 0,
+            discard_min: 15,
             restore: true,
             bookmark_bar: true,
             wallpaper: "tema:0".into(),
@@ -279,6 +279,18 @@ pub fn is_blocked(url: &str) -> bool {
     BLOCKED.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
+/// Benar bila `host` (atau induk domainnya) termasuk daftar pengecualian adblock per situs.
+pub fn is_allowed(host: &str, list: &[String]) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    list.iter().any(|d| {
+        let d = d.trim().to_ascii_lowercase();
+        !d.is_empty() && (host == d || host.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.')))
+    })
+}
+
 /// Cari saran untuk kotak alamat: bookmark dulu, lalu riwayat terbaru.
 pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Vec<Bookmark> {
     let q = q.trim().to_lowercase();
@@ -372,6 +384,12 @@ mod tests {
         assert!(wall_file(d, "sub\\a.jpg").is_none());
         assert!(wall_file(d, "C:\\a.jpg").is_none());
         assert!(wall_file(d, "").is_none());
+        let allow = vec!["kompas.com".to_string(), "bank.co.id".to_string()];
+        assert!(is_allowed("kompas.com", &allow));
+        assert!(is_allowed("news.kompas.com", &allow));
+        assert!(is_allowed("BANK.CO.ID", &allow));
+        assert!(!is_allowed("notkompas.com", &allow));
+        assert!(!is_allowed("", &allow));
     }
 
     #[test]

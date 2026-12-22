@@ -155,6 +155,10 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         0, 0, 10, 10, Some(hwnd), Some(HMENU(1 as _)), Some(inst), None,
     )?;
+    let find_edit = CreateWindowExW(
+        WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        0, 0, 10, 10, Some(hwnd), Some(HMENU(2 as _)), Some(inst), None,
+    )?;
     let popup = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, POPUP, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
     )?;
@@ -165,7 +169,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     for w in [popup, menu] {
         let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
     }
-    let app = App::new(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
+    let app = App::new(hwnd, edit, find_edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
     APP.set(Some(app));
     // Tab harus ada lebih dulu: ShowWindow langsung memicu WM_SIZE.
     APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
@@ -188,7 +192,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
 
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-        if !pre_translate(&m, hwnd, edit) {
+        if !pre_translate(&m, hwnd, edit, find_edit, menu) {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -196,9 +200,17 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     Ok(())
 }
 
-/// Pintasan keyboard dan tombol khusus kotak alamat. Benar bila pesan sudah ditangani.
-unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
-    if m.hwnd != hwnd && m.hwnd != edit {
+/// Pintasan keyboard dan tombol khusus kotak alamat, cari, serta Command Palette. Benar bila pesan sudah ditangani.
+unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND, find_edit: HWND, menu: HWND) -> bool {
+    if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && (m.hwnd == menu || GetParent(m.hwnd) == Ok(menu)) {
+        let vk = m.wParam.0 as u16;
+        if matches!(VIRTUAL_KEY(vk), VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) {
+            dispatch(Ev::PopKey(vk));
+            return true;
+        }
+        return false;
+    }
+    if m.hwnd != hwnd && m.hwnd != edit && m.hwnd != find_edit {
         return false;
     }
     if m.message == WM_LBUTTONDOWN && m.hwnd == edit && GetFocus() != edit {
@@ -209,6 +221,20 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
         return false;
     }
     let vk = m.wParam.0 as u16;
+    if m.hwnd == find_edit {
+        match VIRTUAL_KEY(vk) {
+            VK_RETURN => {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                dispatch(Ev::Cmd(if shift { app::Cmd::FindPrev } else { app::Cmd::FindNext }));
+                return true;
+            }
+            VK_ESCAPE => {
+                dispatch(Ev::FindClose);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if let Some(c) = key_to_cmd(vk) {
         dispatch(Ev::Cmd(c));
         return true;
@@ -291,9 +317,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SetBkColor(dc, bg);
             return LRESULT(brush.0 as isize);
         }
-        WM_COMMAND if lp.0 != 0 => match (wp.0 >> 16) as u32 {
-            EN_CHANGE if !SETTING_TEXT.get() => dispatch(Ev::UrlTyped),
-            EN_KILLFOCUS => dispatch(Ev::UrlBlur),
+        WM_COMMAND if lp.0 != 0 => match ((wp.0 & 0xffff) as u32, (wp.0 >> 16) as u32) {
+            (1, EN_CHANGE) if !SETTING_TEXT.get() => dispatch(Ev::UrlTyped),
+            (1, EN_KILLFOCUS) => dispatch(Ev::UrlBlur),
+            (2, EN_CHANGE) if !SETTING_TEXT.get() => dispatch(Ev::FindTyped),
             _ => {}
         },
         WM_SIZE => dispatch(Ev::Size(wp.0 as u32 == SIZE_MINIMIZED)),
@@ -461,6 +488,21 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_CTLCOLOREDIT => {
+            let (fg, bg, brush) = app::EDIT_COLORS.get();
+            if brush.is_invalid() {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            let dc = HDC(wp.0 as _);
+            SetTextColor(dc, fg);
+            SetBkColor(dc, bg);
+            return LRESULT(brush.0 as isize);
+        }
+        WM_COMMAND if lp.0 != 0 && !SETTING_TEXT.get() => match (wp.0 >> 16) as u32 {
+            EN_CHANGE => dispatch(Ev::PalTyped),
+            EN_KILLFOCUS => app::post(Ev::PopBlur),
+            _ => {}
+        },
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             dispatch(Ev::PopMove(x, y));
@@ -480,7 +522,8 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CAPTURECHANGED => dispatch(Ev::PopKey(VK_ESCAPE.0)),
         WM_KEYDOWN => dispatch(Ev::PopKey(wp.0 as u16)),
-        WM_ACTIVATE if wp.0 & 0xffff == 0 => dispatch(Ev::PopBlur),
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => app::post(Ev::PopBlur),
+        WM_ACTIVATEAPP if wp.0 == 0 => app::post(Ev::PopBlur),
         WM_CLOSE => dispatch(Ev::PopKey(VK_ESCAPE.0)),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
