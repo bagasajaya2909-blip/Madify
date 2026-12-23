@@ -48,6 +48,127 @@ pub fn has_webview() -> bool {
     })
 }
 
+/// Cek apakah alat bantu (`yt-dlp.exe` atau `ffmpeg.exe`) sudah tersedia di folder Madify, PATH, atau WinGet.
+pub fn has_tool(exe: &str) -> bool {
+    if data().join("tools").join(exe).is_file() {
+        return true;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join(exe).is_file() {
+                return true;
+            }
+        }
+    }
+    env("LOCALAPPDATA").join("Microsoft\\WinGet\\Links").join(exe).is_file()
+}
+
+pub fn has_media_tools() -> (bool, bool) {
+    (has_tool("yt-dlp.exe"), has_tool("ffmpeg.exe"))
+}
+
+/// Pasang dependensi opsional Unduh Media (`yt-dlp.exe` dan `ffmpeg.exe`) per pengguna tanpa hak admin.
+/// Mengembalikan `(yt_ok, ff_ok)` dan tidak pernah menggagalkan pemasangan utama Madify.
+pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) -> (bool, bool) {
+    let tools = data().join("tools");
+    let _ = std::fs::create_dir_all(&tools);
+
+    let mut yt_ok = has_tool("yt-dlp.exe");
+    if !yt_ok {
+        status("Mengunduh yt-dlp…");
+        step(0.78);
+        let target = tools.join("yt-dlp.exe");
+        let tmp = tools.join("yt-dlp.exe.tmp");
+        let ok = Command::new("curl.exe")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "-o",
+                &tmp.to_string_lossy(),
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            ])
+            .creation_flags(HIDDEN)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && std::fs::rename(&tmp, &target).is_ok() {
+            yt_ok = true;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    let mut ff_ok = has_tool("ffmpeg.exe");
+    if !ff_ok {
+        status("Memasang FFmpeg…");
+        step(0.88);
+        // 1. Coba WinGet (cepat, resmi, tanpa admin).
+        let wg_ok = Command::new("winget.exe")
+            .args([
+                "install",
+                "--id",
+                "Gyan.FFmpeg.Essentials",
+                "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+                "--silent",
+            ])
+            .creation_flags(HIDDEN)
+            .status()
+            .is_ok_and(|s| s.success());
+        if wg_ok && has_tool("ffmpeg.exe") {
+            ff_ok = true;
+        } else {
+            // 2. Fallback: unduh paket esensial dan ekstrak hanya ffmpeg.exe ke folder tools Madify.
+            let zip = tools.join("ffmpeg.zip");
+            let ext_dir = tools.join("ff_tmp");
+            let _ = std::fs::remove_dir_all(&ext_dir);
+            let dl_ok = Command::new("curl.exe")
+                .args([
+                    "-fsSL",
+                    "--connect-timeout",
+                    "20",
+                    "-o",
+                    &zip.to_string_lossy(),
+                    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                ])
+                .creation_flags(HIDDEN)
+                .status()
+                .is_ok_and(|s| s.success());
+            if dl_ok {
+                let _ = std::fs::create_dir_all(&ext_dir);
+                let _ = Command::new("tar.exe")
+                    .args(["-xf", &zip.to_string_lossy(), "-C", &ext_dir.to_string_lossy()])
+                    .creation_flags(HIDDEN)
+                    .status();
+                if let Some(found) = find_ffmpeg_in(&ext_dir) {
+                    if std::fs::rename(&found, tools.join("ffmpeg.exe")).is_ok() {
+                        ff_ok = true;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&zip);
+            let _ = std::fs::remove_dir_all(&ext_dir);
+        }
+    }
+    (yt_ok, ff_ok)
+}
+
+fn find_ffmpeg_in(root: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe")) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_ffmpeg_in(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Madify yang sudah terpasang: exe dan versinya. Exe harus benar-benar ada, bukan hanya catatannya.
 pub fn installed() -> Option<(PathBuf, String)> {
     let exe = home().join("Madify.exe");
@@ -111,29 +232,29 @@ fn put(exe: &Path) -> Result<(), String> {
     r.map_err(|e| e.to_string())
 }
 
-pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> Result<PathBuf, String> {
+pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, status: impl Fn(&'static str), step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
     let exe = dir.join("Madify.exe");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !free(&exe, Duration::from_millis(1500)) {
         return Err(BUSY.into());
     }
-    step(0.2);
+    step(0.15);
     put(&exe)?;
-    step(0.6);
+    step(0.45);
     let un = dir.join("Uninstall.exe");
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != un {
         std::fs::copy(&me, &un).map_err(|e| e.to_string())?;
     }
-    step(0.75);
+    step(0.55);
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     for (at, on) in links().iter().zip([desktop, start]) {
         if on {
             link(at, &exe).map_err(|e| e.to_string())?;
         }
     }
-    step(0.9);
+    step(0.65);
     let q = |p: &Path| format!("\"{}\"", p.display());
     set(w!("DisplayName"), "Madify");
     set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
@@ -149,6 +270,9 @@ pub fn install(desktop: bool, start: bool, lang: usize, step: impl Fn(f32)) -> R
     let cfg = data().join("pengaturan.json");
     if !cfg.exists() {
         let _ = std::fs::create_dir_all(data()).and_then(|_| std::fs::write(&cfg, format!("{{\"lang\":{lang}}}")));
+    }
+    if media_tools {
+        let _ = install_media_tools(&status, &step);
     }
     step(1.0);
     Ok(exe)

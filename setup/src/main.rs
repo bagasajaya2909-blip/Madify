@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const W: i32 = 820;
-const H: i32 = 540;
+const H: i32 = 590;
 const RED: u32 = 0xffe0_2a55;
 const GOLD: u32 = 0xffff_a63a;
 const WHITE: u32 = 0xffffff;
@@ -45,7 +45,7 @@ enum Mode { Install, Update, Remove }
 #[derive(PartialEq)]
 enum Page { Ready, Working, Done, Failed(String) }
 
-enum Note { Step(f32), End(Result<PathBuf, String>), Sky(usize, Vec<u32>) }
+enum Note { Step(f32), Status(&'static str), End(Result<PathBuf, String>), Sky(usize, Vec<u32>) }
 
 struct Setup {
     hwnd: HWND,
@@ -54,7 +54,10 @@ struct Setup {
     page: Page,
     target: Option<PathBuf>,
     lang: usize,
-    opts: [bool; 2],
+    /// [0] Desktop / Hapus data, [1] Start Menu, [2] Pasang yt-dlp & FFmpeg (opsional).
+    opts: [bool; 3],
+    media_tools: (bool, bool),
+    work_note: &'static str,
     born: Instant,
     since: Instant,
     /// Kemajuan nyata, dan nilai yang sedang ditampilkan (mengejar dengan halus).
@@ -102,16 +105,20 @@ impl Setup {
     fn start(&mut self) {
         self.page = Page::Working;
         self.since = Instant::now();
+        self.work_note = "";
         (self.goal, self.shown) = (0.0, 0.0);
         let (tx, mode, o, lang, target) = (self.tx.clone(), self.mode, self.opts, self.lang, self.target.clone());
         std::thread::spawn(move || {
             let step = |v: f32| {
                 let _ = tx.send(Note::Step(v));
             };
+            let status = |s: &'static str| {
+                let _ = tx.send(Note::Status(s));
+            };
             let r = match (mode, target) {
                 (Mode::Update, Some(exe)) => work::update(&exe, step),
                 (Mode::Remove, _) => work::uninstall(o[0], step),
-                _ => work::install(o[0], o[1], lang, step),
+                _ => work::install(o[0], o[1], o[2], lang, status, step),
             };
             let _ = tx.send(Note::End(r));
         });
@@ -133,6 +140,7 @@ impl Setup {
         while let Ok(n) = self.rx.try_recv() {
             match n {
                 Note::Step(v) => self.goal = v,
+                Note::Status(s) => self.work_note = s,
                 Note::End(r) => self.end = Some(r),
                 Note::Sky(i, px) => {
                     let dc = unsafe { GetDC(Some(self.hwnd)) };
@@ -148,6 +156,7 @@ impl Setup {
                 match self.end.take() {
                     Some(Ok(p)) => {
                         self.exe = Some(p);
+                        self.media_tools = work::has_media_tools();
                         self.page = Page::Done;
                         if self.mode == Mode::Update {
                             self.open_app();
@@ -301,16 +310,24 @@ impl Setup {
             },
             (Page::Working, Mode::Remove) => (tr("Memadamkan api…"), format!("{:.0}%", self.shown * 100.0)),
             (Page::Working, Mode::Update) => (tr("Memperbarui Madify…"), format!("{:.0}%", self.shown * 100.0)),
+            (Page::Working, _) if !self.work_note.is_empty() => (tr(self.work_note), format!("{:.0}%", self.shown * 100.0)),
             (Page::Working, _) if self.old.is_some() => (tr("Memperbarui Madify…"), format!("{:.0}%", self.shown * 100.0)),
             (Page::Working, _) => (tr("Menyalakan api…"), format!("{:.0}%", self.shown * 100.0)),
             (Page::Done, Mode::Remove) => (
                 tr("Madify sudah dicopot"),
                 if self.opts[0] { tr("Terima kasih sudah memakai Madify") } else { tr("Data kamu tetap disimpan di komputer ini") }.into(),
             ),
-            (Page::Done, _) => (
-                tr("Madify siap dipakai"),
-                if work::has_webview() { tr("Selamat menjelajah") } else { tr("Perlu WebView2 Runtime dari Microsoft untuk membuka situs") }.into(),
-            ),
+            (Page::Done, _) => {
+                let (yt, ff) = self.media_tools;
+                let msg = if !work::has_webview() {
+                    tr("Perlu WebView2 Runtime dari Microsoft untuk membuka situs")
+                } else if yt && ff {
+                    tr("Madify, yt-dlp & FFmpeg siap dipakai")
+                } else {
+                    tr("Madify siap! Pasang yt-dlp & FFmpeg nanti untuk unduh YouTube HD/MP3")
+                };
+                (tr("Madify siap dipakai"), msg.into())
+            }
             (Page::Failed(e), _) => (if gone { tr("Pencopotan gagal") } else { tr("Pemasangan gagal") }, tr(e).into()),
         };
         let p = ease((t - 0.35) / 0.6);
@@ -333,11 +350,24 @@ impl Setup {
                 }
                 (Page::Ready, _) if self.old.is_some() => {
                     // Sudah terpasang: perbarui bila lebih lama, selain itu cukup dibuka.
+                    let (yt, ff) = self.media_tools;
+                    let dep_y = s(370);
+                    if yt && ff {
+                        c.text(tr("✓ yt-dlp & FFmpeg sudah terpasang (Unduh Media siap)"), &rect(s(20), dep_y + s(8), w - s(40), s(24)), &self.ui, 0x8ee6b0, CENTER);
+                    } else {
+                        let dep_lbl = match (yt, ff) {
+                            (false, false) => tr("Pasang yt-dlp & FFmpeg (untuk unduh YouTube HD/MP3)"),
+                            (false, true) => tr("Pasang yt-dlp (untuk unduh YouTube/Sosmed)"),
+                            _ => tr("Pasang FFmpeg (untuk gabung video HD & MP3)"),
+                        };
+                        let dw = (c.text_width(dep_lbl, &self.ui) + s(60)).min(w - s(40));
+                        self.check(&c, cx - dw / 2, dep_y, dw, dep_lbl, 2);
+                    }
                     let less = matches!(self.old, Some((_, Less)));
                     let newer = matches!(self.old, Some((_, Greater)));
-                    let (go, open) = (rect(cx - s(206), s(420), s(200), s(48)), rect(cx + s(6), s(420), s(200), s(48)));
+                    let (go, open) = (rect(cx - s(206), s(434), s(200), s(48)), rect(cx + s(6), s(434), s(200), s(48)));
                     if newer {
-                        self.pill(&c, rect(cx - s(110), s(420), s(220), s(48)), tr("Buka Madify"), Hit::Open, true);
+                        self.pill(&c, rect(cx - s(110), s(434), s(220), s(48)), tr("Buka Madify"), Hit::Open, true);
                     } else if less {
                         self.pill(&c, go, tr("Perbarui"), Hit::Go, true);
                         self.pill(&c, open, tr("Buka Madify"), Hit::Open, false);
@@ -350,9 +380,21 @@ impl Setup {
                     let (a, b) = (tr("Pintasan di desktop"), tr("Pintasan di menu Start"));
                     let (aw, bw) = (c.text_width(a, &self.ui) + s(60), c.text_width(b, &self.ui) + s(60));
                     let x = cx - (aw + bw + s(12)) / 2;
-                    self.check(&c, x, s(374), aw, a, 0);
-                    self.check(&c, x + aw + s(12), s(374), bw, b, 1);
-                    self.pill(&c, rect(cx - s(110), s(440), s(220), s(48)), tr("Pasang sekarang"), Hit::Go, true);
+                    self.check(&c, x, s(368), aw, a, 0);
+                    self.check(&c, x + aw + s(12), s(368), bw, b, 1);
+                    let (yt, ff) = self.media_tools;
+                    if yt && ff {
+                        c.text(tr("✓ yt-dlp & FFmpeg sudah terpasang (Unduh Media siap)"), &rect(s(20), s(418), w - s(40), s(24)), &self.ui, 0x8ee6b0, CENTER);
+                    } else {
+                        let dep_lbl = match (yt, ff) {
+                            (false, false) => tr("Pasang yt-dlp & FFmpeg (untuk unduh YouTube HD/MP3)"),
+                            (false, true) => tr("Pasang yt-dlp (untuk unduh YouTube/Sosmed)"),
+                            _ => tr("Pasang FFmpeg (untuk gabung video HD & MP3)"),
+                        };
+                        let dw = (c.text_width(dep_lbl, &self.ui) + s(60)).min(w - s(40));
+                        self.check(&c, cx - dw / 2, s(416), dw, dep_lbl, 2);
+                    }
+                    self.pill(&c, rect(cx - s(110), s(476), s(220), s(48)), tr("Pasang sekarang"), Hit::Go, true);
                 }
                 (Page::Done, Mode::Remove) => self.pill(&c, rect(cx - s(100), s(420), s(200), s(48)), tr("Tutup"), Hit::Go, true),
                 (Page::Done, _) => self.pill(&c, rect(cx - s(110), s(420), s(220), s(48)), tr("Buka Madify"), Hit::Go, true),
@@ -474,7 +516,7 @@ fn run_silent(mode: Mode, target: Option<PathBuf>) -> i32 {
                 return 3;
             }
             // Seperti di jendela: pemasangan ulang tidak membuat pintasan yang mungkin sengaja dihapus.
-            work::install(old.is_none(), old.is_none(), 0, |_| ())
+            work::install(old.is_none(), old.is_none(), false, 0, |_| (), |_| ())
         }
     };
     match done {
@@ -547,10 +589,14 @@ fn main() {
         let exe = found.map(|f| f.0);
         // Pemasangan ulang tidak membuat pintasan baru yang mungkin sengaja sudah dihapus.
         let shortcuts = mode == Mode::Install && old.is_none();
+        let media_tools = work::has_media_tools();
+        let want_media = mode == Mode::Install && (!media_tools.0 || !media_tools.1);
         let f = |px: i32, weight: i32, icon: bool| Font::new(px * dpi / 96, weight, icon);
         S.set(Some(Setup {
             hwnd, dpi, mode, page: Page::Ready, target, lang,
-            opts: [shortcuts; 2],
+            opts: [shortcuts, shortcuts, want_media],
+            media_tools,
+            work_note: "",
             born: Instant::now(), since: Instant::now(), goal: 0.0, shown: 0.0, end: None, exe, old, rx, tx,
             sky: (0..LEVELS).map(|_| None).collect(), hits: vec![], hover: None, glow: 0.0,
             big: f(32, 300, false), head: f(18, 400, false), bold: f(14, 400, false), ui: f(13, 400, false), icon: f(11, 400, true),
