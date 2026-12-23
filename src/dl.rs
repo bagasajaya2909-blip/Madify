@@ -1,22 +1,44 @@
-//! Unduhan: angka diambil langsung dari mesin empat kali per detik, kecepatannya dihitung
-//! dari byte yang benar-benar diterima, bukan perkiraan.
+//! Unduhan: mendukung unduhan bawaan WebView2 dan Unduhan Turbo multi-koneksi ala IDM
+//! (WinHTTP Range paralel, work-stealing dinamis, jeda/lanjut lintas sesi, dan progress per segmen).
 use super::ui::*;
 use super::*;
+use crate::idm;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State { Run, Paused, Done, Stopped }
 
+pub enum DlProbeResult {
+    Ready {
+        key: u64,
+        url: String,
+        total: u64,
+        path: PathBuf,
+        cookie: String,
+        referer: String,
+    },
+    Fallback(u64),
+}
+
 pub struct Dl {
+    key: u64,
     op: Option<ICoreWebView2DownloadOperation>,
+    turbo: Option<idm::Job>,
+    probing: bool,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
     path: PathBuf,
     host: String,
+    url: String,
     got: i64,
     total: i64,
     state: State,
     why: &'static str,
+    err_msg: String,
+    conns: u8,
+    active_conns: u32,
+    segments: Vec<(u64, u64)>,
+    can_resume: bool,
     marks: VecDeque<(Instant, i64)>,
     speed: f64,
     /// Waktu aktif mengunduh, tanpa jeda.
@@ -25,7 +47,19 @@ pub struct Dl {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Saved { path: PathBuf, host: String, size: i64 }
+struct Saved {
+    path: PathBuf,
+    host: String,
+    size: i64,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    total: i64,
+    #[serde(default)]
+    conns: u8,
+    #[serde(default)]
+    paused: bool,
+}
 
 /// Byte per detik dari jejak (waktu, byte). Saat data berhenti datang, angkanya ikut turun.
 fn rate(m: &VecDeque<(Instant, i64)>, now: Instant) -> f64 {
@@ -58,14 +92,61 @@ fn left(secs: f64) -> String {
 
 impl Dl {
     fn name(&self) -> String {
-        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| if self.url.is_empty() { "download".into() } else { idm::filename_from_url(&self.url) })
     }
     fn part(&self) -> f32 {
         if self.state == State::Done { 1.0 } else if self.total > 0 { (self.got as f32 / self.total as f32).clamp(0.0, 1.0) } else { 0.0 }
     }
+    fn is_live(&self) -> bool {
+        self.op.is_some() || self.turbo.is_some()
+    }
     fn poll(&mut self) {
-        let Some(op) = &self.op else { return };
         let now = Instant::now();
+        if let Some(job) = &self.turbo {
+            let snap = job.snapshot();
+            if !snap.path.as_os_str().is_empty() && !snap.path.is_dir() {
+                self.path = snap.path;
+            }
+            let got = snap.got as i64;
+            let total = snap.total as i64;
+            if got != self.got || self.marks.is_empty() {
+                self.marks.push_back((now, got));
+            }
+            self.got = got;
+            self.total = total;
+            self.active_conns = snap.active;
+            self.segments = snap.segments;
+            self.can_resume = snap.can_resume;
+            self.probing = snap.status == idm::Status::Probing;
+            while self.marks.len() > 2 && now.duration_since(self.marks[0].0) > Duration::from_secs(3) {
+                self.marks.pop_front();
+            }
+            if self.state == State::Run {
+                self.active += now.duration_since(self.last);
+            }
+            self.last = now;
+            let state = match snap.status {
+                idm::Status::Probing | idm::Status::Running => State::Run,
+                idm::Status::Paused => State::Paused,
+                idm::Status::Done => State::Done,
+                idm::Status::Error(msg) => {
+                    self.err_msg = msg;
+                    self.why = "";
+                    State::Stopped
+                }
+            };
+            if state != self.state {
+                self.marks.clear();
+            }
+            self.state = state;
+            self.speed = if state == State::Run { rate(&self.marks, now) } else { 0.0 };
+            return;
+        }
+        let Some(op) = &self.op else { return };
         let r = engine::dl_read(op);
         if !r.path.as_os_str().is_empty() {
             self.path = r.path;
@@ -75,6 +156,7 @@ impl Dl {
         }
         self.got = r.got;
         self.total = r.total;
+        self.can_resume = engine::dl_can_resume(op);
         while self.marks.len() > 2 && now.duration_since(self.marks[0].0) > Duration::from_secs(3) {
             self.marks.pop_front();
         }
@@ -85,9 +167,10 @@ impl Dl {
         let state = match r.end {
             None => State::Run,
             Some(engine::DlEnd::Done) => State::Done,
-            Some(engine::DlEnd::Paused) => State::Paused,
+            Some(engine::DlEnd::Paused) => if self.probing { State::Run } else { State::Paused },
             Some(engine::DlEnd::Stopped(why)) => {
                 self.why = why;
+                self.err_msg.clear();
                 State::Stopped
             }
         };
@@ -95,9 +178,12 @@ impl Dl {
             self.marks.clear();
         }
         self.state = state;
-        self.speed = if state == State::Run { rate(&self.marks, now) } else { 0.0 };
+        self.speed = if state == State::Run && !self.probing { rate(&self.marks, now) } else { 0.0 };
     }
     fn info(&self) -> String {
+        if self.probing && self.state == State::Run {
+            return tr("Memeriksa server…").into();
+        }
         let (got, total, speed) = (size(self.got as f64), size(self.total as f64), size(self.speed));
         match self.state {
             State::Run if self.total > 0 && self.speed > 0.0 => {
@@ -109,7 +195,13 @@ impl Dl {
                 trf("Selesai  ·  {}  ·  rata-rata {}/dtk", &[&got, &size(self.got as f64 / self.active.as_secs_f64())])
             }
             State::Done => trf("Selesai  ·  {}", &[&got]),
-            State::Stopped => tr(self.why).into(),
+            State::Stopped => {
+                if !self.err_msg.is_empty() {
+                    tr(&self.err_msg).into()
+                } else {
+                    tr(self.why).into()
+                }
+            }
         }
     }
 }
@@ -120,81 +212,268 @@ impl App {
             return;
         }
         for d in load::<Vec<Saved>>(&self.dir, "unduhan.json").unwrap_or_default() {
-            self.dls.push(Dl {
-                op: None, keep: true, path: d.path, host: d.host, got: d.size, total: d.size, state: State::Done, why: "",
-                marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
-            });
+            if d.paused && !d.url.is_empty() {
+                let conns = if d.conns == 0 { 8 } else { d.conns };
+                let job = idm::Job::from_saved(d.url.clone(), d.path.clone(), d.total.max(0) as u64, conns);
+                let mut dl = Dl {
+                    key: 0, op: None, turbo: Some(job), probing: false, keep: true, path: d.path, host: d.host,
+                    url: d.url, got: d.size, total: d.total, state: State::Paused, why: "", err_msg: String::new(),
+                    conns, active_conns: 0, segments: Vec::new(), can_resume: true,
+                    marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
+                };
+                dl.poll();
+                self.dls.push(dl);
+            } else {
+                self.dls.push(Dl {
+                    key: 0, op: None, turbo: None, probing: false, keep: true, path: d.path, host: d.host,
+                    url: d.url, got: d.size, total: d.size, state: State::Done, why: "", err_msg: String::new(),
+                    conns: d.conns, active_conns: 0, segments: Vec::new(), can_resume: false,
+                    marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
+                });
+            }
         }
     }
 
-    fn save_dls(&mut self) {
-        let v: Vec<Saved> = self.dls.iter().filter(|d| d.keep && d.state == State::Done)
-            .map(|d| Saved { path: d.path.clone(), host: d.host.clone(), size: d.got }).collect();
+    pub(super) fn save_dls(&mut self) {
+        let v: Vec<Saved> = self
+            .dls
+            .iter()
+            .filter(|d| d.keep && (d.state == State::Done || (d.turbo.is_some() && d.can_resume)))
+            .map(|d| Saved {
+                path: d.path.clone(),
+                host: d.host.clone(),
+                size: d.got,
+                url: if d.state == State::Done { String::new() } else { d.url.clone() },
+                total: d.total,
+                conns: d.conns,
+                paused: d.state != State::Done,
+            })
+            .collect();
         let v = &v[v.len().saturating_sub(100)..];
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "unduhan.json", v);
         }
     }
 
-    pub(super) fn dl_new(&mut self, tab: u64, op: ICoreWebView2DownloadOperation) {
+    pub(super) fn dl_new(&mut self, tab: u64, key: u64, op: ICoreWebView2DownloadOperation) {
         let i = self.index(tab);
         let keep = !self.private && i.is_none_or(|i| self.tabs[i].burn.is_none());
+        let url = engine::dl_url(&op);
         let mut d = Dl {
-            host: host_of(&engine::dl_url(&op)).into(), op: Some(op), keep, path: PathBuf::new(), got: 0, total: 0, state: State::Run,
-            why: "", marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
+            key,
+            host: host_of(&url).into(),
+            url,
+            op: Some(op),
+            turbo: None,
+            probing: false,
+            keep,
+            path: PathBuf::new(),
+            got: 0,
+            total: 0,
+            state: State::Run,
+            why: "",
+            err_msg: String::new(),
+            conns: 0,
+            active_conns: 0,
+            segments: Vec::new(),
+            can_resume: false,
+            marks: VecDeque::new(),
+            speed: 0.0,
+            active: Duration::ZERO,
+            last: Instant::now(),
         };
         d.poll();
         self.dls.push(d);
     }
 
+    /// Jalankan probe Range HTTP di thread latar; hasilnya dikirim lewat channel `WM_DL`.
+    pub(super) fn dl_probe(&mut self, key: u64, url: String, path: PathBuf, cookie: String, referer: String) {
+        if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
+            d.probing = true;
+        }
+        let (tx, hwnd) = (self.dl_tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let msg = match idm::probe_range(&url, &cookie, &referer, 4_500) {
+                Ok(pr) if pr.range_ok && pr.total >= idm::MIN_MULTI_BYTES => DlProbeResult::Ready {
+                    key,
+                    url: pr.final_url,
+                    total: pr.total,
+                    path,
+                    cookie,
+                    referer,
+                },
+                _ => DlProbeResult::Fallback(key),
+            };
+            let _ = tx.send(msg);
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_DL, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    pub(super) fn dl_probe_msg(&mut self) {
+        let conns = self.set.dl_conns.max(4);
+        while let Ok(msg) = self.dl_rx.try_recv() {
+            match msg {
+                DlProbeResult::Ready { key, url, total, path, cookie, referer } => {
+                    if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
+                        d.probing = false;
+                        // Jika pengguna sudah membatalkan selama probe, jangan mulai Turbo.
+                        if d.state == State::Stopped {
+                            continue;
+                        }
+                        if let Some(op) = d.op.take() {
+                            let _ = unsafe { op.Cancel() };
+                        }
+                        let target = if path.as_os_str().is_empty() {
+                            crate::shell::downloads_dir()
+                        } else {
+                            path
+                        };
+                        let job = idm::Job::start(url.clone(), target.clone(), conns, cookie, referer, Some((url.clone(), total, true)));
+                        d.url = url;
+                        d.host = host_of(&d.url).into();
+                        d.total = total as i64;
+                        d.got = 0;
+                        d.conns = conns;
+                        d.turbo = Some(job);
+                        d.state = State::Run;
+                        d.marks.clear();
+                        d.last = Instant::now();
+                        d.poll();
+                    }
+                }
+                DlProbeResult::Fallback(key) => {
+                    if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
+                        d.probing = false;
+                        if let Some(op) = &d.op {
+                            let _ = unsafe { op.Resume() };
+                        }
+                        d.marks.clear();
+                        d.poll();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mulai unduhan Turbo baru dari URL manual (+ Tambah URL atau klik kanan tautan).
+    pub(super) fn dl_add_url(&mut self, url: String, cookie: String, referer: String) {
+        let u = url.trim().to_string();
+        if !u.starts_with("http://") && !u.starts_with("https://") {
+            self.modals.push(Modal::Msg(tr("Alamat unduhan harus diawali http:// atau https://").into()));
+            return;
+        }
+        let conns = if self.set.dl_conns > 1 { self.set.dl_conns } else { 8 };
+        let dir = crate::shell::downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let job = idm::Job::start(u.clone(), dir, conns, cookie, referer, None);
+        let mut d = Dl {
+            key: 0,
+            op: None,
+            turbo: Some(job),
+            probing: true,
+            keep: !self.private,
+            path: PathBuf::new(),
+            host: host_of(&u).into(),
+            url: u,
+            got: 0,
+            total: 0,
+            state: State::Run,
+            why: "",
+            err_msg: String::new(),
+            conns,
+            active_conns: 0,
+            segments: Vec::new(),
+            can_resume: false,
+            marks: VecDeque::new(),
+            speed: 0.0,
+            active: Duration::ZERO,
+            last: Instant::now(),
+        };
+        d.poll();
+        self.dls.push(d);
+        self.open_page(Page::Downloads);
+    }
+
+    pub(super) fn cycle_dl_turbo(&mut self) {
+        self.set.dl_conns = match self.set.dl_conns {
+            0 => 4,
+            1..=4 => 8,
+            5..=8 => 16,
+            _ => 0,
+        };
+        engine::DL_CONNS.set(self.set.dl_conns);
+        self.save_settings();
+    }
+
     pub(super) fn dl_running(&self) -> bool {
-        self.dls.iter().any(|d| d.state == State::Run)
+        self.dls.iter().any(|d| d.state == State::Run || d.probing)
     }
 
     /// Perbarui semua unduhan yang belum selesai.
     pub(super) fn dl_poll(&mut self) {
-        let mut done = false;
-        for d in self.dls.iter_mut().filter(|d| d.op.is_some()) {
+        let mut dirty = false;
+        for d in self.dls.iter_mut().filter(|d| d.is_live()) {
+            let prev = d.state;
             d.poll();
             if d.state == State::Done {
                 d.op = None;
-                done = true;
+                d.turbo = None;
+                d.segments.clear();
+                dirty = true;
+            } else if prev != d.state && d.turbo.is_some() {
+                dirty = true;
             }
         }
-        if done {
+        if dirty {
             self.save_dls();
         }
     }
 
     pub(super) fn dl_act(&mut self, i: usize, what: u8) {
         let Some(d) = self.dls.get_mut(i) else { return };
-        match (what, &d.op) {
-            (0 | 3, _) if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
-            (0, _) if d.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) => {
+        match what {
+            0 | 3 if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
+            0 if d.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) => {
                 let p = d.path.clone();
                 self.ext_event(ExtEv::InstallCrxFile(p));
             }
-            (0, _) => unsafe {
+            0 => unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },
-            (1, Some(op)) => {
-                let _ = unsafe { if d.state == State::Run { op.Pause() } else { op.Resume() } };
-                d.marks.clear();
+            1 => {
+                if let Some(job) = &d.turbo {
+                    if d.state == State::Run {
+                        job.pause();
+                    } else {
+                        job.resume();
+                    }
+                    d.marks.clear();
+                } else if let Some(op) = &d.op {
+                    let _ = unsafe { if d.state == State::Run { op.Pause() } else { op.Resume() } };
+                    d.marks.clear();
+                }
             }
-            (2, Some(op)) => {
-                let _ = unsafe { op.Cancel() };
+            2 => {
+                if let Some(job) = &d.turbo {
+                    job.cancel();
+                } else if let Some(op) = &d.op {
+                    let _ = unsafe { op.Cancel() };
+                }
             }
-            (3, _) => {
+            3 => {
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", d.path.display())).spawn();
             }
             // Berkas yang ditahan pemeriksaan keamanan diputuskan di panel bawaan mesin.
-            (5, _) => {
+            5 => {
                 if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
                     v.downloads();
                 }
             }
-            (4, _) => {
+            4 => {
+                if let Some(job) = &d.turbo {
+                    job.cancel();
+                }
                 self.dls.remove(i);
                 self.save_dls();
             }
@@ -205,8 +484,8 @@ impl App {
 
     /// Lebar pil unduhan di toolbar; 0 bila tidak ada unduhan pada sesi ini.
     pub(super) fn dl_pill_w(&self, w: i32) -> i32 {
-        let show = self.dls.iter().any(|d| d.op.is_some() || d.active > Duration::ZERO);
-        if show && w > self.s(700) { self.s(150) } else { 0 }
+        let show = self.dls.iter().any(|d| d.is_live() || d.active > Duration::ZERO);
+        if show && w > self.s(700) { self.s(154) } else { 0 }
     }
 
     pub(super) fn paint_dl_pill(&mut self, c: &Canvas, r: RECT) {
@@ -223,7 +502,7 @@ impl App {
         c.arc(&d, s(2), op(self.ac()), -90.0, (360.0 * part).max(6.0));
         c.text("\u{E896}", &d, &self.fonts.tiny, self.ac(), CENTER);
         let text = if run.is_empty() {
-            let d = self.dls.iter().rev().find(|d| d.op.is_some() || d.active > Duration::ZERO);
+            let d = self.dls.iter().rev().find(|d| d.is_live() || d.active > Duration::ZERO);
             tr(match d.map(|d| d.state) { Some(State::Paused) => "Dijeda", Some(State::Stopped) => "Unduhan", _ => "Selesai" }).to_string()
         } else {
             format!("{:.0}%  ·  {}/s", part * 100.0, size(run.iter().map(|d| d.speed).sum()))
@@ -242,9 +521,9 @@ impl App {
         c.fill(&area, k.page);
         let w = s(860).min(area.right - s(40));
         let x = (area.right - w) / 2;
-        let rh = s(98);
+        let rh = s(104);
         let n = self.dls.len();
-        self.scroll_max = (s(150) + n as i32 * rh - (area.bottom - area.top)).max(0);
+        self.scroll_max = (s(156) + n as i32 * rh - (area.bottom - area.top)).max(0);
         let y0 = area.top + s(20) - self.scroll;
         let run = self.dls.iter().filter(|d| d.state == State::Run).count();
         let sub = if run > 0 {
@@ -252,7 +531,26 @@ impl App {
         } else {
             trf("{} berkas", &[&n])
         };
-        self.hero(&c, rect(x, y0, w, s(104)), tr("Unduhan"), &sub, "\u{E896}");
+        let hero = rect(x, y0, w, s(104));
+        self.hero(&c, hero, tr("Unduhan"), &sub, "\u{E896}");
+        // Tombol Tambah URL & toggle Turbo di sisi kanan pita judul.
+        let mut hx = hero.right - s(168);
+        let add_w = c.text_width(tr("Tambah URL"), &self.fonts.semi) + s(58);
+        self.pill(&c, rect(hx - add_w, y0 + s(33), add_w, s(38)), "\u{E710}", "Tambah URL", Hit::AddDl, true);
+        hx -= add_w + s(8);
+        let t_lbl = if self.set.dl_conns > 1 {
+            trf("Turbo: {} koneksi", &[&self.set.dl_conns])
+        } else {
+            tr("Turbo: Mati").to_string()
+        };
+        let tw = c.text_width(&t_lbl, &self.fonts.semi) + s(52);
+        let tr_rect = rect(hx - tw, y0 + s(33), tw, s(38));
+        let tg = self.glow(Hit::DlTurbo);
+        c.round(&tr_rect, s(19), op(lerp(k.hover, self.ac(), tg * 0.3)));
+        c.text("\u{E945}", &rect(tr_rect.left + s(12), tr_rect.top, s(20), tr_rect.bottom - tr_rect.top), &self.fonts.icon, if self.set.dl_conns > 1 { self.ac() } else { k.dim }, CENTER);
+        c.text(&t_lbl, &RECT { left: tr_rect.left + s(34), top: tr_rect.top, right: tr_rect.right - s(12), bottom: tr_rect.bottom }, &self.fonts.semi, k.text, LEFT);
+        self.hits.push((tr_rect, Hit::DlTurbo));
+
         let y1 = y0 + s(120);
         if n == 0 {
             self.empty(&c, rect(x, y1, w, s(160)), "\u{E896}", tr("Belum ada unduhan"));
@@ -268,8 +566,18 @@ impl App {
             }
             self.card(&c, &r, 0.0);
             let d = &self.dls[i];
-            let (state, part, name, host, info, why) = (d.state, d.part(), d.name(), d.host.clone(), d.info(), d.why);
-            let resumable = d.op.as_ref().is_some_and(engine::dl_can_resume);
+            let (state, part, name, host, info, why, resumable, segs, conns, active_conns) = (
+                d.state,
+                d.part(),
+                d.name(),
+                d.host.clone(),
+                d.info(),
+                d.why,
+                d.can_resume,
+                d.segments.clone(),
+                d.conns,
+                d.active_conns,
+            );
             // tombol, dari kanan ke kiri
             let mut acts: Vec<(&str, &str, u8, bool)> = match state {
                 State::Run => vec![("\u{E711}", "Batal", 2, false), ("\u{E769}", "Jeda", 1, false)],
@@ -295,7 +603,7 @@ impl App {
                 }
             }
             // lingkaran persentase
-            let ring = rect(r.left + s(16), r.top + s(18), s(52), s(52));
+            let ring = rect(r.left + s(16), r.top + s(20), s(52), s(52));
             c.arc(&ring, s(5), op(k.hover), 0.0, 360.0);
             let color = if state == State::Stopped { 0xe0263c } else { self.ac() };
             if part > 0.0 {
@@ -308,17 +616,46 @@ impl App {
             }
             let l = r.left + s(84);
             c.text(&name, &RECT { left: l, top: r.top + s(12), right: end - s(8), bottom: r.top + s(34) }, &self.fonts.bold, k.text, LEFT);
-            c.text(&host, &RECT { left: l, top: r.top + s(33), right: end - s(8), bottom: r.top + s(52) }, &self.fonts.small, k.dim, LEFT);
-            c.text(&info, &RECT { left: l, top: r.top + s(53), right: r.right - s(90), bottom: r.top + s(72) }, &self.fonts.small, k.text, LEFT);
+            // Host + lencana Turbo multi-koneksi ala IDM
+            let mut host_x = l;
+            if conns > 1 {
+                let shown_c = if state == State::Run && active_conns > 0 { active_conns } else { conns as u32 };
+                let bt = trf("Turbo · {} koneksi", &[&shown_c]);
+                let bw = c.text_width(&bt, &self.fonts.small) + s(14);
+                let br = rect(host_x, r.top + s(33), bw, s(18));
+                c.round(&br, s(9), op(lerp(k.field, self.ac(), if self.dark { 0.24 } else { 0.14 })));
+                c.text(&bt, &br, &self.fonts.small, self.ac(), CENTER);
+                host_x = br.right + s(8);
+            }
+            c.text(&host, &RECT { left: host_x, top: r.top + s(33), right: end - s(8), bottom: r.top + s(52) }, &self.fonts.small, k.dim, LEFT);
+            c.text(&info, &RECT { left: l, top: r.top + s(54), right: r.right - s(90), bottom: r.top + s(73) }, &self.fonts.small, k.text, LEFT);
             if matches!(state, State::Run | State::Paused) {
-                let bar = rect(l, r.bottom - s(13), r.right - s(18) - l, s(5));
-                c.round(&bar, s(2), op(k.hover));
-                let fill = ((bar.right - bar.left) as f32 * part) as i32;
-                if fill > 0 {
-                    c.round2(&RECT { right: bar.left + fill.max(s(5)), ..bar }, s(2), ga, gb);
+                let bar = rect(l, r.bottom - s(14), r.right - s(18) - l, s(6));
+                if segs.len() > 1 {
+                    // Bilah progres multi-segmen ala IDM: setiap bagian terisi paralel secara langsung.
+                    let gap = s(2);
+                    let total_w = (bar.right - bar.left - gap * (segs.len() as i32 - 1)).max(segs.len() as i32);
+                    let seg_w = (total_w / segs.len() as i32).max(s(4));
+                    for (si, &(done, len)) in segs.iter().enumerate() {
+                        let sx = bar.left + si as i32 * (seg_w + gap);
+                        let sw = if si + 1 == segs.len() { (bar.right - sx).max(s(4)) } else { seg_w };
+                        let sr = rect(sx, bar.top, sw, bar.bottom - bar.top);
+                        c.round(&sr, s(2), op(k.hover));
+                        let frac = if len > 0 { (done as f32 / len as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        let fw = (sw as f32 * frac) as i32;
+                        if fw > 0 {
+                            c.round2(&rect(sr.left, sr.top, fw.max(s(3)).min(sw), sr.bottom - sr.top), s(2), ga, gb);
+                        }
+                    }
+                } else {
+                    c.round(&bar, s(3), op(k.hover));
+                    let fill = ((bar.right - bar.left) as f32 * part) as i32;
+                    if fill > 0 {
+                        c.round2(&RECT { right: bar.left + fill.max(s(5)), ..bar }, s(3), ga, gb);
+                    }
                 }
                 let pct = format!("{:.1}%", part * 100.0);
-                c.text(&pct, &RECT { left: r.right - s(90), top: r.top + s(53), right: r.right - s(18), bottom: r.top + s(72) }, &self.fonts.semi, k.text, RIGHT);
+                c.text(&pct, &RECT { left: r.right - s(90), top: r.top + s(54), right: r.right - s(18), bottom: r.top + s(73) }, &self.fonts.semi, k.text, RIGHT);
             }
         }
     }

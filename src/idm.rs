@@ -1,0 +1,964 @@
+//! Mesin unduh multi-koneksi ala IDM (WinHTTP native, tanpa dependensi tambahan).
+//! Memecah berkas besar menjadi beberapa segmen paralel (Range HTTP), mendukung jeda/lanjut
+//! lintas sesi lewat berkas `.madpart` + `.madpart.json`, serta work-stealing dinamis di akhir unduhan.
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Networking::WinHttp::*;
+
+/// Ukuran minimum berkas untuk dipecah menjadi multi-koneksi (256 KB).
+pub const MIN_MULTI_BYTES: u64 = 256 * 1024;
+/// Ukuran minimum per segmen (128 KB).
+const MIN_SEG_BYTES: u64 = 128 * 1024;
+/// Ambang sisa byte untuk work-stealing dinamis ala IDM (512 KB).
+const STEAL_MIN_BYTES: u64 = 512 * 1024;
+
+struct H(*mut c_void);
+impl Drop for H {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Seg {
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+    #[serde(skip)]
+    pub active: bool,
+}
+
+impl Seg {
+    pub fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start) + 1
+    }
+    pub fn remaining(&self) -> u64 {
+        self.len().saturating_sub(self.done)
+    }
+    pub fn finished(&self) -> bool {
+        self.done >= self.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Probing,
+    Running,
+    Paused,
+    Done,
+    Error(String),
+}
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub status: Status,
+    pub got: u64,
+    pub total: u64,
+    pub active: u32,
+    pub segments: Vec<(u64, u64)>,
+    pub path: PathBuf,
+    pub can_resume: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sidecar {
+    url: String,
+    total: u64,
+    segments: Vec<Seg>,
+}
+
+pub struct ProbeResult {
+    pub final_url: String,
+    pub total: u64,
+    pub range_ok: bool,
+    pub filename: Option<String>,
+}
+
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    path: String,
+    tls: bool,
+}
+
+fn parse_url(url: &str) -> Result<ParsedUrl, String> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| "Alamat tidak valid".to_string())?;
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return Err("Hanya mendukung tautan HTTP/HTTPS".into()),
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(cut);
+    if auth.is_empty() || auth.contains('@') || auth.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("Alamat tidak valid".into());
+    }
+    let (host, port_s) = if let Some(after) = auth.strip_prefix('[') {
+        let end = after.find(']').ok_or_else(|| "Alamat tidak valid".to_string())?;
+        let h = &after[..end];
+        let rem = &after[end + 1..];
+        let p = rem.strip_prefix(':');
+        (h, p)
+    } else {
+        match auth.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (auth, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("Alamat tidak valid".into());
+    }
+    let port = match port_s {
+        Some(p) => {
+            let n: u16 = p.parse().map_err(|_| "Port tidak valid".to_string())?;
+            if n == 0 {
+                return Err("Port tidak valid".into());
+            }
+            n
+        }
+        None => if tls { 443 } else { 80 },
+    };
+    let path = if tail.is_empty() {
+        "/".into()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.into()
+    };
+    Ok(ParsedUrl { host: host.into(), port, path, tls })
+}
+
+fn query_header_str(req: *mut c_void, flag: u32) -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        let _ = WinHttpQueryHeaders(req, flag, PCWSTR::null(), None, &mut len, std::ptr::null_mut());
+        if !(2..=16_384).contains(&len) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize) / 2];
+        WinHttpQueryHeaders(req, flag, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut _), &mut len, std::ptr::null_mut()).ok()?;
+        let n = (len as usize) / 2;
+        let s = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let s = s.trim_end_matches('\0').trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+}
+
+fn query_final_url(req: *mut c_void) -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        let _ = WinHttpQueryOption(req, WINHTTP_OPTION_URL, None, &mut len);
+        if !(2..=16_384).contains(&len) {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        WinHttpQueryOption(req, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr() as *mut _), &mut len).ok()?;
+        let wide: Vec<u16> = buf[..len as usize].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let s = String::from_utf16_lossy(&wide);
+        let s = s.trim_end_matches('\0').trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+}
+
+/// Ekstrak total byte dari header `Content-Range: bytes 0-0/123456`.
+pub(crate) fn parse_content_range(h: &str) -> Option<u64> {
+    let (_, total) = h.trim().rsplit_once('/')?;
+    let total = total.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Ekstrak nama berkas aman dari header `Content-Disposition`.
+pub(crate) fn parse_disposition_filename(h: &str) -> Option<String> {
+    for part in h.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("filename*=").or_else(|| p.strip_prefix("FILENAME*=")) {
+            let val = rest.split("''").nth(1).unwrap_or(rest).trim_matches('"');
+            let dec = pct_decode(val);
+            let clean = sanitize_filename(&dec);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    for part in h.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("filename=").or_else(|| p.strip_prefix("FILENAME=")) {
+            let clean = sanitize_filename(rest.trim_matches('"'));
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut out: String = base
+        .chars()
+        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && (c as u32) >= 0x20)
+        .collect();
+    while out.starts_with('.') {
+        out.remove(0);
+    }
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.len() > 140 {
+        out.truncate(140);
+    }
+    out
+}
+
+pub(crate) fn filename_from_url(url: &str) -> String {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let last = clean.rsplit('/').next().unwrap_or("");
+    let name = sanitize_filename(&pct_decode(last));
+    if name.is_empty() { "download.bin".into() } else { name }
+}
+
+/// Pastikan berkas tujuan tidak menimpa berkas yang sudah ada (`file.zip` -> `file (1).zip`).
+pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let clean = sanitize_filename(filename);
+    let name = if clean.is_empty() { "download.bin".to_string() } else { clean };
+    let first = dir.join(&name);
+    if !first.exists() && !part_path(&first).exists() {
+        return first;
+    }
+    let p = Path::new(&name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1..10_000u32 {
+        let cand_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let cand = dir.join(cand_name);
+        if !cand.exists() && !part_path(&cand).exists() {
+            return cand;
+        }
+    }
+    first
+}
+
+fn part_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".madpart");
+    PathBuf::from(os)
+}
+
+fn sidecar_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".madpart.json");
+    PathBuf::from(os)
+}
+
+pub(crate) fn build_segments(total: u64, conns: u8) -> Vec<Seg> {
+    let want = (conns.clamp(1, 16) as u64).min((total / MIN_SEG_BYTES).max(1));
+    let mut out = Vec::with_capacity(want as usize);
+    let step = total / want;
+    for i in 0..want {
+        let start = i * step;
+        let end = if i + 1 == want { total - 1 } else { (i + 1) * step - 1 };
+        out.push(Seg { start, end, done: 0, active: false });
+    }
+    out
+}
+
+fn build_headers(range: Option<(u64, u64)>, cookie: &str, referer: &str) -> String {
+    let mut h = String::new();
+    if let Some((a, b)) = range {
+        h.push_str(&format!("Range: bytes={a}-{b}\r\n"));
+    }
+    if !cookie.is_empty() {
+        h.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if !referer.is_empty() {
+        h.push_str(&format!("Referer: {referer}\r\n"));
+    }
+    h.push_str("Accept-Encoding: identity\r\n");
+    h
+}
+
+fn open_session(timeout_ms: i32) -> Result<H, String> {
+    unsafe {
+        let s = H(WinHttpOpen(
+            w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Madify/1.5"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if s.0.is_null() {
+            return Err("Gagal membuka sesi jaringan".into());
+        }
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+        let _ = WinHttpSetOption(Some(s.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
+        let _ = WinHttpSetTimeouts(s.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        Ok(s)
+    }
+}
+
+/// Uji apakah server menerima `Range: bytes=0-0` (206 Partial Content) dan ambil ukuran + nama berkas.
+pub fn probe_range(url: &str, cookie: &str, referer: &str, timeout_ms: i32) -> Result<ProbeResult, String> {
+    let u = parse_url(url)?;
+    let s = open_session(timeout_ms)?;
+    unsafe {
+        let c = H(WinHttpConnect(s.0, &HSTRING::from(&u.host), u.port, 0));
+        if c.0.is_null() {
+            return Err("Gagal terhubung ke server".into());
+        }
+        let flags = if u.tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = H(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(&u.path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if r.0.is_null() {
+            return Err("Gagal membuat permintaan".into());
+        }
+        let hdrs: Vec<u16> = build_headers(Some((0, 0)), cookie, referer).encode_utf16().collect();
+        WinHttpSendRequest(r.0, Some(&hdrs), None, 0, 0, 0).map_err(|_| "Koneksi terputus".to_string())?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Server tidak menjawab".to_string())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Respons server tidak valid".to_string())?;
+        if code != 206 && code != 200 {
+            return Err(format!("Server menolak (HTTP {code})"));
+        }
+        let final_url = query_final_url(r.0).unwrap_or_else(|| url.to_string());
+        let filename = query_header_str(r.0, WINHTTP_QUERY_CONTENT_DISPOSITION).and_then(|d| parse_disposition_filename(&d));
+        if code == 206 {
+            if let Some(total) = query_header_str(r.0, WINHTTP_QUERY_CONTENT_RANGE).and_then(|cr| parse_content_range(&cr)) {
+                return Ok(ProbeResult { final_url, total, range_ok: true, filename });
+            }
+        }
+        let total = query_header_str(r.0, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Ok(ProbeResult { final_url, total, range_ok: false, filename })
+    }
+}
+
+struct Shared {
+    url: Mutex<String>,
+    cookie: String,
+    referer: String,
+    conns: u8,
+    path: Mutex<PathBuf>,
+    total: AtomicU64,
+    got: AtomicU64,
+    active: AtomicU32,
+    range_ok: AtomicBool,
+    paused: AtomicBool,
+    canceled: AtomicBool,
+    running_loop: AtomicBool,
+    segs: Mutex<Vec<Seg>>,
+    status: Mutex<Status>,
+}
+
+pub struct Job {
+    shared: Arc<Shared>,
+}
+
+impl Job {
+    /// Mulai unduhan Turbo baru. Jika `target` berupa folder, nama berkas ditentukan otomatis.
+    pub fn start(url: String, target: PathBuf, conns: u8, cookie: String, referer: String, pre_probed: Option<(String, u64, bool)>) -> Self {
+        let (eff_url, total, range_ok, init_status) = match pre_probed {
+            Some((u, t, ok)) => (u, t, ok, Status::Running),
+            None => (url, 0, false, Status::Probing),
+        };
+        let shared = Arc::new(Shared {
+            url: Mutex::new(eff_url),
+            cookie,
+            referer,
+            conns: conns.clamp(1, 16),
+            path: Mutex::new(target),
+            total: AtomicU64::new(total),
+            got: AtomicU64::new(0),
+            active: AtomicU32::new(0),
+            range_ok: AtomicBool::new(range_ok),
+            paused: AtomicBool::new(false),
+            canceled: AtomicBool::new(false),
+            running_loop: AtomicBool::new(false),
+            segs: Mutex::new(Vec::new()),
+            status: Mutex::new(init_status),
+        });
+        let job = Self { shared };
+        job.spawn_runner();
+        job
+    }
+
+    /// Muat unduhan Turbo yang sebelumnya dijeda/terhenti (termasuk dari sesi sebelumnya).
+    pub fn from_saved(url: String, target: PathBuf, total: u64, conns: u8) -> Self {
+        let (segs, got, range_ok) = if let Ok(raw) = std::fs::read(sidecar_path(&target)) {
+            if let Ok(sc) = serde_json::from_slice::<Sidecar>(&raw) {
+                let g: u64 = sc.segments.iter().map(|s| s.done).sum();
+                (sc.segments, g, sc.total > 0)
+            } else {
+                (Vec::new(), 0, false)
+            }
+        } else {
+            (Vec::new(), 0, false)
+        };
+        let shared = Arc::new(Shared {
+            url: Mutex::new(url),
+            cookie: String::new(),
+            referer: String::new(),
+            conns: conns.clamp(1, 16),
+            path: Mutex::new(target),
+            total: AtomicU64::new(total),
+            got: AtomicU64::new(got),
+            active: AtomicU32::new(0),
+            range_ok: AtomicBool::new(range_ok),
+            paused: AtomicBool::new(true),
+            canceled: AtomicBool::new(false),
+            running_loop: AtomicBool::new(false),
+            segs: Mutex::new(segs),
+            status: Mutex::new(Status::Paused),
+        });
+        Self { shared }
+    }
+
+    pub fn pause(&self) {
+        self.shared.paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        if self.shared.canceled.load(Ordering::Relaxed) {
+            return;
+        }
+        self.shared.paused.store(false, Ordering::Relaxed);
+        *self.shared.status.lock().unwrap() = Status::Running;
+        self.spawn_runner();
+    }
+
+    pub fn cancel(&self) {
+        self.shared.canceled.store(true, Ordering::Relaxed);
+        self.shared.paused.store(false, Ordering::Relaxed);
+        if !self.shared.running_loop.load(Ordering::Acquire) {
+            let target = self.shared.path.lock().unwrap().clone();
+            let _ = std::fs::remove_file(part_path(&target));
+            let _ = std::fs::remove_file(sidecar_path(&target));
+            *self.shared.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let status = self.shared.status.lock().unwrap().clone();
+        let segs = self.shared.segs.lock().unwrap();
+        let segments: Vec<(u64, u64)> = segs.iter().map(|s| (s.done, s.len())).collect();
+        let path = self.shared.path.lock().unwrap().clone();
+        let total = self.shared.total.load(Ordering::Relaxed);
+        let got = self.shared.got.load(Ordering::Relaxed);
+        let can_resume = matches!(status, Status::Paused | Status::Error(_))
+            && !self.shared.canceled.load(Ordering::Relaxed)
+            && !self.shared.url.lock().unwrap().is_empty();
+        Snapshot {
+            status,
+            got,
+            total,
+            active: self.shared.active.load(Ordering::Relaxed),
+            segments,
+            path,
+            can_resume,
+        }
+    }
+
+    fn spawn_runner(&self) {
+        if self.shared.running_loop.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            run_job(&s);
+            s.running_loop.store(false, Ordering::Release);
+        });
+    }
+}
+
+fn save_sidecar(s: &Shared, target: &Path) {
+    let segs = s.segs.lock().unwrap().clone();
+    if segs.is_empty() {
+        return;
+    }
+    let sc = Sidecar {
+        url: s.url.lock().unwrap().clone(),
+        total: s.total.load(Ordering::Relaxed),
+        segments: segs,
+    };
+    if let Ok(raw) = serde_json::to_vec(&sc) {
+        let _ = std::fs::write(sidecar_path(target), raw);
+    }
+}
+
+fn run_job(s: &Arc<Shared>) {
+    // 1. Probe jika ukuran/Range belum diketahui.
+    if s.total.load(Ordering::Relaxed) == 0 || s.segs.lock().unwrap().is_empty() {
+        let cur_url = s.url.lock().unwrap().clone();
+        if s.total.load(Ordering::Relaxed) == 0 {
+            *s.status.lock().unwrap() = Status::Probing;
+            match probe_range(&cur_url, &s.cookie, &s.referer, 12_000) {
+                Ok(pr) => {
+                    *s.url.lock().unwrap() = pr.final_url.clone();
+                    s.total.store(pr.total, Ordering::Relaxed);
+                    s.range_ok.store(pr.range_ok, Ordering::Relaxed);
+                    let mut p = s.path.lock().unwrap();
+                    if p.is_dir() {
+                        let fname = pr.filename.unwrap_or_else(|| filename_from_url(&pr.final_url));
+                        *p = unique_path(&p, &fname);
+                    }
+                }
+                Err(e) => {
+                    *s.status.lock().unwrap() = Status::Error(e);
+                    return;
+                }
+            }
+        } else {
+            let mut p = s.path.lock().unwrap();
+            if p.is_dir() {
+                let fname = filename_from_url(&cur_url);
+                *p = unique_path(&p, &fname);
+            }
+        }
+        if s.canceled.load(Ordering::Relaxed) {
+            *s.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+            return;
+        }
+        if s.paused.load(Ordering::Relaxed) {
+            *s.status.lock().unwrap() = Status::Paused;
+            return;
+        }
+        let total = s.total.load(Ordering::Relaxed);
+        let range_ok = s.range_ok.load(Ordering::Relaxed);
+        let mut segs = s.segs.lock().unwrap();
+        if segs.is_empty() {
+            if range_ok && total >= MIN_MULTI_BYTES && s.conns > 1 {
+                *segs = build_segments(total, s.conns);
+            } else if total > 0 {
+                segs.push(Seg { start: 0, end: total - 1, done: 0, active: false });
+            }
+        }
+    }
+
+    let target = s.path.lock().unwrap().clone();
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let part = part_path(&target);
+    let total = s.total.load(Ordering::Relaxed);
+    let range_ok = s.range_ok.load(Ordering::Relaxed);
+
+    let file = match OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&part) {
+        Ok(f) => f,
+        Err(_) => {
+            *s.status.lock().unwrap() = Status::Error("Berkas gagal ditulis".into());
+            return;
+        }
+    };
+    if total > 0 && file.metadata().map(|m| m.len()).unwrap_or(0) < total && file.set_len(total).is_err() {
+        *s.status.lock().unwrap() = Status::Error("Ruang disk tidak cukup".into());
+        return;
+    }
+    let file = Arc::new(file);
+    *s.status.lock().unwrap() = Status::Running;
+
+    // 2. Jalankan unduhan: multi-koneksi (Range) atau satu aliran (non-Range).
+    let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if range_ok && total > 0 {
+        {
+            let mut segs = s.segs.lock().unwrap();
+            for seg in segs.iter_mut() {
+                seg.active = false;
+            }
+            s.got.store(segs.iter().map(|x| x.done).sum(), Ordering::Relaxed);
+        }
+        let n_workers = (s.conns.clamp(1, 16) as usize).min(s.segs.lock().unwrap().len().max(1));
+        let mut handles = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let s2 = s.clone();
+            let f2 = file.clone();
+            let e2 = err_slot.clone();
+            handles.push(std::thread::spawn(move || worker_range(&s2, &f2, &e2)));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    } else {
+        s.got.store(0, Ordering::Relaxed);
+        s.active.store(1, Ordering::Relaxed);
+        if let Err(e) = download_single(s, &file) {
+            *err_slot.lock().unwrap() = Some(e);
+        }
+        s.active.store(0, Ordering::Relaxed);
+    }
+
+    drop(file);
+
+    // 3. Finalisasi sesuai status akhir.
+    if s.canceled.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(sidecar_path(&target));
+        *s.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+        return;
+    }
+    if s.paused.load(Ordering::Relaxed) {
+        save_sidecar(s, &target);
+        *s.status.lock().unwrap() = Status::Paused;
+        return;
+    }
+    let all_done = if range_ok && total > 0 {
+        s.segs.lock().unwrap().iter().all(Seg::finished)
+    } else {
+        err_slot.lock().unwrap().is_none()
+    };
+    if all_done {
+        let final_target = if target.exists() {
+            unique_path(target.parent().unwrap_or(Path::new(".")), &target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download.bin".into()))
+        } else {
+            target.clone()
+        };
+        if std::fs::rename(&part, &final_target).is_ok() {
+            let _ = std::fs::remove_file(sidecar_path(&target));
+            *s.path.lock().unwrap() = final_target;
+            let got = s.got.load(Ordering::Relaxed);
+            if s.total.load(Ordering::Relaxed) == 0 {
+                s.total.store(got, Ordering::Relaxed);
+            }
+            *s.status.lock().unwrap() = Status::Done;
+        } else {
+            *s.status.lock().unwrap() = Status::Error("Berkas gagal ditulis".into());
+        }
+    } else {
+        save_sidecar(s, &target);
+        let msg = err_slot.lock().unwrap().clone().unwrap_or_else(|| "Koneksi terputus".into());
+        *s.status.lock().unwrap() = Status::Error(msg);
+    }
+}
+
+/// Ambil segmen bebas berikutnya, atau curi separuh sisa segmen aktif terbesar (work-stealing ala IDM).
+fn claim_segment(segs: &mut Vec<Seg>) -> Option<usize> {
+    if let Some((idx, seg)) = segs.iter_mut().enumerate().find(|(_, x)| !x.active && !x.finished()) {
+        seg.active = true;
+        return Some(idx);
+    }
+    // Semua segmen sedang dikerjakan: cari segmen aktif dengan sisa terbesar >= STEAL_MIN_BYTES.
+    let (victim_idx, rem) = segs
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.active)
+        .map(|(i, x)| (i, x.remaining()))
+        .max_by_key(|&(_, r)| r)?;
+    if rem < STEAL_MIN_BYTES || segs.len() >= 32 {
+        return None;
+    }
+    let old_end = segs[victim_idx].end;
+    let cur = segs[victim_idx].start + segs[victim_idx].done;
+    let mid = cur + rem / 2;
+    if mid <= cur || mid > old_end {
+        return None;
+    }
+    segs[victim_idx].end = mid - 1;
+    segs.push(Seg { start: mid, end: old_end, done: 0, active: true });
+    Some(segs.len() - 1)
+}
+
+fn worker_range(s: &Arc<Shared>, file: &File, err_slot: &Arc<Mutex<Option<String>>>) {
+    let url = s.url.lock().unwrap().clone();
+    loop {
+        if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
+            return;
+        }
+        let idx = {
+            let mut segs = s.segs.lock().unwrap();
+            claim_segment(&mut segs)
+        };
+        let Some(idx) = idx else { return };
+        s.active.fetch_add(1, Ordering::Relaxed);
+        let mut attempt = 0u32;
+        loop {
+            if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
+                break;
+            }
+            let (cur, end) = {
+                let segs = s.segs.lock().unwrap();
+                let seg = &segs[idx];
+                if seg.finished() {
+                    break;
+                }
+                (seg.start + seg.done, seg.end)
+            };
+            match stream_range(s, file, &url, idx, cur, end) {
+                Ok(()) => break,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 3 || s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
+                        let mut slot = err_slot.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400 * attempt as u64));
+                }
+            }
+        }
+        s.segs.lock().unwrap()[idx].active = false;
+        s.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn stream_range(s: &Shared, file: &File, url: &str, idx: usize, from: u64, to: u64) -> Result<(), String> {
+    let u = parse_url(url)?;
+    let sess = open_session(20_000)?;
+    unsafe {
+        let c = H(WinHttpConnect(sess.0, &HSTRING::from(&u.host), u.port, 0));
+        if c.0.is_null() {
+            return Err("Gagal terhubung ke server".into());
+        }
+        let flags = if u.tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = H(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(&u.path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if r.0.is_null() {
+            return Err("Gagal membuka aliran".into());
+        }
+        let hdrs: Vec<u16> = build_headers(Some((from, to)), &s.cookie, &s.referer).encode_utf16().collect();
+        WinHttpSendRequest(r.0, Some(&hdrs), None, 0, 0, 0).map_err(|_| "Koneksi terputus".to_string())?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Koneksi terputus".to_string())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Respons server tidak valid".to_string())?;
+        if code != 206 && !(code == 200 && from == 0) {
+            return Err(format!("Server menolak rentang (HTTP {code})"));
+        }
+        let mut buf = vec![0u8; 65_536];
+        let mut offset = from;
+        loop {
+            if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let cur_end = s.segs.lock().unwrap()[idx].end;
+            if offset > cur_end {
+                return Ok(());
+            }
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus".to_string())?;
+            if got == 0 {
+                break;
+            }
+            let cur_end = s.segs.lock().unwrap()[idx].end;
+            let allowed = (cur_end.saturating_sub(offset) + 1).min(got as u64) as usize;
+            if allowed == 0 {
+                return Ok(());
+            }
+            write_all_at(file, &buf[..allowed], offset)?;
+            offset += allowed as u64;
+            {
+                let mut segs = s.segs.lock().unwrap();
+                segs[idx].done += allowed as u64;
+            }
+            s.got.fetch_add(allowed as u64, Ordering::Relaxed);
+            if offset > cur_end {
+                return Ok(());
+            }
+        }
+        let finished = s.segs.lock().unwrap()[idx].finished();
+        if finished { Ok(()) } else { Err("Koneksi terputus".into()) }
+    }
+}
+
+fn download_single(s: &Shared, file: &File) -> Result<(), String> {
+    let url = s.url.lock().unwrap().clone();
+    let u = parse_url(&url)?;
+    let sess = open_session(30_000)?;
+    unsafe {
+        let c = H(WinHttpConnect(sess.0, &HSTRING::from(&u.host), u.port, 0));
+        if c.0.is_null() {
+            return Err("Gagal terhubung ke server".into());
+        }
+        let flags = if u.tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = H(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(&u.path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if r.0.is_null() {
+            return Err("Gagal membuka aliran".into());
+        }
+        let hdrs: Vec<u16> = build_headers(None, &s.cookie, &s.referer).encode_utf16().collect();
+        WinHttpSendRequest(r.0, Some(&hdrs), None, 0, 0, 0).map_err(|_| "Koneksi terputus".to_string())?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Koneksi terputus".to_string())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Respons server tidak valid".to_string())?;
+        if code != 200 {
+            return Err(format!("Server menolak (HTTP {code})"));
+        }
+        let mut buf = vec![0u8; 65_536];
+        let mut offset = 0u64;
+        loop {
+            if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus".to_string())?;
+            if got == 0 {
+                break;
+            }
+            write_all_at(file, &buf[..got as usize], offset)?;
+            offset += got as u64;
+            s.got.store(offset, Ordering::Relaxed);
+            let mut segs = s.segs.lock().unwrap();
+            if let Some(first) = segs.first_mut() {
+                first.done = offset.min(first.len());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> Result<(), String> {
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset).map_err(|_| "Berkas gagal ditulis".to_string())?;
+        if n == 0 {
+            return Err("Berkas gagal ditulis".into());
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn urai_header_dan_segmen() {
+        assert_eq!(parse_content_range("bytes 0-0/1048576"), Some(1_048_576));
+        assert_eq!(parse_content_range("bytes 0-0/*"), None);
+        assert_eq!(parse_disposition_filename("attachment; filename=\"video_hd.mp4\""), Some("video_hd.mp4".into()));
+        assert_eq!(parse_disposition_filename("attachment; filename*=UTF-8''laporan%202026.pdf"), Some("laporan 2026.pdf".into()));
+        assert_eq!(filename_from_url("https://cdn.example.com/dl/setup%20v1.exe?token=1"), "setup v1.exe");
+        assert_eq!(sanitize_filename("../evil:file?.exe"), "evilfile.exe");
+
+        let segs = build_segments(1_000_000, 4);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs.iter().map(Seg::len).sum::<u64>(), 1_000_000);
+        assert_eq!(segs[0].start, 0);
+        assert_eq!(segs[3].end, 999_999);
+    }
+
+    #[test]
+    fn unduh_multi_segmen_nyata() {
+        // Server HTTP Range tiruan di localhost dengan 1.2 MB data deterministik.
+        let payload: Arc<Vec<u8>> = Arc::new((0..1_200_000usize).map(|i| ((i * 31 + 17) & 0xff) as u8).collect());
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let data = payload.clone();
+        std::thread::spawn(move || {
+            let _ = srv.set_nonblocking(true);
+            while !stop2.load(Ordering::Relaxed) {
+                match srv.accept() {
+                    Ok((mut stream, _)) => {
+                        let d = data.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let range = req.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("range").then(|| v.trim())
+                            });
+                            if let Some(r) = range.and_then(|v| v.strip_prefix("bytes=")) {
+                                if let Some((a, b)) = r.split_once('-') {
+                                    let start: usize = a.parse().unwrap_or(0);
+                                    let end: usize = b.parse().unwrap_or(d.len() - 1).min(d.len() - 1);
+                                    let slice = &d[start..=end];
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"uji.bin\"\r\nConnection: close\r\n\r\n",
+                                        d.len(),
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.write_all(slice);
+                                    return;
+                                }
+                            }
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", d.len());
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&d);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("madify-uji-idm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("http://{addr}/berkas.bin");
+        let job = Job::start(url, dir.clone(), 4, String::new(), String::new(), None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let snap = loop {
+            let s = job.snapshot();
+            if matches!(s.status, Status::Done | Status::Error(_)) || std::time::Instant::now() > deadline {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(snap.status, Status::Done);
+        assert_eq!(snap.path.file_name().unwrap(), "uji.bin");
+        assert_eq!(snap.got, payload.len() as u64);
+        assert!(snap.segments.len() >= 4);
+        assert_eq!(std::fs::read(&snap.path).unwrap(), *payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

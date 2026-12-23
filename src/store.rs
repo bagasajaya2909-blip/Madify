@@ -48,6 +48,8 @@ pub struct Settings {
     pub side_tabs: bool,
     /// Mode pengembang di halaman Ekstensi (muat folder dan berkas .crx lokal).
     pub dev_ext: bool,
+    /// Jumlah koneksi paralel unduhan Turbo ala IDM (0 = mati, 4 / 8 / 16).
+    pub dl_conns: u8,
 }
 
 impl Default for Settings {
@@ -72,6 +74,7 @@ impl Default for Settings {
             welcomed: false,
             side_tabs: false,
             dev_ext: false,
+            dl_conns: 8,
         }
     }
 }

@@ -100,6 +100,8 @@ enum Kind {
     AddMark { title: HWND, url: HWND },
     /// Dialog ganti nama grup tab, dengan satu kotak isian.
     Rename { edit: HWND, group: u8 },
+    /// Dialog tambah tautan unduhan Turbo ala IDM.
+    AddDl { edit: HWND },
     /// Command Palette / Quick Tab Switcher.
     Palette { edit: HWND, items: Vec<Item> },
 }
@@ -2097,6 +2099,7 @@ impl App {
                     self.open_ask(trf("Hapus {}? Pengaturan ekstensi ini ikut terhapus.", &[&name]), "Hapus", Some(Ev::Ext(ExtEv::Remove(id))), true)
                 }
                 Modal::Msg(t) => self.open_ask(t, "Oke", None, false),
+                Modal::AddDl => self.open_add_dl(),
                 Modal::ConfirmClose(id) => {
                     self.open_ask("Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?".into(), "Tutup tab", Some(Ev::ForceClose(id)), true)
                 }
@@ -2229,6 +2232,30 @@ impl App {
             let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
         self.show_pop(Pop { kind: Kind::Rename { edit, group }, sel: 1, tag: 0, w, h }, p);
+        let _ = unsafe { SetFocus(Some(edit)) };
+    }
+
+    /// Dialog tambah tautan unduhan cepat (Turbo) ala IDM.
+    pub(super) fn open_add_dl(&mut self) {
+        let (w, h) = (self.s(460), self.s(156));
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let p = POINT { x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2 };
+        let inst = HINSTANCE(unsafe { GetWindowLongPtrW(self.menu, GWLP_HINSTANCE) } as *mut _);
+        let edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("EDIT"), None,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                self.s(20), self.s(54), w - self.s(40), self.s(30),
+                Some(self.menu), None, Some(inst), None,
+            ).unwrap_or_default()
+        };
+        unsafe {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
+            let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+            let _ = SetWindowTheme(edit, theme, None);
+        }
+        self.show_pop(Pop { kind: Kind::AddDl { edit }, sel: 1, tag: 0, w, h }, p);
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
@@ -2388,7 +2415,7 @@ impl App {
     fn show_pop(&mut self, pop: Pop, p: POINT) {
         let (w, h) = (pop.w, pop.h);
         // Dialog dengan kotak EDIT jangan ditangkap tetikusnya, supaya kotaknya bisa diklik.
-        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. });
+        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::Palette { .. });
         self.hide_suggest();
         self.pop = Some(pop);
         unsafe {
@@ -2412,7 +2439,7 @@ impl App {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } | Kind::Palette { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::AddDl { edit } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 _ => {}
@@ -2439,7 +2466,7 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
-            Kind::AddMark { .. } | Kind::Rename { .. } => {
+            Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
@@ -2510,6 +2537,19 @@ impl App {
             self.pop_closed = None;
             return;
         }
+        if let Some(Kind::AddDl { edit }) = self.pop.as_ref().map(|p| &p.kind) {
+            let ed = *edit;
+            if at == 1 {
+                let url = win_text(ed);
+                self.close_pop();
+                if !url.trim().is_empty() {
+                    self.dl_add_url(url, String::new(), String::new());
+                }
+            } else {
+                self.close_pop();
+            }
+            return;
+        }
         if let Some(Kind::Rename { edit, group }) = self.pop.as_ref().map(|p| &p.kind) {
             let (ed, g) = (*edit, *group);
             if at == 1 {
@@ -2563,7 +2603,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } => p.sel = 1 - p.sel.clamp(0, 1),
                 Kind::Palette { items, .. } => {
                     let n = items.len() as i32;
                     if n > 0 {
@@ -2670,6 +2710,24 @@ impl App {
                     if it.on {
                         c.text("\u{E73E}", &rect(r.right - s(34), r.top, s(22), s(38)), &self.fonts.icon, self.ac(), CENTER);
                     }
+                }
+            }
+            Kind::AddDl { .. } => {
+                c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
+                c.text(tr("Tambah unduhan Turbo"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
+                c.text(tr("Tautan berkas (HTTP/HTTPS)"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let b = self.ask_buttons(p);
+                for (i, rect_b) in b.iter().enumerate() {
+                    let on = p.sel == i as i32;
+                    if on {
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                    }
+                    if i == 1 {
+                        c.round2(rect_b, s(19), ga, gb);
+                    } else {
+                        c.round(rect_b, s(19), op(k.hover));
+                    }
+                    c.text(tr(if i == 1 { "Unduh" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::Rename { .. } => {

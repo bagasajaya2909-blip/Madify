@@ -57,6 +57,8 @@ pub const WM_LOGIN: u32 = WM_APP + 3;
 pub const WM_UPDATE: u32 = WM_APP + 4;
 /// Dikirim thread ekstensi saat unduhannya selesai.
 pub const WM_EXT: u32 = WM_APP + 5;
+/// Dikirim thread probe unduhan Turbo saat server selesai diperiksa.
+pub const WM_DL: u32 = WM_APP + 6;
 type Painted = (String, i32, i32, Vec<u32>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -165,7 +167,10 @@ pub enum Ev {
     PopClick(i32, i32),
     PopKey(u16),
     PopBlur,
-    DlNew(u64, ICoreWebView2DownloadOperation),
+    DlNew(u64, u64, ICoreWebView2DownloadOperation),
+    DlProbe { key: u64, url: String, path: PathBuf, cookie: String, referer: String },
+    DlProbeMsg,
+    DlAddUrl(String, String, String),
     DlTick,
     LoginDone,
     Update,
@@ -224,6 +229,7 @@ pub enum Modal {
     PickExtFolder,
     Meter,
     PickImage,
+    AddDl,
     Msg(String),
     ConfirmClose(u64),
     ConfirmQuit,
@@ -240,7 +246,7 @@ enum Hit {
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize),
+    ZoomReset, MemSleep(usize), AddDl, DlTurbo,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -452,6 +458,8 @@ pub struct App {
     peek: bool,
     timers: (bool, bool),
     dls: Vec<dl::Dl>,
+    dl_tx: std::sync::mpsc::Sender<dl::DlProbeResult>,
+    dl_rx: std::sync::mpsc::Receiver<dl::DlProbeResult>,
     intro: Option<intro::Intro>,
     account: Option<Account>,
     photo: Option<Rc<Image>>,
@@ -594,6 +602,7 @@ impl App {
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
+        engine::DL_CONNS.set(set.dl_conns);
         let allowlist: Vec<String> = load(&dir, "allowlist.json").unwrap_or_default();
         engine::set_allowlist(&allowlist);
         let zooms: HashMap<String, f64> = load(&dir, "zoom.json").unwrap_or_default();
@@ -604,6 +613,7 @@ impl App {
         });
         let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
+        let (dl_tx, dl_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, find_edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
@@ -677,6 +687,8 @@ impl App {
             peek: false,
             timers: (false, false),
             dls: vec![],
+            dl_tx,
+            dl_rx,
             intro: None,
             account: None,
             photo: None,
@@ -1964,8 +1976,8 @@ impl App {
                     }
                 }
             }
-            Ev::DlNew(id, op) => {
-                self.dl_new(id, op);
+            Ev::DlNew(id, key, op) => {
+                self.dl_new(id, key, op);
                 // Tautan unduhan bukan halaman: alamat kembali ke halaman yang sedang tampil.
                 if let Some(i) = self.index(id) {
                     let src = self.tabs[i].view.as_ref().map(|v| v.source()).unwrap_or_default();
@@ -1976,6 +1988,9 @@ impl App {
                     }
                 }
             }
+            Ev::DlProbe { key, url, path, cookie, referer } => self.dl_probe(key, url, path, cookie, referer),
+            Ev::DlProbeMsg => self.dl_probe_msg(),
+            Ev::DlAddUrl(url, cookie, referer) => self.dl_add_url(url, cookie, referer),
             Ev::DlTick => {
                 self.dl_poll();
                 paint = !self.minimized;
@@ -2870,6 +2885,8 @@ impl App {
             Hit::Palette => self.modals.push(Modal::Palette),
             Hit::ZoomReset => self.command(Cmd::ZoomReset),
             Hit::MemSleep(i) => self.handle(Ev::MemSleep(i)),
+            Hit::AddDl => self.modals.push(Modal::AddDl),
+            Hit::DlTurbo => self.cycle_dl_turbo(),
             Hit::Nav(i) => {
                 self.section = i;
                 self.scroll = 0;

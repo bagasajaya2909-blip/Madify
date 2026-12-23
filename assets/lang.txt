@@ -425,3 +425,14 @@ Salin hasil|Copy result|Copiar resultado|复制结果
 Tidurkan|Sleep|Suspender|休眠
 Proses halaman web|Web page process|Proceso de página web|网页进程
 Perbesar / perkecil|Zoom in / out|Acercar / alejar|放大 / 缩小
+# Madify 1.5.0
+Unduh cepat (Turbo)|Fast download (Turbo)|Descarga rápida (Turbo)|极速下载 (Turbo)
+Tambah URL|Add URL|Añadir URL|添加链接
+Tambah unduhan Turbo|Add Turbo download|Añadir descarga Turbo|添加极速下载
+Tautan berkas (HTTP/HTTPS)|File link (HTTP/HTTPS)|Enlace de archivo (HTTP/HTTPS)|文件链接 (HTTP/HTTPS)
+Unduh|Download|Descargar|下载
+Turbo: {} koneksi|Turbo: {} streams|Turbo: {} conexiones|极速: {} 线程
+Turbo: Mati|Turbo: Off|Turbo: Desactivado|极速: 关闭
+Turbo · {} koneksi|Turbo · {} streams|Turbo · {} conexiones|极速 · {} 线程
+Memeriksa server…|Checking server…|Comprobando servidor…|正在检测服务器…
+Alamat unduhan harus diawali http:// atau https://|Download URL must start with http:// or https://|La URL de descarga debe empezar por http:// o https://|下载链接必须以 http:// 或 https:// 开头

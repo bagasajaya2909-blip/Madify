@@ -6,6 +6,7 @@ mod crx;
 mod engine;
 mod gfx;
 mod google;
+mod idm;
 mod lang;
 mod scene;
 mod shell;
@@ -292,6 +293,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_SCENE => dispatch(Ev::SceneReady),
         app::WM_LOGIN => dispatch(Ev::LoginDone),
         app::WM_EXT => dispatch(Ev::ExtMsg),
+        app::WM_DL => dispatch(Ev::DlProbeMsg),
         app::WM_UPDATE => dispatch(Ev::Update),
         WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),
         WM_PAINT => {

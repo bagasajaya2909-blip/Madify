@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -25,6 +26,8 @@ thread_local! {
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+    /// Jumlah koneksi paralel untuk Unduhan Turbo (0 = mati / pakai unduhan bawaan WebView2).
+    pub static DL_CONNS: Cell<u8> = const { Cell::new(8) };
     /// Peta PID proses renderer -> daftar host yang terbuka di proses tersebut (untuk rincian RAM per situs).
     static PROC_HOSTS: RefCell<HashMap<u32, Vec<String>>> = RefCell::new(HashMap::new());
 }
@@ -210,6 +213,29 @@ fn read(f: impl FnOnce(*mut PWSTR) -> Res<()>) -> String {
 fn flag(f: impl FnOnce(*mut BOOL) -> Res<()>) -> bool {
     let mut b = BOOL(0);
     f(&mut b).is_ok() && b.as_bool()
+}
+
+static NEXT_DL_KEY: AtomicU64 = AtomicU64::new(1);
+
+unsafe fn read_cookie_list(list: &ICoreWebView2CookieList) -> String {
+    let mut cookie = String::new();
+    let mut n = 0u32;
+    let _ = list.Count(&mut n);
+    for i in 0..n {
+        if let Ok(ck) = list.GetValueAtIndex(i) {
+            let name = read(|p| ck.Name(p));
+            let val = read(|p| ck.Value(p));
+            if !name.is_empty() {
+                if !cookie.is_empty() {
+                    cookie.push_str("; ");
+                }
+                cookie.push_str(&name);
+                cookie.push('=');
+                cookie.push_str(&val);
+            }
+        }
+    }
+    cookie
 }
 
 /// Seluruh isi IStream, untuk menyimpan logo situs ke disk.
@@ -482,7 +508,7 @@ impl View {
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                 w4.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(move |_, a| {
+                    &DownloadStartingEventHandler::create(Box::new(move |w, a| {
                         let Some(a) = a else { return Ok(()) };
                         let op = a.DownloadOperation()?;
                         let uri = read(|p| op.Uri(p));
@@ -500,8 +526,37 @@ impl View {
                             return Ok(());
                         }
                         a.SetHandled(true)?; // panel bawaan diganti halaman Unduhan
+                        let key = NEXT_DL_KEY.fetch_add(1, Ordering::Relaxed);
                         post(Ev::Download(id, 1));
-                        post(Ev::DlNew(id, op.clone()));
+                        post(Ev::DlNew(id, key, op.clone()));
+                        let conns = DL_CONNS.get();
+                        let mut total = 0i64;
+                        let _ = op.TotalBytesToReceive(&mut total);
+                        let is_http = uri.starts_with("https://") || uri.starts_with("http://");
+                        if conns > 1 && is_http && (total <= 0 || total as u64 >= crate::idm::MIN_MULTI_BYTES) {
+                            let _ = op.Pause();
+                            let referer = w.as_ref().map(|wv| read(|p| wv.Source(p))).unwrap_or_default();
+                            let path_buf = PathBuf::from(&path);
+                            if let Some(cm) = w.as_ref().and_then(|wv| wv.cast::<ICoreWebView2_2>().ok()).and_then(|w2| w2.CookieManager().ok()) {
+                                let u2 = uri.clone();
+                                let p2 = path_buf.clone();
+                                let r2 = referer.clone();
+                                let h = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                                    let cookie = if hr.is_ok() {
+                                        list.as_ref().map(|l| read_cookie_list(l)).unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    post(Ev::DlProbe { key, url: u2.clone(), path: p2.clone(), cookie, referer: r2.clone() });
+                                    Ok(())
+                                }));
+                                if cm.GetCookies(&HSTRING::from(&uri), &h).is_err() {
+                                    post(Ev::DlProbe { key, url: uri.clone(), path: path_buf, cookie: String::new(), referer });
+                                }
+                            } else {
+                                post(Ev::DlProbe { key, url: uri.clone(), path: path_buf, cookie: String::new(), referer });
+                            }
+                        }
                         let running = Cell::new(true);
                         op.add_StateChanged(
                             &StateChangedEventHandler::create(Box::new(move |op, _| {
@@ -624,6 +679,7 @@ impl View {
                     );
                 }
                 if let (Ok(w11), Ok(env9)) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
+                    let web_cm = web.clone();
                     let _ = w11.add_ContextMenuRequested(
                         &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                             let Some(args) = args else { return Ok(()) };
@@ -639,17 +695,43 @@ impl View {
                             let mut count = 0u32;
                             let _ = items.Count(&mut count);
                             let mut pos = count.min(1);
-                            for (label, burn) in [("Buka di Split View", false), ("Buka di Tab Bara", true)] {
+                            for (label, kind) in [("Buka di Split View", 0u8), ("Buka di Tab Bara", 1u8), ("Unduh cepat (Turbo)", 2u8)] {
                                 let Ok(mi) = env9.CreateContextMenuItem(
                                     &HSTRING::from(tr(label)),
                                     None,
                                     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
                                 ) else { continue };
                                 let u = uri.clone();
+                                let w_ref = web_cm.clone();
                                 let mut tok = 0i64;
                                 let _ = mi.add_CustomItemSelected(
                                     &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                                        post(if burn { Ev::OpenBurnUrl(u.clone()) } else { Ev::OpenSplitUrl(u.clone()) });
+                                        match kind {
+                                            0 => post(Ev::OpenSplitUrl(u.clone())),
+                                            1 => post(Ev::OpenBurnUrl(u.clone())),
+                                            _ => {
+                                                let referer = read(|p| w_ref.Source(p));
+                                                let u2 = u.clone();
+                                                if let Ok(cm) = w_ref.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
+                                                    let u3 = u2.clone();
+                                                    let r3 = referer.clone();
+                                                    let h = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                                                        let cookie = if hr.is_ok() {
+                                                            list.as_ref().map(|l| read_cookie_list(l)).unwrap_or_default()
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                        post(Ev::DlAddUrl(u3.clone(), cookie, r3.clone()));
+                                                        Ok(())
+                                                    }));
+                                                    if cm.GetCookies(&HSTRING::from(&u2), &h).is_err() {
+                                                        post(Ev::DlAddUrl(u2, String::new(), referer));
+                                                    }
+                                                } else {
+                                                    post(Ev::DlAddUrl(u2, String::new(), referer));
+                                                }
+                                            }
+                                        }
                                         Ok(())
                                     })),
                                     &mut tok,
