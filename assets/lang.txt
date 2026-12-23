@@ -545,3 +545,12 @@ Mengunduh yt-dlp…|Downloading yt-dlp…|Descargando yt-dlp…|正在下载 yt-
 Memasang FFmpeg…|Installing FFmpeg…|Instalando FFmpeg…|正在安装 FFmpeg…
 Madify, yt-dlp & FFmpeg siap dipakai|Madify, yt-dlp & FFmpeg are ready|Madify, yt-dlp y FFmpeg están listos|Madify、yt-dlp 和 FFmpeg 已就绪
 Madify siap! Pasang yt-dlp & FFmpeg nanti untuk unduh YouTube HD/MP3|Madify is ready! Install yt-dlp & FFmpeg later for YouTube HD/MP3 downloads|¡Madify listo! Instala yt-dlp y FFmpeg luego para YouTube HD/MP3|Madify 已就绪！稍后可安装 yt-dlp 和 FFmpeg 以下载 YouTube 高清/MP3
+# Madify 1.10.0
+Dalam antrean|Queued|En cola|排队中
+Mulai sekarang|Start now|Iniciar ahora|立即开始
+{} berjalan · {} antre · {}/dtk|{} running · {} queued · {}/s|{} en curso · {} en cola · {}/s|{} 个进行中 · {} 个排队 · {}/秒
+Antrean: Maks {}|Queue: Max {}|Cola: Máx {}|队列: 最多 {} 个
+Antrean: Tanpa batas|Queue: Unlimited|Cola: Sin límite|队列: 无限制
+Rapikan folder: Aktif|Auto-sort: On|Ordenar carpeta: Sí|自动整理: 开启
+Rapikan folder: Mati|Auto-sort: Off|Ordenar carpeta: No|自动整理: 关闭
+Sertakan subtitle (ID/EN)|Include subtitles (ID/EN)|Incluir subtítulos (ID/EN)|包含字幕 (ID/EN)

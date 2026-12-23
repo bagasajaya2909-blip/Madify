@@ -176,6 +176,7 @@ pub enum Ev {
     MediaFound(u64, crate::idm::MediaItem),
     MediaGrab(usize),
     MediaYtdlp(crate::idm::YtdlpFmt),
+    ToggleYtSubs,
     MediaCopy(usize),
     MediaRescan,
     DlTick,
@@ -299,7 +300,7 @@ enum Hit {
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize),
     CustomBlockDel(usize), AddCustomBlock, AudioCtl, Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, Media,
+    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2488,6 +2489,11 @@ impl App {
                     self.dl_ytdlp(url, title, fmt);
                 }
             }
+            Ev::ToggleYtSubs => {
+                self.set.dl_yt_subs = !self.set.dl_yt_subs;
+                self.save_settings();
+                self.modals.push(Modal::MediaMenu);
+            }
             Ev::MediaCopy(idx) => {
                 if let Some(item) = self.tabs[self.active].media.get(idx) {
                     let _ = crate::shell::copy_text(self.hwnd, &item.url);
@@ -3457,6 +3463,8 @@ impl App {
             Hit::AddDl => self.modals.push(Modal::AddDl),
             Hit::DlTurbo => self.cycle_dl_turbo(),
             Hit::DlLimit => self.cycle_dl_limit(),
+            Hit::DlQueue => self.cycle_dl_queue(),
+            Hit::DlSort => self.toggle_dl_auto_sort(),
             Hit::Media => self.modals.push(Modal::MediaMenu),
             Hit::Workspace => self.modals.push(Modal::WsMenu),
             Hit::Nav(i) => {

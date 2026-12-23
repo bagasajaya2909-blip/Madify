@@ -1356,7 +1356,7 @@ pub(crate) fn parse_ytdlp_prog(line: &str) -> Option<(u64, u64, u64)> {
 }
 
 impl YtdlpJob {
-    pub fn start(url: String, fmt: YtdlpFmt, data_dir: PathBuf, out_dir: PathBuf, init_path: PathBuf) -> Self {
+    pub fn start(url: String, fmt: YtdlpFmt, subs: bool, data_dir: PathBuf, out_dir: PathBuf, init_path: PathBuf) -> Self {
         let shared = Arc::new(YtShared {
             status: Mutex::new(Status::Probing),
             note: Mutex::new("Menyiapkan yt-dlp…".into()),
@@ -1368,7 +1368,7 @@ impl YtdlpJob {
             child: Mutex::new(None),
         });
         let s = shared.clone();
-        std::thread::spawn(move || run_ytdlp(&s, &url, fmt, &data_dir, &out_dir));
+        std::thread::spawn(move || run_ytdlp(&s, &url, fmt, subs, &data_dir, &out_dir));
         Self { shared }
     }
 
@@ -1419,7 +1419,7 @@ fn handle_ytdlp_line(s: &Arc<YtShared>, line: &str, last_err: &Mutex<Option<Stri
     }
 }
 
-fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, data_dir: &Path, out_dir: &Path) {
+fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, subs: bool, data_dir: &Path, out_dir: &Path) {
     let yt_exe = match ensure_ytdlp(data_dir, &s.canceled) {
         Ok(p) => p,
         Err(e) => {
@@ -1508,6 +1508,14 @@ fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, data_dir: &Path, out_d
             cmd.args(["-f", "ba[ext=m4a]/ba"]);
         }
     }
+    if subs && matches!(fmt, YtdlpFmt::BestMp4 | YtdlpFmt::Mp4720 | YtdlpFmt::Mp4480) {
+        cmd.args(["--write-subs", "--write-auto-subs", "--sub-langs", "id,en,id-orig,en-orig"]);
+        if has_ffmpeg.is_some() {
+            cmd.arg("--embed-subs");
+        } else {
+            cmd.args(["--convert-subs", "srt"]);
+        }
+    }
     cmd.arg(url);
     // CREATE_NO_WINDOW (0x0800_0000): jangan munculkan jendela konsol hitam.
     cmd.creation_flags(0x0800_0000).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1571,6 +1579,38 @@ fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, data_dir: &Path, out_d
         let msg = last_err.lock().unwrap().clone().unwrap_or_else(|| "Unduhan media gagal".into());
         *s.status.lock().unwrap() = Status::Error(msg);
     }
+}
+
+/// Kelompok subfolder otomatis untuk berkas yang sudah selesai diunduh (tidak pernah menyentuh berkas `.part`).
+pub fn sort_category(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "3gp" => Some("Video"),
+        "mp3" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "aac" | "wma" => Some("Audio"),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "cab" => Some("Arsip"),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "md" | "rtf" | "odt" | "epub" => Some("Dokumen"),
+        "exe" | "msi" | "msix" | "appx" | "bat" | "ps1" | "apk" | "crx" => Some("Program"),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "psd" | "ai" => Some("Gambar"),
+        _ => None,
+    }
+}
+
+/// Pindahkan berkas selesai dari folder `downloads_root` ke subfolder kategorinya (aman dari tabrakan nama).
+pub fn auto_sort_file(path: &Path, downloads_root: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    // Hanya rapikan berkas yang berada langsung di folder Unduhan utama (hindari subfolder berlapis).
+    if path.parent() != Some(downloads_root) {
+        return None;
+    }
+    let cat = sort_category(path)?;
+    let fname = path.file_name()?.to_str()?;
+    let cat_dir = downloads_root.join(cat);
+    std::fs::create_dir_all(&cat_dir).ok()?;
+    let dest = unique_path(&cat_dir, fname);
+    std::fs::rename(path, &dest).ok()?;
+    Some(dest)
 }
 
 #[cfg(test)]
@@ -1726,5 +1766,13 @@ mod tests {
         assert_eq!(is_ytdlp_page("https://x.com/user/status/99999"), Some("X"));
         assert_eq!(parse_ytdlp_prog("MADIFY_PROG|524288|1048576|NA|262144.5"), Some((524_288, 1_048_576, 262_144)));
         assert_eq!(parse_ytdlp_prog("MADIFY_PROG|1000|NA|2000|500"), Some((1000, 2000, 500)));
+        // Kategori perapi folder otomatis (hanya berkas jadi, bukan .part)
+        assert_eq!(sort_category(Path::new("film.mp4")), Some("Video"));
+        assert_eq!(sort_category(Path::new("lagu.MP3")), Some("Audio"));
+        assert_eq!(sort_category(Path::new("game.rar")), Some("Arsip"));
+        assert_eq!(sort_category(Path::new("materi.pdf")), Some("Dokumen"));
+        assert_eq!(sort_category(Path::new("installer.exe")), Some("Program"));
+        assert_eq!(sort_category(Path::new("foto.png")), Some("Gambar"));
+        assert_eq!(sort_category(Path::new("film.mp4.part")), None);
     }
 }

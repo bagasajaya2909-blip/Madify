@@ -6,7 +6,20 @@ use crate::idm;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 
 #[derive(Clone, Copy, PartialEq)]
-enum State { Run, Paused, Done, Stopped }
+enum State { Run, Queued, Paused, Done, Stopped }
+
+enum PendingStart {
+    Turbo {
+        cookie: String,
+        referer: String,
+        target: PathBuf,
+        pre_probed: Option<(String, u64, bool)>,
+    },
+    Ytdlp {
+        fmt: idm::YtdlpFmt,
+        subs: bool,
+    },
+}
 
 pub enum DlProbeResult {
     Ready {
@@ -27,6 +40,8 @@ pub struct Dl {
     ytdlp: Option<idm::YtdlpJob>,
     yt_note: String,
     yt_tag: &'static str,
+    yt_subs: bool,
+    pending: Option<PendingStart>,
     probing: bool,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
@@ -222,6 +237,7 @@ impl Dl {
                 trf("{} dari {}  ·  {}/dtk  ·  sisa {}", &[&got, &total, &speed, &left((self.total - self.got) as f64 / self.speed)])
             }
             State::Run => trf("{}  ·  {}/dtk", &[&got, &speed]),
+            State::Queued => tr("Dalam antrean").into(),
             State::Paused => trf("Dijeda  ·  {} dari {}", &[&got, &total]),
             State::Done if self.active.as_secs_f64() > 0.3 => {
                 trf("Selesai  ·  {}  ·  rata-rata {}/dtk", &[&got, &size(self.got as f64 / self.active.as_secs_f64())])
@@ -248,7 +264,7 @@ impl App {
                 let conns = if d.conns == 0 { 8 } else { d.conns };
                 let job = idm::Job::from_saved(d.url.clone(), d.path.clone(), d.total.max(0) as u64, conns);
                 let mut dl = Dl {
-                    key: 0, op: None, turbo: Some(job), ytdlp: None, yt_note: String::new(), yt_tag: "", probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: Some(job), ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.total, state: State::Paused, why: "", err_msg: String::new(),
                     conns, active_conns: 0, segments: Vec::new(), can_resume: true,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -257,7 +273,7 @@ impl App {
                 self.dls.push(dl);
             } else {
                 self.dls.push(Dl {
-                    key: 0, op: None, turbo: None, ytdlp: None, yt_note: String::new(), yt_tag: "", probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: None, ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.size, state: State::Done, why: "", err_msg: String::new(),
                     conns: d.conns, active_conns: 0, segments: Vec::new(), can_resume: false,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -300,6 +316,8 @@ impl App {
             ytdlp: None,
             yt_note: String::new(),
             yt_tag: "",
+            yt_subs: false,
+            pending: None,
             probing: false,
             keep,
             path: PathBuf::new(),
@@ -346,9 +364,12 @@ impl App {
 
     pub(super) fn dl_probe_msg(&mut self) {
         let conns = self.set.dl_conns.max(4);
+        let max_act = self.set.dl_max_active;
         while let Ok(msg) = self.dl_rx.try_recv() {
             match msg {
                 DlProbeResult::Ready { key, url, total, path, cookie, referer } => {
+                    let other_running = self.dls.iter().filter(|d| d.key != key && d.state == State::Run).count();
+                    let queue_it = max_act > 0 && other_running >= max_act as usize;
                     if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
                         d.probing = false;
                         // Jika pengguna sudah membatalkan selama probe, jangan mulai Turbo.
@@ -363,17 +384,27 @@ impl App {
                         } else {
                             path
                         };
-                        let job = idm::Job::start(url.clone(), target.clone(), conns, cookie, referer, Some((url.clone(), total, true)));
-                        d.url = url;
+                        d.url = url.clone();
                         d.host = host_of(&d.url).into();
                         d.total = total as i64;
                         d.got = 0;
                         d.conns = conns;
-                        d.turbo = Some(job);
-                        d.state = State::Run;
                         d.marks.clear();
                         d.last = Instant::now();
-                        d.poll();
+                        if queue_it {
+                            d.pending = Some(PendingStart::Turbo {
+                                cookie,
+                                referer,
+                                target,
+                                pre_probed: Some((url, total, true)),
+                            });
+                            d.state = State::Queued;
+                        } else {
+                            let job = idm::Job::start(url.clone(), target, conns, cookie, referer, Some((url, total, true)));
+                            d.turbo = Some(job);
+                            d.state = State::Run;
+                            d.poll();
+                        }
                     }
                 }
                 DlProbeResult::Fallback(key) => {
@@ -409,22 +440,29 @@ impl App {
             None => dir,
         };
         let init_path = if target.is_dir() { PathBuf::new() } else { target.clone() };
-        let job = idm::Job::start(u.clone(), target, conns, cookie, referer, None);
+        let queue_it = self.dl_queue_full();
+        let (turbo, pending, state, probing) = if queue_it {
+            (None, Some(PendingStart::Turbo { cookie, referer, target, pre_probed: None }), State::Queued, false)
+        } else {
+            (Some(idm::Job::start(u.clone(), target, conns, cookie, referer, None)), None, State::Run, true)
+        };
         let mut d = Dl {
             key: 0,
             op: None,
-            turbo: Some(job),
+            turbo,
             ytdlp: None,
             yt_note: String::new(),
             yt_tag: "",
-            probing: true,
+            yt_subs: false,
+            pending,
+            probing,
             keep: !self.private,
             path: init_path,
             host: host_of(&u).into(),
             url: u,
             got: 0,
             total: 0,
-            state: State::Run,
+            state,
             why: "",
             err_msg: String::new(),
             conns,
@@ -447,6 +485,7 @@ impl App {
         if !u.starts_with("http://") && !u.starts_with("https://") {
             return;
         }
+        let subs = self.set.dl_yt_subs && matches!(fmt, idm::YtdlpFmt::BestMp4 | idm::YtdlpFmt::Mp4720 | idm::YtdlpFmt::Mp4480);
         let clean_title = idm::sanitize_filename(title.trim_end_matches(" - YouTube").trim());
         let fname = if clean_title.is_empty() {
             format!("media.{}", fmt.ext())
@@ -455,22 +494,30 @@ impl App {
         };
         let out_dir = crate::shell::downloads_dir();
         let init_path = out_dir.join(&fname);
-        let job = idm::YtdlpJob::start(u.clone(), fmt, self.dir.clone(), out_dir, init_path.clone());
+        let queue_it = self.dl_queue_full();
+        let (ytdlp, pending, state, probing, yt_note) = if queue_it {
+            (None, Some(PendingStart::Ytdlp { fmt, subs }), State::Queued, false, String::new())
+        } else {
+            let job = idm::YtdlpJob::start(u.clone(), fmt, subs, self.dir.clone(), out_dir, init_path.clone());
+            (Some(job), None, State::Run, true, "Menyiapkan yt-dlp…".into())
+        };
         let mut d = Dl {
             key: 0,
             op: None,
             turbo: None,
-            ytdlp: Some(job),
-            yt_note: "Menyiapkan yt-dlp…".into(),
+            ytdlp,
+            yt_note,
             yt_tag: fmt.tag(),
-            probing: true,
+            yt_subs: subs,
+            pending,
+            probing,
             keep: !self.private,
             path: init_path,
             host: host_of(&u).into(),
             url: u,
             got: 0,
             total: 0,
-            state: State::Run,
+            state,
             why: "",
             err_msg: String::new(),
             conns: 0,
@@ -485,6 +532,69 @@ impl App {
         d.poll();
         self.dls.push(d);
         self.open_page(Page::Downloads);
+    }
+
+    fn dl_active_count(&self) -> usize {
+        self.dls.iter().filter(|d| d.state == State::Run).count()
+    }
+
+    fn dl_queue_full(&self) -> bool {
+        self.set.dl_max_active > 0 && self.dl_active_count() >= self.set.dl_max_active as usize
+    }
+
+    fn dl_start_queued(&mut self, i: usize) {
+        let dir = self.dir.clone();
+        let Some(d) = self.dls.get_mut(i) else { return };
+        let Some(p) = d.pending.take() else { return };
+        match p {
+            PendingStart::Turbo { cookie, referer, target, pre_probed } => {
+                let conns = d.conns.max(4);
+                let is_probing = pre_probed.is_none();
+                let job = idm::Job::start(d.url.clone(), target, conns, cookie, referer, pre_probed);
+                d.turbo = Some(job);
+                d.state = State::Run;
+                d.probing = is_probing;
+                d.marks.clear();
+                d.last = Instant::now();
+                d.poll();
+            }
+            PendingStart::Ytdlp { fmt, subs } => {
+                let out_dir = crate::shell::downloads_dir();
+                let job = idm::YtdlpJob::start(d.url.clone(), fmt, subs, dir, out_dir, d.path.clone());
+                d.ytdlp = Some(job);
+                d.yt_note = "Menyiapkan yt-dlp…".into();
+                d.state = State::Run;
+                d.probing = true;
+                d.last = Instant::now();
+                d.poll();
+            }
+        }
+    }
+
+    fn dl_pump_queue(&mut self) {
+        while !self.dl_queue_full() {
+            let Some(idx) = self.dls.iter().position(|d| d.state == State::Queued && d.pending.is_some()) else {
+                break;
+            };
+            self.dl_start_queued(idx);
+        }
+    }
+
+    pub(super) fn cycle_dl_queue(&mut self) {
+        self.set.dl_max_active = match self.set.dl_max_active {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        self.save_settings();
+        self.dl_pump_queue();
+    }
+
+    pub(super) fn toggle_dl_auto_sort(&mut self) {
+        self.set.dl_auto_sort = !self.set.dl_auto_sort;
+        self.save_settings();
     }
 
     pub(super) fn cycle_dl_turbo(&mut self) {
@@ -510,11 +620,13 @@ impl App {
     }
 
     pub(super) fn dl_running(&self) -> bool {
-        self.dls.iter().any(|d| d.state == State::Run || d.probing)
+        self.dls.iter().any(|d| d.state == State::Run || d.state == State::Queued || d.probing)
     }
 
-    /// Perbarui semua unduhan yang belum selesai.
+    /// Perbarui semua unduhan yang belum selesai, rapikan folder bila aktif, lalu jalankan antrean berikutnya.
     pub(super) fn dl_poll(&mut self) {
+        let auto_sort = self.set.dl_auto_sort;
+        let dl_root = if auto_sort { Some(crate::shell::downloads_dir()) } else { None };
         let mut dirty = false;
         for d in self.dls.iter_mut().filter(|d| d.is_live()) {
             let prev = d.state;
@@ -523,13 +635,20 @@ impl App {
                 d.op = None;
                 d.turbo = None;
                 d.ytdlp = None;
+                d.pending = None;
                 d.yt_note.clear();
                 d.segments.clear();
+                if let Some(root) = &dl_root {
+                    if let Some(moved) = idm::auto_sort_file(&d.path, root) {
+                        d.path = moved;
+                    }
+                }
                 dirty = true;
             } else if prev != d.state && d.turbo.is_some() {
                 dirty = true;
             }
         }
+        self.dl_pump_queue();
         if dirty {
             self.save_dls();
         }
@@ -547,6 +666,11 @@ impl App {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },
             1 => {
+                if d.state == State::Queued && d.pending.is_some() {
+                    self.dl_start_queued(i);
+                    self.dl_poll();
+                    return;
+                }
                 if let Some(job) = &d.turbo {
                     if d.state == State::Run {
                         job.pause();
@@ -560,7 +684,11 @@ impl App {
                 }
             }
             2 => {
-                if let Some(yt) = &d.ytdlp {
+                if d.state == State::Queued {
+                    d.pending = None;
+                    d.state = State::Stopped;
+                    d.err_msg = "Dibatalkan".into();
+                } else if let Some(yt) = &d.ytdlp {
                     yt.cancel();
                 } else if let Some(job) = &d.turbo {
                     job.cancel();
@@ -634,50 +762,66 @@ impl App {
         let x = (area.right - w) / 2;
         let rh = s(104);
         let n = self.dls.len();
-        self.scroll_max = (s(156) + n as i32 * rh - (area.bottom - area.top)).max(0);
+        self.scroll_max = (s(204) + n as i32 * rh - (area.bottom - area.top)).max(0);
         let y0 = area.top + s(20) - self.scroll;
         let run = self.dls.iter().filter(|d| d.state == State::Run).count();
-        let sub = if run > 0 {
+        let queued = self.dls.iter().filter(|d| d.state == State::Queued).count();
+        let sub = if run > 0 && queued > 0 {
+            trf("{} berjalan · {} antre · {}/dtk", &[&run, &queued, &size(self.dls.iter().map(|d| d.speed).sum())])
+        } else if run > 0 {
             trf("{} berjalan  ·  {}/dtk", &[&run, &size(self.dls.iter().map(|d| d.speed).sum())])
         } else {
             trf("{} berkas", &[&n])
         };
         let hero = rect(x, y0, w, s(104));
         self.hero(&c, hero, tr("Unduhan"), &sub, "\u{E896}");
-        // Tombol Tambah URL, toggle Turbo, dan batas kecepatan di sisi kanan pita judul.
-        let mut hx = hero.right - s(156);
+        // Tombol Tambah URL di pita judul.
         let add_w = c.text_width(tr("Tambah URL"), &self.fonts.semi) + s(54);
-        self.pill(&c, rect(hx - add_w, y0 + s(33), add_w, s(38)), "\u{E710}", "Tambah URL", Hit::AddDl, true);
-        hx -= add_w + s(8);
+        self.pill(&c, rect(hero.right - s(156) - add_w, y0 + s(33), add_w, s(38)), "\u{E710}", "Tambah URL", Hit::AddDl, true);
+
+        // Baris kontrol Unduhan IDM v2: Turbo, Batas kecepatan, Antrean, dan Perapi folder otomatis.
+        let bar_y = y0 + s(114);
+        let mut bx = x;
         let t_lbl = if self.set.dl_conns > 1 {
             trf("Turbo: {} koneksi", &[&self.set.dl_conns])
         } else {
             tr("Turbo: Mati").to_string()
         };
-        let tw = c.text_width(&t_lbl, &self.fonts.semi) + s(46);
-        let tr_rect = rect(hx - tw, y0 + s(33), tw, s(38));
-        let tg = self.glow(Hit::DlTurbo);
-        c.round(&tr_rect, s(19), op(lerp(k.hover, self.ac(), tg * 0.3)));
-        c.text("\u{E945}", &rect(tr_rect.left + s(10), tr_rect.top, s(20), tr_rect.bottom - tr_rect.top), &self.fonts.icon, if self.set.dl_conns > 1 { self.ac() } else { k.dim }, CENTER);
-        c.text(&t_lbl, &RECT { left: tr_rect.left + s(32), top: tr_rect.top, right: tr_rect.right - s(10), bottom: tr_rect.bottom }, &self.fonts.semi, k.text, LEFT);
-        self.hits.push((tr_rect, Hit::DlTurbo));
-        hx -= tw + s(8);
         let l_lbl = if self.set.dl_limit_kb > 0 {
             trf("Batas: {} MB/s", &[&(self.set.dl_limit_kb / 1024).max(1)])
         } else {
             tr("Batas: Mati").to_string()
         };
-        let lw = c.text_width(&l_lbl, &self.fonts.semi) + s(44);
-        if hx - lw > hero.left + s(210) {
-            let lr = rect(hx - lw, y0 + s(33), lw, s(38));
-            let lg = self.glow(Hit::DlLimit);
-            c.round(&lr, s(19), op(lerp(k.hover, self.ac(), lg * 0.3)));
-            c.text("\u{EC4A}", &rect(lr.left + s(10), lr.top, s(20), lr.bottom - lr.top), &self.fonts.icon, if self.set.dl_limit_kb > 0 { self.ac() } else { k.dim }, CENTER);
-            c.text(&l_lbl, &RECT { left: lr.left + s(32), top: lr.top, right: lr.right - s(10), bottom: lr.bottom }, &self.fonts.semi, k.text, LEFT);
-            self.hits.push((lr, Hit::DlLimit));
+        let q_lbl = if self.set.dl_max_active > 0 {
+            trf("Antrean: Maks {}", &[&self.set.dl_max_active])
+        } else {
+            tr("Antrean: Tanpa batas").to_string()
+        };
+        let s_lbl = if self.set.dl_auto_sort {
+            tr("Rapikan folder: Aktif").to_string()
+        } else {
+            tr("Rapikan folder: Mati").to_string()
+        };
+        for (glyph, lbl, active_on, hit) in [
+            ("\u{E945}", t_lbl, self.set.dl_conns > 1, Hit::DlTurbo),
+            ("\u{EC4A}", l_lbl, self.set.dl_limit_kb > 0, Hit::DlLimit),
+            ("\u{E8FD}", q_lbl, self.set.dl_max_active > 0, Hit::DlQueue),
+            ("\u{E8B7}", s_lbl, self.set.dl_auto_sort, Hit::DlSort),
+        ] {
+            let pw = c.text_width(&lbl, &self.fonts.semi) + s(44);
+            if bx + pw > x + w {
+                break;
+            }
+            let pr = rect(bx, bar_y, pw, s(34));
+            let g = self.glow(hit);
+            c.round(&pr, s(17), op(lerp(k.field, self.ac(), if active_on { 0.14 + g * 0.25 } else { g * 0.25 })));
+            c.text(glyph, &rect(pr.left + s(10), pr.top, s(18), s(34)), &self.fonts.icon, if active_on { self.ac() } else { k.dim }, CENTER);
+            c.text(&lbl, &RECT { left: pr.left + s(32), top: pr.top, right: pr.right - s(10), bottom: pr.bottom }, &self.fonts.semi, k.text, LEFT);
+            self.hits.push((pr, hit));
+            bx += pw + s(8);
         }
 
-        let y1 = y0 + s(120);
+        let y1 = y0 + s(160);
         if n == 0 {
             self.empty(&c, rect(x, y1, w, s(160)), "\u{E896}", tr("Belum ada unduhan"));
         }
@@ -692,7 +836,7 @@ impl App {
             }
             self.card(&c, &r, 0.0);
             let d = &self.dls[i];
-            let (state, part, name, host, info, why, resumable, segs, conns, active_conns, is_yt, yt_tag) = (
+            let (state, part, name, host, info, why, resumable, segs, conns, active_conns, is_yt, yt_tag, yt_subs) = (
                 d.state,
                 d.part(),
                 d.name(),
@@ -705,11 +849,13 @@ impl App {
                 d.active_conns,
                 d.ytdlp.is_some(),
                 d.yt_tag,
+                d.yt_subs,
             );
             // tombol, dari kanan ke kiri
             let mut acts: Vec<(&str, &str, u8, bool)> = match state {
                 State::Run if is_yt => vec![("\u{E711}", "Batal", 2, false)],
                 State::Run => vec![("\u{E711}", "Batal", 2, false), ("\u{E769}", "Jeda", 1, false)],
+                State::Queued => vec![("\u{E711}", "Batal", 2, false), ("\u{E768}", "Mulai sekarang", 1, true)],
                 State::Paused => vec![("\u{E711}", "Batal", 2, false), ("\u{E768}", "Lanjut", 1, true)],
                 State::Done => vec![("\u{E8BB}", "", 4, false), ("\u{E8B7}", "Folder", 3, false), ("\u{E8A7}", "Buka", 0, true)],
                 State::Stopped => vec![("\u{E8BB}", "", 4, false)],
@@ -740,6 +886,7 @@ impl App {
             }
             match state {
                 State::Done => c.text("\u{E73E}", &ring, &self.fonts.icon, color, CENTER),
+                State::Queued => c.text("\u{E823}", &ring, &self.fonts.icon, k.dim, CENTER),
                 State::Stopped => c.text("\u{E7BA}", &ring, &self.fonts.icon, color, CENTER),
                 _ => c.text(&format!("{:.0}%", part * 100.0), &ring, &self.fonts.semi, k.text, CENTER),
             }
@@ -756,7 +903,11 @@ impl App {
                 c.text(&bt, &br, &self.fonts.small, self.ac(), CENTER);
                 host_x = br.right + s(8);
             } else if !yt_tag.is_empty() {
-                let bt = format!("yt-dlp · {yt_tag}");
+                let bt = if yt_subs {
+                    format!("yt-dlp · {yt_tag} · SUB")
+                } else {
+                    format!("yt-dlp · {yt_tag}")
+                };
                 let bw = c.text_width(&bt, &self.fonts.small) + s(14);
                 let br = rect(host_x, r.top + s(33), bw, s(18));
                 c.round(&br, s(9), op(lerp(k.field, self.ac(), if self.dark { 0.24 } else { 0.14 })));

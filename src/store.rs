@@ -52,6 +52,12 @@ pub struct Settings {
     pub dl_conns: u8,
     /// Batas kecepatan Unduhan Turbo dalam KB/detik (0 = tanpa batas, 1024 = 1 MB/s, dst.).
     pub dl_limit_kb: u64,
+    /// Batas jumlah unduhan aktif bersamaan (0 = tanpa batas, 1..=4; sisanya otomatis antre).
+    pub dl_max_active: u8,
+    /// Otomatis rapikan berkas yang sudah selesai diunduh ke subfolder jenis berkas (Video, Audio, Arsip, Dokumen, Program, Gambar).
+    pub dl_auto_sort: bool,
+    /// Sertakan subtitle otomatis (ID/EN) saat mengunduh video via `yt-dlp`.
+    pub dl_yt_subs: bool,
     /// Otomatis tingkatkan tautan `http://` ke `https://` (kecuali localhost/LAN).
     pub https_only: bool,
     /// Otomatis bersihkan parameter pelacak (`utm_*`, `fbclid`, `gclid`, `si`, dll.) dari URL.
@@ -90,6 +96,9 @@ impl Default for Settings {
             dev_ext: false,
             dl_conns: 8,
             dl_limit_kb: 0,
+            dl_max_active: 2,
+            dl_auto_sort: false,
+            dl_yt_subs: false,
             https_only: false,
             strip_tracking: true,
             tracking_level: 2,

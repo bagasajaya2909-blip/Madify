@@ -2457,6 +2457,15 @@ impl App {
                                 ev: Some(Ev::MediaYtdlp(fmt)),
                             });
                         }
+                        v.push(sep());
+                        v.push(Item {
+                            look: Look::Row,
+                            glyph: "\u{ED1E}",
+                            text: tr("Sertakan subtitle (ID/EN)").to_string(),
+                            key: "",
+                            on: self.set.dl_yt_subs,
+                            ev: Some(Ev::ToggleYtSubs),
+                        });
                         if !media.is_empty() {
                             v.push(sep());
                         }
