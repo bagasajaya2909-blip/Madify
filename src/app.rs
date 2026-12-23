@@ -2175,9 +2175,18 @@ impl App {
                         list.push(item);
                     }
                     list.sort_by(|a, b| {
-                        let av = matches!(a.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
-                        let bv = matches!(b.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
-                        bv.cmp(&av).then_with(|| b.size.cmp(&a.size))
+                        let rank = |m: &crate::idm::MediaItem| -> u8 {
+                            if m.note.contains("+ Audio") {
+                                3
+                            } else if m.note.contains("tanpa audio") {
+                                1
+                            } else if matches!(m.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV") {
+                                3
+                            } else {
+                                2
+                            }
+                        };
+                        rank(b).cmp(&rank(a)).then_with(|| b.size.cmp(&a.size))
                     });
                 }
             }

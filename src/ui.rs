@@ -512,7 +512,7 @@ impl App {
             if !self.private && !self.workspaces.is_empty() {
                 let ws = &self.workspaces[self.ws_active];
                 let ws_name = tr(&ws.name);
-                let bw = (c.text_width(ws_name, &self.fonts.semi) + s(40)).clamp(s(64), s(128));
+                let bw = (c.text_width(ws_name, &self.fonts.semi) + s(50)).clamp(s(76), s(140));
                 let wr = rect(x, s(7), bw, s(31));
                 let wg = self.glow(Hit::Workspace);
                 let col = Self::GROUP_COLS[ws.color as usize % 6];
@@ -2208,11 +2208,16 @@ impl App {
                     for (idx, m) in media.iter().enumerate() {
                         let is_vid = matches!(m.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
                         let fname = crate::idm::media_filename(m, &title);
-                        let short: String = fname.chars().take(28).collect();
-                        let label = if m.size > 0 {
-                            format!("[{}]  {}  ·  {}", m.kind, short, dl::size(m.size as f64))
+                        let sz = if m.size > 0 { dl::size(m.size as f64) } else { String::new() };
+                        let label = if m.note.contains('(') {
+                            if sz.is_empty() { m.note.clone() } else { format!("{}  ·  {}", m.note, sz) }
                         } else {
-                            format!("[{}]  {}", m.kind, short)
+                            let short: String = fname.chars().take(24).collect();
+                            if sz.is_empty() {
+                                format!("{}  ·  {}", m.note, short)
+                            } else {
+                                format!("{}  ·  {}  ·  {}", m.note, sz, short)
+                            }
                         };
                         v.push(Item {
                             look: Look::Row,
@@ -2228,7 +2233,7 @@ impl App {
                     }
                     v.push(sep());
                     v.push(item("\u{E72C}", "Pindai ulang media", "", Some(Ev::MediaRescan)));
-                    self.open_menu(v, 360, 11, Some(Hit::Media));
+                    self.open_menu(v, 420, 11, Some(Hit::Media));
                 }
                 Modal::Palette => self.open_palette(),
                 Modal::ExtMenu => {

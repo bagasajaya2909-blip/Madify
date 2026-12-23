@@ -80,11 +80,108 @@ struct Sidecar {
 pub struct MediaItem {
     pub url: String,
     pub kind: &'static str,
+    /// Keterangan ramah pengguna (mis. `Video 360p (MP4 + Audio)`, `Audio M4A (128k)`, `Video MP4`, `Audio MP3`).
+    pub note: String,
     pub label: String,
     pub size: u64,
 }
 
-/// Deteksi apakah URL/respons HTTP merupakan berkas video/audio langsung (non-DRM, bukan potongan HLS/DASH).
+fn is_ui_sound_url(ul: &str, path_only: &str) -> bool {
+    if ul.contains("/s/search/audio/") || ul.contains("/sfx/") || ul.contains("/sounds/") {
+        return true;
+    }
+    let fname = path_only.rsplit('/').next().unwrap_or("");
+    matches!(
+        fname,
+        "open.mp3"
+            | "close.mp3"
+            | "no_input.mp3"
+            | "failure.mp3"
+            | "success.mp3"
+            | "click.mp3"
+            | "beep.mp3"
+            | "ding.mp3"
+            | "notify.mp3"
+            | "notification.mp3"
+            | "pop.mp3"
+            | "chime.mp3"
+    )
+}
+
+fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let q = url.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn strip_yt_chunk_params(url: &str) -> String {
+    let Some((base, q)) = url.split_once('?') else { return url.to_string() };
+    let q = q.split('#').next().unwrap_or(q);
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|p| {
+            let k = p.split_once('=').map_or(*p, |(k, _)| k);
+            !matches!(k, "range" | "rn" | "rbuf" | "alr")
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn classify_yt_stream(url: &str, ct: &str) -> Option<MediaItem> {
+    // Lewati format UMP/SABR yang bukan berkas MP4/M4A/WEBM standar.
+    if ct.contains("yt-ump") || query_param(url, "ump") == Some("1") {
+        return None;
+    }
+    let size = query_param(url, "clen").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if size > 0 && size < 150_000 {
+        return None;
+    }
+    let itag = query_param(url, "itag").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let mime = query_param(url, "mime").unwrap_or("").to_ascii_lowercase();
+    let (kind, note) = match itag {
+        18 => ("MP4", "Video 360p (MP4 + Audio)"),
+        22 => ("MP4", "Video 720p (MP4 + Audio)"),
+        37 => ("MP4", "Video 1080p (MP4 + Audio)"),
+        140 => ("M4A", "Audio M4A (128k)"),
+        141 => ("M4A", "Audio M4A (256k)"),
+        139 => ("M4A", "Audio M4A (48k)"),
+        251 => ("WEBA", "Audio WEBM (Opus 160k)"),
+        250 => ("WEBA", "Audio WEBM (Opus 70k)"),
+        249 => ("WEBA", "Audio WEBM (Opus 50k)"),
+        137 | 399 => ("MP4", "Video 1080p (MP4, tanpa audio)"),
+        136 | 398 => ("MP4", "Video 720p (MP4, tanpa audio)"),
+        135 | 397 => ("MP4", "Video 480p (MP4, tanpa audio)"),
+        134 | 396 => ("MP4", "Video 360p (MP4, tanpa audio)"),
+        248 => ("WEBM", "Video 1080p (WEBM, tanpa audio)"),
+        247 => ("WEBM", "Video 720p (WEBM, tanpa audio)"),
+        _ if ct.starts_with("audio/mp4") || mime.contains("audio%2fmp4") => ("M4A", "Audio M4A"),
+        _ if ct.starts_with("audio/webm") || mime.contains("audio%2fwebm") => ("WEBA", "Audio WEBM"),
+        _ if ct.starts_with("video/mp4") || mime.contains("video%2fmp4") => ("MP4", "Video MP4"),
+        _ if ct.starts_with("video/webm") || mime.contains("video%2fwebm") => ("WEBM", "Video WEBM"),
+        _ => return None,
+    };
+    let clean_url = strip_yt_chunk_params(url);
+    let ext = if kind == "WEBA" { "webm" } else { kind };
+    Some(MediaItem {
+        url: clean_url,
+        kind,
+        note: note.to_string(),
+        label: format!("video.{}", ext.to_ascii_lowercase()),
+        size,
+    })
+}
+
+/// Deteksi apakah URL/respons HTTP merupakan berkas video/audio langsung (non-DRM, bukan efek suara UI).
 pub fn classify_media(url: &str, content_type: &str, content_range: &str, content_len: &str) -> Option<MediaItem> {
     let u = url.trim();
     if !u.starts_with("http://") && !u.starts_with("https://") {
@@ -92,9 +189,15 @@ pub fn classify_media(url: &str, content_type: &str, content_range: &str, conten
     }
     let ul = u.to_ascii_lowercase();
     let path_only = ul.split(['?', '#']).next().unwrap_or(&ul);
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if is_ui_sound_url(&ul, path_only) {
+        return None;
+    }
+    if ul.contains("googlevideo.com/videoplayback") {
+        return classify_yt_stream(u, &ct);
+    }
     // Lewati aliran terpecah/DRM/chunk HLS & DASH yang tidak bisa langsung diputar utuh.
-    if ul.contains("googlevideo.com/videoplayback")
-        || path_only.ends_with(".m3u8")
+    if path_only.ends_with(".m3u8")
         || path_only.ends_with(".mpd")
         || path_only.ends_with(".ts")
         || path_only.ends_with(".m4s")
@@ -104,8 +207,7 @@ pub fn classify_media(url: &str, content_type: &str, content_range: &str, conten
     {
         return None;
     }
-    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    if ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("mp2t") {
+    if ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("mp2t") || ct.contains("yt-ump") {
         return None;
     }
     let from_ct = match ct.as_str() {
@@ -151,18 +253,21 @@ pub fn classify_media(url: &str, content_type: &str, content_range: &str, conten
     let size = parse_content_range(content_range)
         .or_else(|| content_len.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    // Lewati efek suara/ikon kecil di bawah 40 KB.
-    if size > 0 && size < 40_000 {
+    // Lewati efek suara/klip UI kecil di bawah 150 KB.
+    if size > 0 && size < 150_000 {
         return None;
     }
+    let is_vid = matches!(kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
+    let note = if is_vid { format!("Video {kind}") } else { format!("Audio {kind}") };
     let mut label = filename_from_url(u);
-    let ext_dot = format!(".{}", kind.to_ascii_lowercase());
+    let ext_str = if kind == "WEBA" { "webm" } else { kind };
+    let ext_dot = format!(".{}", ext_str.to_ascii_lowercase());
     if label == "download.bin" {
         label = format!("media{ext_dot}");
     } else if !label.contains('.') {
         label.push_str(&ext_dot);
     }
-    Some(MediaItem { url: u.to_string(), kind, label, size })
+    Some(MediaItem { url: u.to_string(), kind, note, label, size })
 }
 
 /// Pilih nama berkas yang rapi dari judul tab bila nama di URL terlalu umum (`media.mp4`, `video.mp4`, dll.).
@@ -172,7 +277,8 @@ pub fn media_filename(item: &MediaItem, tab_title: &str) -> String {
     if generic {
         let clean = sanitize_filename(tab_title);
         if !clean.is_empty() {
-            return format!("{clean}.{}", item.kind.to_ascii_lowercase());
+            let ext = if item.kind == "WEBA" { "webm" } else { item.kind };
+            return format!("{clean}.{}", ext.to_ascii_lowercase());
         }
     }
     item.label.clone()
@@ -1111,11 +1217,33 @@ mod tests {
         let a = classify_media("https://cdn.example.com/lagu%20santai.mp3", "", "", "").unwrap();
         assert_eq!(a.kind, "MP3");
         assert_eq!(a.label, "lagu santai.mp3");
-        // Lewati potongan kecil, HLS/DASH, blob, dan chunk YouTube
+        // Lewati efek suara UI, potongan kecil, HLS/DASH, blob, dan UMP
+        assert!(classify_media("https://www.youtube.com/s/search/audio/open.mp3", "", "", "").is_none());
+        assert!(classify_media("https://cdn.example.com/no_input.mp3", "audio/mpeg", "", "0").is_none());
         assert!(classify_media("https://cdn.example.com/click.mp3", "audio/mpeg", "", "8000").is_none());
         assert!(classify_media("https://cdn.example.com/live.m3u8", "application/vnd.apple.mpegurl", "", "0").is_none());
-        assert!(classify_media("https://rr1---sn.googlevideo.com/videoplayback?id=1", "video/mp4", "", "5000000").is_none());
+        assert!(classify_media("https://rr1---sn.googlevideo.com/videoplayback?itag=140&ump=1", "application/vnd.yt-ump", "", "5000000").is_none());
         assert!(classify_media("blob:https://example.com/1234", "video/mp4", "", "5000000").is_none());
+        // Aliran langsung YouTube non-UMP (audio M4A & video progressive MP4+Audio)
+        let yt_a = classify_media(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=140&clen=4821902&mime=audio%2Fmp4&range=0-131071&rn=1",
+            "audio/mp4",
+            "",
+            "131072",
+        )
+        .unwrap();
+        assert_eq!(yt_a.kind, "M4A");
+        assert_eq!(yt_a.note, "Audio M4A (128k)");
+        assert_eq!(yt_a.size, 4_821_902);
+        assert!(!yt_a.url.contains("range="));
+        let yt_v = classify_media(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=18&clen=18500000&mime=video%2Fmp4",
+            "video/mp4",
+            "",
+            "18500000",
+        )
+        .unwrap();
+        assert_eq!(yt_v.note, "Video 360p (MP4 + Audio)");
         // Nama file rapi dari judul tab bila nama URL terlalu umum
         let g = classify_media("https://cdn.example.com/video", "video/mp4", "", "5000000").unwrap();
         assert_eq!(media_filename(&g, "Anime Ep 1: Petualangan"), "Anime Ep 1 Petualangan.mp4");
