@@ -443,3 +443,14 @@ Unduh media ({})|Download media ({})|Descargar multimedia ({})|下载媒体 ({})
 Media terdeteksi di halaman ini|Media detected on this page|Multimedia detectada en esta página|此页面检测到媒体
 Pindai ulang media|Rescan media|Volver a buscar multimedia|重新扫描媒体
 Salin tautan media|Copy media link|Copiar enlace multimedia|复制媒体链接
+# Madify 1.7.0
+Utama|Main|Principal|主空间
+Ruang kerja|Workspace|Espacio de trabajo|工作区
+Ruang kerja baru|New workspace|Nuevo espacio de trabajo|新建工作区
+Ganti nama ruang kerja|Rename workspace|Renombrar espacio de trabajo|重命名工作区
+Hapus ruang kerja ini|Delete this workspace|Eliminar este espacio|删除此工作区
+Pindah ke ruang kerja|Move to workspace|Mover al espacio de trabajo|移动到工作区
+Nama ruang kerja|Workspace name|Nombre del espacio de trabajo|工作区名称
+{} tab|{} tabs|{} pestañas|{} 个标签页
+Edit bookmark|Edit bookmark|Editar marcador|编辑书签
+Buat|Create|Crear|创建

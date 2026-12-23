@@ -96,10 +96,12 @@ enum Kind {
     Menu(Vec<Item>),
     /// Teks, label tombol utama, aksi, dan apakah ada tombol Batal.
     Ask(String, &'static str, Option<Ev>, bool),
-    /// Dialog tambah bookmark manual, dengan dua kotak isian.
-    AddMark { title: HWND, url: HWND },
+    /// Dialog tambah atau edit bookmark manual, dengan dua kotak isian.
+    AddMark { title: HWND, url: HWND, edit_idx: Option<usize> },
     /// Dialog ganti nama grup tab, dengan satu kotak isian.
     Rename { edit: HWND, group: u8 },
+    /// Dialog buat atau ganti nama ruang kerja (Workspace).
+    WsEdit { edit: HWND, target: Option<usize> },
     /// Dialog tambah tautan unduhan Turbo ala IDM.
     AddDl { edit: HWND },
     /// Command Palette / Quick Tab Switcher.
@@ -505,7 +507,24 @@ impl App {
         }
 
         if !self.set.side_tabs {
-            let avail = w - s(10 + 44 + 36 + 138 + 24);
+            let mut x = s(10);
+            let mut ws_w = 0;
+            if !self.private && !self.workspaces.is_empty() {
+                let ws = &self.workspaces[self.ws_active];
+                let ws_name = tr(&ws.name);
+                let bw = (c.text_width(ws_name, &self.fonts.semi) + s(40)).clamp(s(64), s(128));
+                let wr = rect(x, s(7), bw, s(31));
+                let wg = self.glow(Hit::Workspace);
+                let col = Self::GROUP_COLS[ws.color as usize % 6];
+                c.round(&wr, s(10), op(lerp(lerp(k.field, base, 0.35), k.hover, wg)));
+                c.round(&rect(wr.left + s(9), wr.top + s(11), s(9), s(9)), s(4), 0xff00_0000 | col);
+                c.text(ws_name, &RECT { left: wr.left + s(23), top: wr.top, right: wr.right - s(18), bottom: wr.bottom }, &self.fonts.semi, k.text, LEFT);
+                c.text("\u{E70D}", &rect(wr.right - s(18), wr.top, s(14), s(31)), &self.fonts.tiny, k.dim, CENTER);
+                self.hits.push((wr, Hit::Workspace));
+                ws_w = bw + s(8);
+                x += ws_w;
+            }
+            let avail = w - s(10 + 44 + 36 + 138 + 24) - ws_w;
             let pin_w = s(44);
             enum Slot { Head(u8), Tab(usize) }
             let mut slots: Vec<Slot> = Vec::new();
@@ -527,7 +546,6 @@ impl App {
             }
             let pins = slots.iter().filter(|sl| matches!(sl, Slot::Tab(i) if self.tabs[*i].pinned)).count() as i32;
             self.tab_w = ((avail - pins * pin_w - headw) / vis.max(1)).clamp(1, s(224));
-            let mut x = s(10);
             let drag_id = if self.dragging_tab { match self.pressed { Some(Hit::Tab(id)) => Some(id), _ => None } } else { None };
             let mut dragged_slot: Option<(usize, RECT, i32)> = None;
             for sl in &slots {
@@ -710,6 +728,8 @@ impl App {
         let w = full_w;
         if self.set.bookmark_bar {
             let mut x = s(10);
+            let drag_m = if self.dragging_mark { match self.pressed { Some(Hit::Mark(idx)) => Some(idx), _ => None } } else { None };
+            let mut dragged_mark: Option<(usize, RECT)> = None;
             for i in 0..self.marks.len() {
                 let m = &self.marks[i];
                 let bw = (c.text_width(&m.title, &self.fonts.small) + s(40)).min(s(180));
@@ -717,14 +737,28 @@ impl App {
                     break;
                 }
                 let r = rect(x, s(88) - self.lift(), bw, s(27));
-                let g = self.glow(Hit::Mark(i));
-                if g > 0.0 {
-                    c.round(&r, s(9), ((g * 255.0) as u32) << 24 | k.hover);
+                if drag_m == Some(i) {
+                    self.hits.push((r, Hit::Mark(i)));
+                    dragged_mark = Some((i, r));
+                } else {
+                    let g = self.glow(Hit::Mark(i));
+                    if g > 0.0 {
+                        c.round(&r, s(9), ((g * 255.0) as u32) << 24 | k.hover);
+                    }
+                    self.badge(&c, &m.url, &m.title, x + s(8), r.top + s(5), s(16), self.icons.get(host_of(&m.url)));
+                    c.text(&m.title, &rect(x + s(30), r.top, bw - s(36), s(27)), &self.fonts.small, lerp(k.dim, k.text, 0.5 + g * 0.5), LEFT);
+                    self.hits.push((r, Hit::Mark(i)));
                 }
-                self.badge(&c, &m.url, &m.title, x + s(8), r.top + s(5), s(16), self.icons.get(host_of(&m.url)));
-                c.text(&m.title, &rect(x + s(30), r.top, bw - s(36), s(27)), &self.fonts.small, lerp(k.dim, k.text, 0.5 + g * 0.5), LEFT);
-                self.hits.push((r, Hit::Mark(i)));
                 x += bw + s(4);
+            }
+            if let Some((i, r)) = dragged_mark {
+                let m = &self.marks[i];
+                let shifted = RECT { left: r.left + self.drag_delta.0, right: r.right + self.drag_delta.0, ..r };
+                c.round(&inset(&shifted, -s(1)), s(10), 0x4400_0000);
+                c.round(&shifted, s(9), op(k.hover));
+                c.ring(&shifted, s(9), s(1), op(ac), op(ac));
+                self.badge(&c, &m.url, &m.title, shifted.left + s(8), shifted.top + s(5), s(16), self.icons.get(host_of(&m.url)));
+                c.text(&m.title, &rect(shifted.left + s(30), shifted.top, shifted.right - shifted.left - s(36), s(27)), &self.fonts.small, k.text, LEFT);
             }
         }
         if self.find_bar_visible() {
@@ -908,7 +942,8 @@ impl App {
         let s = move |v: i32| v * dpi / 96;
         let base = if self.private { lerp(k.bar, 0x4a2a86, 0.45) } else { k.bar };
         c.fill(&rect(0, 0, buf.w, buf.h), base);
-        let (w, step, head_top) = (buf.w - s(16), s(37), s(46));
+        let show_ws = !self.private && !self.workspaces.is_empty();
+        let (w, step, head_top) = (buf.w - s(16), s(37), if show_ws { s(84) } else { s(46) });
         let pinned_idx: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| t.pinned).map(|(i, _)| i).collect();
         let pin_cols = ((w + s(4)) / s(40)).max(1);
         let pin_rows = if pinned_idx.is_empty() { 0 } else { (pinned_idx.len() as i32 + pin_cols - 1) / pin_cols };
@@ -978,11 +1013,27 @@ impl App {
             }
             c.fill(&rect(s(10), top - s(5), w - s(4), 1), k.field);
         }
-        let r = rect(s(8), s(6), w, s(33));
+        let wide = w > s(100);
+        let mut hy = s(6);
+        if show_ws {
+            let ws = &self.workspaces[self.ws_active];
+            let wr = rect(s(8), hy, w, s(32));
+            let wreal = RECT { top: wr.top + dy, bottom: wr.bottom + dy, ..wr };
+            let wg = self.glow(Hit::Workspace);
+            let col = Self::GROUP_COLS[ws.color as usize % 6];
+            c.round(&wr, s(10), op(lerp(lerp(k.field, base, 0.35), k.hover, wg)));
+            c.round(&rect(wr.left + if wide { s(10) } else { (w - s(10)) / 2 }, wr.top + s(11), s(10), s(10)), s(5), 0xff00_0000 | col);
+            if wide {
+                c.text(tr(&ws.name), &RECT { left: wr.left + s(28), right: wr.right - s(22), ..wr }, &self.fonts.semi, k.text, LEFT);
+                c.text("\u{E70D}", &rect(wr.right - s(20), wr.top, s(16), s(32)), &self.fonts.tiny, k.dim, CENTER);
+            }
+            self.hits.push((wreal, Hit::Workspace));
+            hy += s(38);
+        }
+        let r = rect(s(8), hy, w, s(33));
         let real = RECT { top: r.top + dy, bottom: r.bottom + dy, ..r };
         let g = self.glow(Hit::NewTab);
         c.round(&r, s(11), op(lerp(lerp(k.field, base, 0.35), k.hover, g)));
-        let wide = w > s(100);
         c.text("\u{E710}", &rect(r.left + if wide { s(9) } else { (w - s(20)) / 2 }, r.top, s(20), s(33)), &self.fonts.icon, self.ac(), CENTER);
         if wide {
             c.text(tr("Tab baru"), &RECT { left: r.left + s(36), right: r.right - s(8), ..r }, &self.fonts.semi, k.text, LEFT);
@@ -1800,7 +1851,7 @@ impl App {
             }
             let (title, sub, right, del) = self.row(i);
             let r = rect(x, y, w, rh - s(8));
-            let g = self.glow(Hit::Row(i)).max(self.glow(Hit::RowDel(i)));
+            let g = self.glow(Hit::Row(i)).max(self.glow(Hit::RowDel(i))).max(self.glow(Hit::RowEdit(i)));
             self.card(&c, &r, if page == Page::Memory { 0.0 } else { g });
             if page != Page::Memory {
                 self.hits.push((r, Hit::Row(i)));
@@ -1837,7 +1888,19 @@ impl App {
                         c.text("\u{E74D}", &d, &self.fonts.icon, lerp(k.dim, 0xffffff, v), CENTER);
                     }
                     self.hits.push((d, Hit::RowDel(i)));
-                    end -= s(42);
+                    end -= s(38);
+                    if page == Page::Bookmarks {
+                        let e = rect(end - s(32), cy - s(16), s(32), s(32));
+                        let ev = self.glow(Hit::RowEdit(i));
+                        if ev > 0.0 {
+                            c.round(&e, s(10), ((ev * 255.0) as u32) << 24 | k.hover);
+                        }
+                        if g > 0.0 {
+                            c.text("\u{E70F}", &e, &self.fonts.icon, lerp(k.dim, k.text, ev), CENTER);
+                        }
+                        self.hits.push((e, Hit::RowEdit(i)));
+                        end -= s(38);
+                    }
                 }
                 if !right.is_empty() {
                     let tw = c.text_width(&right, &self.fonts.small) + s(4);
@@ -1971,6 +2034,9 @@ impl App {
                         v.push(item("\u{F246}", "Buka di Split View", "", Some(Ev::SplitWith(id))));
                     }
                     v.push(item("\u{E790}", "Grup warna", "", Some(Ev::GroupMenu(id))));
+                    if !self.private && self.workspaces.len() > 1 {
+                        v.push(item("\u{E7C4}", "Pindah ke ruang kerja", "", Some(Ev::WsMoveMenu(id))));
+                    }
                     v.push(sep());
                     v.push(item("\u{E711}", "Tutup tab", "Ctrl+W", Some(Ev::ForceClose(id))));
                     v.push(item("\u{E8BB}", "Tutup tab lainnya", "", Some(Ev::CloseOthers(id))));
@@ -2000,12 +2066,63 @@ impl App {
                 }
                 Modal::MarkMenu(i) => {
                     let Some(b) = self.marks.get(i) else { continue };
+                    let u = b.url.clone();
                     let v = vec![
-                        item("\u{E8A7}", "Buka di tab baru", "", Some(Ev::Go(b.url.clone()))),
+                        item("\u{E8A7}", "Buka di tab baru", "", Some(Ev::Go(u.clone()))),
+                        item("\u{F246}", "Buka di Split View", "", Some(Ev::OpenSplitUrl(u.clone()))),
+                        item("\u{ECAD}", "Buka di Tab Bara", "", Some(Ev::OpenBurnUrl(u))),
                         sep(),
+                        item("\u{E70F}", "Edit bookmark", "", Some(Ev::EditBookmark(i))),
                         item("\u{E74D}", "Hapus bookmark", "", Some(Ev::DelBookmark(i))),
                     ];
-                    self.open_menu(v, 230, 4, None);
+                    self.open_menu(v, 240, 4, None);
+                }
+                Modal::EditMark(i) => self.open_edit_mark(i),
+                Modal::WsMenu => {
+                    let mut v: Vec<Item> = Vec::new();
+                    for (wi, ws) in self.workspaces.iter().enumerate() {
+                        let cnt = if wi == self.ws_active {
+                            self.tabs.len()
+                        } else {
+                            ws.session.tabs.len().max(1)
+                        };
+                        let label = format!("{}  ·  {}", tr(&ws.name), trf("{} tab", &[&cnt]));
+                        v.push(Item {
+                            look: Look::Row,
+                            glyph: "\u{E7C4}",
+                            text: label,
+                            key: if wi == self.ws_active { "" } else { "0 MB" },
+                            on: wi == self.ws_active,
+                            ev: Some(Ev::WsSwitch(wi)),
+                        });
+                    }
+                    v.push(sep());
+                    v.push(item("\u{E710}", "Ruang kerja baru", "", Some(Ev::WsNew)));
+                    v.push(item("\u{E8AC}", "Ganti nama ruang kerja", "", Some(Ev::WsRename(self.ws_active))));
+                    if self.workspaces.len() > 1 {
+                        v.push(item("\u{E74D}", "Hapus ruang kerja ini", "", Some(Ev::WsDelete(self.ws_active))));
+                    }
+                    self.open_menu(v, 280, 12, Some(Hit::Workspace));
+                }
+                Modal::WsNew => self.open_ws_edit(None),
+                Modal::WsRename(i) => self.open_ws_edit(Some(i)),
+                Modal::WsMoveMenu(id) => {
+                    let mut v: Vec<Item> = Vec::new();
+                    for (wi, ws) in self.workspaces.iter().enumerate() {
+                        if wi != self.ws_active {
+                            v.push(Item {
+                                look: Look::Row,
+                                glyph: "\u{E7C4}",
+                                text: tr(&ws.name).to_string(),
+                                key: "",
+                                on: false,
+                                ev: Some(Ev::WsMoveTab(id, wi)),
+                            });
+                        }
+                    }
+                    if !v.is_empty() {
+                        self.open_menu(v, 230, 13, None);
+                    }
                 }
                 Modal::WallMenu => {
                     let cur = self.set.wallpaper.clone();
@@ -2044,11 +2161,16 @@ impl App {
                     let Some(url) = url else { continue };
                     let del = if page == Page::Bookmarks { Ev::DelBookmark(real) } else { Ev::DelHistory(real) };
                     let name = if page == Page::Bookmarks { "Hapus bookmark" } else { "Hapus dari riwayat" };
-                    let v = vec![
-                        item("\u{E8A7}", "Buka di tab baru", "", Some(Ev::Go(url))),
+                    let mut v = vec![
+                        item("\u{E8A7}", "Buka di tab baru", "", Some(Ev::Go(url.clone()))),
+                        item("\u{F246}", "Buka di Split View", "", Some(Ev::OpenSplitUrl(url.clone()))),
+                        item("\u{ECAD}", "Buka di Tab Bara", "", Some(Ev::OpenBurnUrl(url))),
                         sep(),
-                        item("\u{E74D}", name, "", Some(del)),
                     ];
+                    if page == Page::Bookmarks {
+                        v.push(item("\u{E70F}", "Edit bookmark", "", Some(Ev::EditBookmark(real))));
+                    }
+                    v.push(item("\u{E74D}", name, "", Some(del)));
                     self.open_menu(v, 240, 8, None);
                 }
                 Modal::ShieldMenu => {
@@ -2232,8 +2354,18 @@ impl App {
         out
     }
 
-    /// Dialog tambah bookmark manual: dua kotak EDIT asli di atas jendela menu.
+    /// Dialog tambah atau edit bookmark manual: dua kotak EDIT asli di atas jendela menu.
     pub(super) fn open_add_mark(&mut self) {
+        self.open_mark_dialog(None);
+    }
+
+    pub(super) fn open_edit_mark(&mut self, i: usize) {
+        if i < self.marks.len() {
+            self.open_mark_dialog(Some(i));
+        }
+    }
+
+    fn open_mark_dialog(&mut self, edit_idx: Option<usize>) {
         let (w, h) = (self.s(430), self.s(226));
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
@@ -2250,11 +2382,57 @@ impl App {
             }
         };
         let (title, url) = (mk(self.s(50)), mk(self.s(120)));
+        let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
         for e in [title, url] {
-            unsafe { SendMessageW(e, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1))); }
+            unsafe {
+                let _ = SendMessageW(e, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
+                let _ = SetWindowTheme(e, theme, None);
+            }
         }
-        self.show_pop(Pop { kind: Kind::AddMark { title, url }, sel: 1, tag: 0, w, h }, p);
+        if let Some(i) = edit_idx {
+            if let Some(m) = self.marks.get(i) {
+                let ht = HSTRING::from(m.title.as_str());
+                let hu = HSTRING::from(m.url.as_str());
+                unsafe {
+                    let _ = SendMessageW(title, WM_SETTEXT, None, Some(LPARAM(ht.as_ptr() as isize)));
+                    let _ = SendMessageW(url, WM_SETTEXT, None, Some(LPARAM(hu.as_ptr() as isize)));
+                    let _ = SendMessageW(title, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                }
+            }
+        }
+        self.show_pop(Pop { kind: Kind::AddMark { title, url, edit_idx }, sel: 1, tag: 0, w, h }, p);
         let _ = unsafe { SetFocus(Some(title)) };
+    }
+
+    /// Dialog buat atau ganti nama ruang kerja (Workspace).
+    pub(super) fn open_ws_edit(&mut self, target: Option<usize>) {
+        let initial = target
+            .and_then(|i| self.workspaces.get(i))
+            .map(|w| tr(&w.name).to_string())
+            .unwrap_or_default();
+        let (w, h) = (self.s(430), self.s(156));
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let p = POINT { x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2 };
+        let inst = HINSTANCE(unsafe { GetWindowLongPtrW(self.menu, GWLP_HINSTANCE) } as *mut _);
+        let edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("EDIT"), None,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                self.s(20), self.s(54), w - self.s(40), self.s(30),
+                Some(self.menu), None, Some(inst), None,
+            ).unwrap_or_default()
+        };
+        let hs = HSTRING::from(initial);
+        let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+        unsafe {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowTheme(edit, theme, None);
+            let _ = SendMessageW(edit, WM_SETTEXT, None, Some(LPARAM(hs.as_ptr() as isize)));
+            let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+        self.show_pop(Pop { kind: Kind::WsEdit { edit, target }, sel: 1, tag: 0, w, h }, p);
+        let _ = unsafe { SetFocus(Some(edit)) };
     }
 
     /// Dialog ganti nama grup tab.
@@ -2417,6 +2595,30 @@ impl App {
                 return out;
             }
         }
+        // 1b. Ruang kerja (Workspace) lain
+        if !self.private && self.workspaces.len() > 1 {
+            for (wi, ws) in self.workspaces.iter().enumerate() {
+                if wi == self.ws_active {
+                    continue;
+                }
+                let name = tr(&ws.name);
+                let hit = q.is_empty() || name.to_lowercase().contains(&q) || "workspace".contains(&q) || "ruang kerja".contains(&q);
+                if hit {
+                    let cnt = ws.session.tabs.len().max(1);
+                    out.push(Item {
+                        look: Look::Row,
+                        glyph: "\u{E7C4}",
+                        text: format!("{}: {}  ·  {}", tr("Ruang kerja"), name, trf("{} tab", &[&cnt])),
+                        key: "WS",
+                        on: false,
+                        ev: Some(Ev::WsSwitch(wi)),
+                    });
+                    if out.len() >= 8 {
+                        return out;
+                    }
+                }
+            }
+        }
         // 2. Perintah cepat
         let cmds: [(&str, &str, &str, Ev); 12] = [
             ("\u{F246}", "Split View", "Ctrl+Shift+S", Ev::Cmd(Cmd::Split)),
@@ -2463,7 +2665,7 @@ impl App {
     fn show_pop(&mut self, pop: Pop, p: POINT) {
         let (w, h) = (pop.w, pop.h);
         // Dialog dengan kotak EDIT jangan ditangkap tetikusnya, supaya kotaknya bisa diklik.
-        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::Palette { .. });
+        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::Palette { .. });
         self.hide_suggest();
         self.pop = Some(pop);
         unsafe {
@@ -2483,11 +2685,11 @@ impl App {
         }
         if let Some(p) = self.pop.take() {
             match &p.kind {
-                Kind::AddMark { title, url } => unsafe {
+                Kind::AddMark { title, url, .. } => unsafe {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } | Kind::AddDl { edit } | Kind::Palette { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 _ => {}
@@ -2514,7 +2716,7 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
-            Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } => {
+            Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
@@ -2565,24 +2767,46 @@ impl App {
                 return;
             }
         }
-        if let Some(Kind::AddMark { title, url }) = self.pop.as_ref().map(|p| &p.kind) {
-            let (te, ue) = (*title, *url);
+        if let Some(Kind::AddMark { title, url, edit_idx }) = self.pop.as_ref().map(|p| &p.kind) {
+            let (te, ue, eidx) = (*title, *url, *edit_idx);
             if at == 1 {
                 let (name, addr) = (win_text(te), win_text(ue));
                 if !addr.trim().is_empty() {
                     let u = store::resolve(addr.trim(), self.set.engine);
                     let title = if name.trim().is_empty() { host_of(&u).to_string() } else { name.trim().to_string() };
-                    if !self.marks.iter().any(|m| m.url == u) {
+                    if let Some(idx) = eidx {
+                        if let Some(m) = self.marks.get_mut(idx) {
+                            m.title = title;
+                            m.url = u;
+                            self.save_marks();
+                            self.rebuild_list_rows();
+                        }
+                    } else if !self.marks.iter().any(|m| m.url == u) {
                         if let Some(bytes) = self.fav_bytes.get(host_of(&u)) {
                             let _ = std::fs::write(store::icon_file(&self.dir, host_of(&u)), bytes);
                         }
                         self.marks.push(Bookmark { url: u, title });
                         self.save_marks();
+                        self.rebuild_list_rows();
                     }
                 }
             }
             self.close_pop();
             self.pop_closed = None;
+            return;
+        }
+        if let Some(Kind::WsEdit { edit, target }) = self.pop.as_ref().map(|p| &p.kind) {
+            let (ed, tgt) = (*edit, *target);
+            if at == 1 {
+                let name = win_text(ed);
+                self.close_pop();
+                match tgt {
+                    Some(idx) => self.rename_workspace(idx, name),
+                    None => self.add_workspace(name),
+                }
+            } else {
+                self.close_pop();
+            }
             return;
         }
         if let Some(Kind::AddDl { edit }) = self.pop.as_ref().map(|p| &p.kind) {
@@ -2651,7 +2875,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => p.sel = 1 - p.sel.clamp(0, 1),
                 Kind::Palette { items, .. } => {
                     let n = items.len() as i32;
                     if n > 0 {
@@ -2760,6 +2984,26 @@ impl App {
                     }
                 }
             }
+            Kind::WsEdit { target, .. } => {
+                c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
+                let head = if target.is_some() { "Ganti nama ruang kerja" } else { "Ruang kerja baru" };
+                let ok_lbl = if target.is_some() { "Simpan" } else { "Buat" };
+                c.text(tr(head), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
+                c.text(tr("Nama ruang kerja"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let b = self.ask_buttons(p);
+                for (i, rect_b) in b.iter().enumerate() {
+                    let on = p.sel == i as i32;
+                    if on {
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                    }
+                    if i == 1 {
+                        c.round2(rect_b, s(19), ga, gb);
+                    } else {
+                        c.round(rect_b, s(19), op(k.hover));
+                    }
+                    c.text(tr(if i == 1 { ok_lbl } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                }
+            }
             Kind::AddDl { .. } => {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
                 c.text(tr("Tambah unduhan Turbo"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
@@ -2796,9 +3040,10 @@ impl App {
                     c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
-            Kind::AddMark { .. } => {
+            Kind::AddMark { edit_idx, .. } => {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
-                c.text(tr("Tambah bookmark"), &rect(s(20), s(16), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
+                let head = if edit_idx.is_some() { "Edit bookmark" } else { "Tambah bookmark" };
+                c.text(tr(head), &rect(s(20), s(16), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Nama"), &rect(s(22), s(34), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 c.text(tr("Alamat"), &rect(s(22), s(104), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 let b = self.ask_buttons(p);

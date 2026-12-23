@@ -128,6 +128,7 @@ pub enum Ev {
     RenameGroup(u8),
     Collapse(u8),
     DelBookmark(usize),
+    EditBookmark(usize),
     DelHistory(usize),
     Wallpaper(String),
     PickedImage(PathBuf),
@@ -213,6 +214,13 @@ pub enum Ev {
     /// Command Palette / Quick Tab Switcher.
     PalTyped,
     SwitchTab(u64),
+    /// Ruang kerja (Workspace) ringan: workspace non-aktif disimpan sebagai JSON (0 MB WebView2).
+    WsSwitch(usize),
+    WsNew,
+    WsRename(usize),
+    WsDelete(usize),
+    WsMoveMenu(u64),
+    WsMoveTab(u64, usize),
 }
 
 pub enum Modal {
@@ -220,6 +228,11 @@ pub enum Modal {
     TabMenu(u64, bool),
     GroupMenu(u64),
     MarkMenu(usize),
+    EditMark(usize),
+    WsMenu,
+    WsNew,
+    WsRename(usize),
+    WsMoveMenu(u64),
     WallMenu,
     ImportMenu,
     RowMenu(usize),
@@ -248,8 +261,8 @@ pub enum Modal {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Menu, Omni,
-    Mark(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
-    Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
+    Mark(usize), Wall, Row(usize), RowDel(usize), RowEdit(usize), ClearHistory, AddMark,
+    Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8), Workspace,
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
     ZoomReset, MemSleep(usize), AddDl, DlTurbo, Media,
@@ -391,6 +404,9 @@ pub struct App {
     zooms: HashMap<String, f64>,
     history_dirty: bool,
     saved_session: String,
+    saved_ws: String,
+    workspaces: Vec<store::Workspace>,
+    ws_active: usize,
     save_warned: bool,
     env: Option<Env>,
     env_creating: bool,
@@ -417,6 +433,7 @@ pub struct App {
     drag_start: Option<(i32, i32)>,
     pub(super) drag_delta: (i32, i32),
     pub(super) dragging_tab: bool,
+    pub(super) dragging_mark: bool,
     tab_w: i32,
     scroll: i32,
     typed: bool,
@@ -630,6 +647,9 @@ impl App {
             dir,
             history_dirty: false,
             saved_session: String::new(),
+            saved_ws: String::new(),
+            workspaces: store::default_workspaces(Session::default()).list,
+            ws_active: 0,
             save_warned: false,
             env: None,
             env_creating: false,
@@ -654,6 +674,7 @@ impl App {
             drag_start: None,
             drag_delta: (0, 0),
             dragging_tab: false,
+            dragging_mark: false,
             tab_w: 1,
             scroll: 0,
             typed: false,
@@ -738,15 +759,29 @@ impl App {
     }
 
     pub fn start(&mut self, url: Option<String>) {
-        let sess = if self.private || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
-        if let Some(s) = sess {
-            for t in &s.tabs {
-                let i = self.add_tab(&t.url, &t.title);
-                self.tabs[i].pinned = t.pinned;
-                self.tabs[i].group = t.group;
+        if !self.private {
+            let ws_data = load::<store::Workspaces>(&self.dir, "workspaces.json")
+                .filter(|w| !w.list.is_empty())
+                .unwrap_or_else(|| {
+                    let legacy = if self.set.restore {
+                        load::<Session>(&self.dir, "sesi.json").unwrap_or_default()
+                    } else {
+                        Session::default()
+                    };
+                    store::default_workspaces(legacy)
+                });
+            self.workspaces = ws_data.list;
+            self.ws_active = ws_data.active.min(self.workspaces.len() - 1);
+            if self.set.restore {
+                let s = self.workspaces[self.ws_active].session.clone();
+                for t in &s.tabs {
+                    let i = self.add_tab(&t.url, &t.title);
+                    self.tabs[i].pinned = t.pinned;
+                    self.tabs[i].group = t.group;
+                }
+                self.groups = s.groups;
+                self.active = s.active.min(self.tabs.len().saturating_sub(1));
             }
-            self.groups = s.groups;
-            self.active = s.active.min(self.tabs.len().saturating_sub(1));
         }
         if let Some(u) = url {
             self.add_tab(&store::resolve(&u, self.set.engine), "");
@@ -1392,17 +1427,9 @@ impl App {
         self.active = self.index(aid).unwrap_or(0);
     }
 
-    fn save_all(&mut self) {
-        if self.private {
-            return;
-        }
-        self.save_place();
-        if self.history_dirty {
-            self.history_dirty =
-                !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
-        }
+    fn snapshot_session(&self) -> Session {
         // Tab Bara tidak pernah ditulis ke disk.
-        let s = Session {
+        Session {
             tabs: self
                 .tabs
                 .iter()
@@ -1414,14 +1441,128 @@ impl App {
                     group: t.group,
                 })
                 .collect(),
-            active: self.tabs[..self.active].iter().filter(|t| t.burn.is_none()).count(),
+            active: self.tabs[..self.active.min(self.tabs.len())].iter().filter(|t| t.burn.is_none()).count(),
             groups: self.groups.clone(),
+        }
+    }
+
+    pub(super) fn switch_workspace(&mut self, target: usize) {
+        if self.private || target == self.ws_active || target >= self.workspaces.len() {
+            return;
+        }
+        let snap = self.snapshot_session();
+        if let Some(cur) = self.workspaces.get_mut(self.ws_active) {
+            cur.session = snap;
+        }
+        // Lepas seluruh WebView2 ruang kerja lama agar konsumsi RAM ruang kerja non-aktif = 0 MB.
+        self.split = None;
+        self.close_find();
+        self.closed.clear();
+        self.tabs.clear();
+        self.groups.clear();
+        self.ws_active = target;
+        let next = self.workspaces[target].session.clone();
+        for t in &next.tabs {
+            let i = self.add_tab(&t.url, &t.title);
+            self.tabs[i].pinned = t.pinned;
+            self.tabs[i].group = t.group;
+        }
+        self.groups = next.groups;
+        if self.tabs.is_empty() {
+            self.add_tab("madify://home", "");
+        }
+        self.active = next.active.min(self.tabs.len() - 1);
+        self.reorder();
+        self.activate(self.active);
+        engine::trim_process();
+        self.trim_due = Some(Instant::now() + Duration::from_secs(1));
+        self.save_all();
+    }
+
+    pub(super) fn add_workspace(&mut self, name: String) {
+        let name = name.trim().to_string();
+        if self.private || name.is_empty() {
+            return;
+        }
+        let color = (self.workspaces.len() % 6) as u8;
+        self.workspaces.push(store::Workspace { name, color, session: Session::default() });
+        let idx = self.workspaces.len() - 1;
+        self.switch_workspace(idx);
+    }
+
+    pub(super) fn rename_workspace(&mut self, idx: usize, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.workspaces.get_mut(idx) {
+            ws.name = name;
+            self.save_all();
+        }
+    }
+
+    fn delete_workspace(&mut self, idx: usize) {
+        if self.private || self.workspaces.len() <= 1 || idx >= self.workspaces.len() {
+            return;
+        }
+        if idx == self.ws_active {
+            let next = if idx > 0 { idx - 1 } else { 1 };
+            self.switch_workspace(next);
+            self.workspaces.remove(idx);
+            if self.ws_active > idx {
+                self.ws_active -= 1;
+            }
+        } else {
+            self.workspaces.remove(idx);
+            if self.ws_active > idx {
+                self.ws_active -= 1;
+            }
+        }
+        self.save_all();
+    }
+
+    fn move_tab_to_workspace(&mut self, tab_id: u64, ws_idx: usize) {
+        if self.private || ws_idx == self.ws_active || ws_idx >= self.workspaces.len() {
+            return;
+        }
+        let Some(i) = self.index(tab_id) else { return };
+        let t = &self.tabs[i];
+        let saved = store::SavedTab {
+            url: t.page.info().map_or(t.url.clone(), |p| p.1.into()),
+            title: t.title.clone(),
+            pinned: t.pinned,
+            group: 0,
         };
+        self.workspaces[ws_idx].session.tabs.push(saved);
+        self.close(i, true);
+        self.save_all();
+    }
+
+    fn save_all(&mut self) {
+        if self.private {
+            return;
+        }
+        self.save_place();
+        if self.history_dirty {
+            self.history_dirty =
+                !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
+        }
+        let s = self.snapshot_session();
+        if let Some(ws) = self.workspaces.get_mut(self.ws_active) {
+            ws.session = s.clone();
+        }
         let raw = serde_json::to_string(&s).unwrap_or_default();
         if raw != self.saved_session
             && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s)
         {
             self.saved_session = raw;
+        }
+        let ws_pack = store::Workspaces { active: self.ws_active, list: self.workspaces.clone() };
+        let ws_raw = serde_json::to_string(&ws_pack).unwrap_or_default();
+        if ws_raw != self.saved_ws
+            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "workspaces.json", &ws_pack)
+        {
+            self.saved_ws = ws_raw;
         }
     }
 
@@ -1709,6 +1850,12 @@ impl App {
                 if i < self.marks.len() {
                     self.marks.remove(i);
                     self.save_marks();
+                    self.rebuild_list_rows();
+                }
+            }
+            Ev::EditBookmark(i) => {
+                if i < self.marks.len() {
+                    self.modals.push(Modal::EditMark(i));
                 }
             }
             Ev::DelHistory(i) => {
@@ -1915,6 +2062,12 @@ impl App {
                     self.activate(i);
                 }
             }
+            Ev::WsSwitch(i) => self.switch_workspace(i),
+            Ev::WsNew => self.modals.push(Modal::WsNew),
+            Ev::WsRename(i) => self.modals.push(Modal::WsRename(i)),
+            Ev::WsDelete(i) => self.delete_workspace(i),
+            Ev::WsMoveMenu(id) => self.modals.push(Modal::WsMoveMenu(id)),
+            Ev::WsMoveTab(id, ws) => self.move_tab_to_workspace(id, ws),
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
@@ -2861,7 +3014,7 @@ impl App {
                 self.modals.push(Modal::TabMenu(id, m));
             }
             (2, Some(Hit::Mark(i))) => self.modals.push(Modal::MarkMenu(i)),
-            (2, Some(Hit::Row(i) | Hit::RowDel(i))) => self.modals.push(Modal::RowMenu(i)),
+            (2, Some(Hit::Row(i) | Hit::RowDel(i) | Hit::RowEdit(i))) => self.modals.push(Modal::RowMenu(i)),
             (2, Some(Hit::Ext(i, ext::OPEN))) => self.modals.push(Modal::ExtOne(i)),
             _ => {}
         }
@@ -2870,17 +3023,23 @@ impl App {
             self.drag_start = Some((x, y));
             self.drag_delta = (0, 0);
             self.dragging_tab = false;
+            self.dragging_mark = false;
         }
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) {
         let p = self.pressed.take();
         let dragged = std::mem::take(&mut self.dragging_tab);
+        let dragged_mark = std::mem::take(&mut self.dragging_mark);
         self.drag_start = None;
         self.drag_delta = (0, 0);
         if dragged {
             self.save_all();
             self.focus_content();
+            return;
+        }
+        if dragged_mark {
+            self.save_marks();
             return;
         }
         if matches!(p, Some(Hit::Tab(_))) {
@@ -2939,6 +3098,7 @@ impl App {
             Hit::AddDl => self.modals.push(Modal::AddDl),
             Hit::DlTurbo => self.cycle_dl_turbo(),
             Hit::Media => self.modals.push(Modal::MediaMenu),
+            Hit::Workspace => self.modals.push(Modal::WsMenu),
             Hit::Nav(i) => {
                 self.section = i;
                 self.scroll = 0;
@@ -2963,6 +3123,13 @@ impl App {
                 }
             }
             Hit::Row(i) => self.row_click(i),
+            Hit::RowEdit(i) => {
+                if self.cur().page == Page::Bookmarks {
+                    if let Some(real) = self.list_index(i) {
+                        self.handle(Ev::EditBookmark(real));
+                    }
+                }
+            }
             Hit::RowDel(i) => match self.cur().page {
                 Page::History => {
                     if let Some(real) = self.list_index(i) {
@@ -3045,6 +3212,49 @@ impl App {
                     }
                 }
                 return true;
+            }
+        }
+        // Geser urutan (drag-reorder) bookmark di Bookmark Bar.
+        if let (true, Some(Hit::Mark(from))) = (left, self.pressed) {
+            if from < self.marks.len() && y < self.chrome_h() + self.s(20) {
+                if !self.dragging_mark {
+                    if let Some((sx, _)) = self.drag_start {
+                        if (x - sx).abs() < self.s(6) {
+                            return false;
+                        }
+                        self.dragging_mark = true;
+                    }
+                }
+                if self.dragging_mark {
+                    if let Some((sx, _)) = self.drag_start {
+                        self.drag_delta = (x - sx, 0);
+                    }
+                    let bar_y = self.chrome_h();
+                    let target = self.hits.iter().rev().find_map(|(r, h)| match *h {
+                        Hit::Mark(to) if to != from && to < self.marks.len() && r.bottom <= bar_y => {
+                            if x >= r.left && x < r.right {
+                                let mid = (r.left + r.right) / 2;
+                                let crossed = if to > from { x >= mid } else { x <= mid };
+                                crossed.then_some((to, *r))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    });
+                    if let Some((to, tr)) = target {
+                        let own_r = self.hits.iter().rev().find_map(|(r, h)| (*h == Hit::Mark(from) && r.bottom <= bar_y).then_some(*r));
+                        let m = self.marks.remove(from);
+                        self.marks.insert(to, m);
+                        self.pressed = Some(Hit::Mark(to));
+                        if let (Some((sx, sy)), Some(or)) = (self.drag_start, own_r) {
+                            let dx = tr.left - or.left;
+                            self.drag_start = Some((sx + dx, sy));
+                            self.drag_delta = (x - (sx + dx), 0);
+                        }
+                    }
+                    return true;
+                }
             }
         }
         let h = self.find(x, y);

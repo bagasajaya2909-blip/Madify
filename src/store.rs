@@ -112,12 +112,36 @@ pub struct Group {
     pub collapsed: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     #[serde(default)]
     pub groups: Vec<Group>,
+}
+
+/// Satu ruang kerja (workspace): nama, indeks warna (0..=5), dan sesi tab/grupnya.
+/// Ruang kerja non-aktif hanya disimpan sebagai JSON (0 MB WebView2).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub session: Session,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Workspaces {
+    pub active: usize,
+    pub list: Vec<Workspace>,
+}
+
+pub fn default_workspaces(initial: Session) -> Workspaces {
+    Workspaces {
+        active: 0,
+        list: vec![Workspace { name: "Utama".into(), color: 0, session: initial }],
+    }
 }
 
 /// Letak jendela terakhir: kiri, atas, kanan, bawah, dan apakah diperbesar.
@@ -600,5 +624,27 @@ mod tests {
         assert_eq!(eval_math("10 / 0"), None);
         assert_eq!(eval_math("192.168.1.1"), None);
         assert_eq!(eval_math("42"), None);
+    }
+
+    #[test]
+    fn ruang_kerja_simpan_muat() {
+        let d = std::env::temp_dir().join(format!("madify-uji-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut ws = default_workspaces(Session {
+            tabs: vec![SavedTab { url: "https://example.com".into(), title: "Ex".into(), pinned: true, group: 0 }],
+            active: 0,
+            groups: vec![],
+        });
+        ws.list.push(Workspace { name: "Kerja".into(), color: 4, session: Session::default() });
+        ws.active = 1;
+        assert!(save(&d, "workspaces.json", &ws));
+        let loaded = load::<Workspaces>(&d, "workspaces.json").unwrap();
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.list.len(), 2);
+        assert_eq!(loaded.list[0].session.tabs.len(), 1);
+        assert!(loaded.list[0].session.tabs[0].pinned);
+        assert_eq!(loaded.list[1].name, "Kerja");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
