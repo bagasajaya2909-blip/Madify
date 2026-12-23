@@ -4,8 +4,11 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1145,6 +1148,431 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> Result<(), Stri
     Ok(())
 }
 
+/// Pilihan format unduhan untuk YouTube & media sosial via `yt-dlp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YtdlpFmt {
+    BestMp4,
+    Mp4720,
+    Mp4480,
+    AudioMp3,
+    AudioM4a,
+}
+
+impl YtdlpFmt {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::BestMp4 | Self::Mp4720 | Self::Mp4480 => "mp4",
+            Self::AudioMp3 => "mp3",
+            Self::AudioM4a => "m4a",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::BestMp4 => "MP4 HD",
+            Self::Mp4720 => "720p",
+            Self::Mp4480 => "480p",
+            Self::AudioMp3 => "MP3",
+            Self::AudioM4a => "M4A",
+        }
+    }
+}
+
+/// Deteksi cepat halaman video/audio yang didukung `yt-dlp` (0 MB RAM, tanpa panggilan jaringan).
+pub fn is_ytdlp_page(url: &str) -> Option<&'static str> {
+    let u = url.trim();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        return None;
+    }
+    let host = crate::store::host_of(u).to_ascii_lowercase();
+    let after = u.split_once("://").map_or("", |x| x.1);
+    let path_q = after.find('/').map_or("", |i| &after[i..]).to_ascii_lowercase();
+    let path = path_q.split(['?', '#']).next().unwrap_or("");
+    let is_host = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+
+    if is_host("youtube.com") {
+        if (path == "/watch" && path_q.contains("v="))
+            || path.starts_with("/shorts/")
+            || path.starts_with("/live/")
+        {
+            return Some("YouTube");
+        }
+        return None;
+    }
+    if host == "youtu.be" && path.len() > 1 {
+        return Some("YouTube");
+    }
+    if is_host("tiktok.com") && (path.contains("/video/") || path.contains("/photo/")) {
+        return Some("TikTok");
+    }
+    if is_host("instagram.com")
+        && (path.starts_with("/reel/") || path.starts_with("/reels/") || path.starts_with("/p/") || path.starts_with("/tv/"))
+    {
+        return Some("Instagram");
+    }
+    if (is_host("x.com") || is_host("twitter.com")) && path.contains("/status/") {
+        return Some("X");
+    }
+    if (is_host("facebook.com") && (path.starts_with("/watch") || path.starts_with("/reel/") || path.contains("/videos/")))
+        || host == "fb.watch"
+    {
+        return Some("Facebook");
+    }
+    if is_host("twitch.tv") && (path.starts_with("/videos/") || host.starts_with("clips.")) {
+        return Some("Twitch");
+    }
+    if is_host("bilibili.com") && path.starts_with("/video/") {
+        return Some("Bilibili");
+    }
+    if is_host("dailymotion.com") && path.starts_with("/video/") {
+        return Some("Dailymotion");
+    }
+    if is_host("vimeo.com") && path.trim_start_matches('/').chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return Some("Vimeo");
+    }
+    if is_host("soundcloud.com") {
+        let segs = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).count();
+        if segs >= 2 {
+            return Some("SoundCloud");
+        }
+    }
+    if is_host("reddit.com") && path.contains("/comments/") {
+        return Some("Reddit");
+    }
+    None
+}
+
+fn find_tool(data_dir: &Path, exe: &str) -> Option<PathBuf> {
+    let local = data_dir.join("tools").join(exe);
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let wg = PathBuf::from(la).join("Microsoft\\WinGet\\Links").join(exe);
+        if wg.is_file() {
+            return Some(wg);
+        }
+    }
+    None
+}
+
+/// Unduh `yt-dlp.exe` resmi terbaru dari GitHub ke `<data_dir>\tools\yt-dlp.exe` bila belum terpasang.
+fn ensure_ytdlp(data_dir: &Path, canceled: &AtomicBool) -> Result<PathBuf, String> {
+    if let Some(p) = find_tool(data_dir, "yt-dlp.exe") {
+        return Ok(p);
+    }
+    let dir = data_dir.join("tools");
+    std::fs::create_dir_all(&dir).map_err(|_| "Folder tools gagal dibuat".to_string())?;
+    let target = dir.join("yt-dlp.exe");
+    let tmp = dir.join("yt-dlp.exe.tmp");
+    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    let u = parse_url(url)?;
+    let sess = open_session(30_000)?;
+    unsafe {
+        let c = H(WinHttpConnect(sess.0, &HSTRING::from(&u.host), u.port, 0));
+        if c.0.is_null() {
+            return Err("Gagal mengunduh yt-dlp".into());
+        }
+        let r = H(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(&u.path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
+        if r.0.is_null() {
+            return Err("Gagal mengunduh yt-dlp".into());
+        }
+        WinHttpSendRequest(r.0, None, None, 0, 0, 0).map_err(|_| "Gagal mengunduh yt-dlp".to_string())?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Gagal mengunduh yt-dlp".to_string())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Gagal mengunduh yt-dlp".to_string())?;
+        if code != 200 {
+            return Err(format!("Gagal mengunduh yt-dlp (HTTP {code})"));
+        }
+        let mut f = File::create(&tmp).map_err(|_| "Gagal menulis yt-dlp.exe".to_string())?;
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            if canceled.load(Ordering::Relaxed) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("Dibatalkan".into());
+            }
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus".to_string())?;
+            if got == 0 {
+                break;
+            }
+            std::io::Write::write_all(&mut f, &buf[..got as usize]).map_err(|_| "Gagal menulis yt-dlp.exe".to_string())?;
+        }
+    }
+    std::fs::rename(&tmp, &target).map_err(|_| "Gagal memasang yt-dlp.exe".to_string())?;
+    Ok(target)
+}
+
+#[derive(Clone)]
+pub struct YtdlpSnap {
+    pub status: Status,
+    pub note: String,
+    pub got: u64,
+    pub total: u64,
+    pub speed: f64,
+    pub path: PathBuf,
+}
+
+struct YtShared {
+    status: Mutex<Status>,
+    note: Mutex<String>,
+    got: AtomicU64,
+    total: AtomicU64,
+    speed_bps: AtomicU64,
+    path: Mutex<PathBuf>,
+    canceled: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+/// Tugas unduhan media YouTube/Sosmed via `yt-dlp` (0 MB RAM saat selesai).
+pub struct YtdlpJob {
+    shared: Arc<YtShared>,
+}
+
+pub(crate) fn parse_ytdlp_prog(line: &str) -> Option<(u64, u64, u64)> {
+    let rest = line.trim().strip_prefix("MADIFY_PROG|")?;
+    let mut parts = rest.split('|');
+    let got = parts.next()?.trim().parse::<f64>().ok().map(|v| v.max(0.0) as u64).unwrap_or(0);
+    let tot_a = parts.next()?.trim().parse::<f64>().ok().map(|v| v.max(0.0) as u64).unwrap_or(0);
+    let tot_b = parts.next()?.trim().parse::<f64>().ok().map(|v| v.max(0.0) as u64).unwrap_or(0);
+    let spd = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).map(|v| v.max(0.0) as u64).unwrap_or(0);
+    Some((got, if tot_a > 0 { tot_a } else { tot_b }, spd))
+}
+
+impl YtdlpJob {
+    pub fn start(url: String, fmt: YtdlpFmt, data_dir: PathBuf, out_dir: PathBuf, init_path: PathBuf) -> Self {
+        let shared = Arc::new(YtShared {
+            status: Mutex::new(Status::Probing),
+            note: Mutex::new("Menyiapkan yt-dlp…".into()),
+            got: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            speed_bps: AtomicU64::new(0),
+            path: Mutex::new(init_path),
+            canceled: AtomicBool::new(false),
+            child: Mutex::new(None),
+        });
+        let s = shared.clone();
+        std::thread::spawn(move || run_ytdlp(&s, &url, fmt, &data_dir, &out_dir));
+        Self { shared }
+    }
+
+    pub fn cancel(&self) {
+        self.shared.canceled.store(true, Ordering::Relaxed);
+        if let Some(mut ch) = self.shared.child.lock().unwrap().take() {
+            let _ = ch.kill();
+        }
+        *self.shared.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+    }
+
+    pub fn snapshot(&self) -> YtdlpSnap {
+        YtdlpSnap {
+            status: self.shared.status.lock().unwrap().clone(),
+            note: self.shared.note.lock().unwrap().clone(),
+            got: self.shared.got.load(Ordering::Relaxed),
+            total: self.shared.total.load(Ordering::Relaxed),
+            speed: self.shared.speed_bps.load(Ordering::Relaxed) as f64,
+            path: self.shared.path.lock().unwrap().clone(),
+        }
+    }
+}
+
+fn handle_ytdlp_line(s: &Arc<YtShared>, line: &str, last_err: &Mutex<Option<String>>) {
+    let trimmed = line.trim();
+    if let Some((got, total, spd)) = parse_ytdlp_prog(trimmed) {
+        s.got.store(got, Ordering::Relaxed);
+        if total > 0 {
+            s.total.store(total, Ordering::Relaxed);
+        }
+        s.speed_bps.store(spd, Ordering::Relaxed);
+        *s.status.lock().unwrap() = Status::Running;
+        s.note.lock().unwrap().clear();
+    } else if let Some(fp) = trimmed.strip_prefix("MADIFY_FILE|") {
+        let fp = fp.trim();
+        if !fp.is_empty() {
+            *s.path.lock().unwrap() = PathBuf::from(fp);
+        }
+    } else if trimmed.starts_with("[Merger]") || trimmed.starts_with("[ExtractAudio]") {
+        *s.note.lock().unwrap() = "Menggabungkan audio & video…".into();
+        s.speed_bps.store(0, Ordering::Relaxed);
+    } else if let Some(err) = trimmed.strip_prefix("ERROR:") {
+        let msg = err.trim();
+        if !msg.is_empty() {
+            let short: String = msg.chars().take(120).collect();
+            *last_err.lock().unwrap() = Some(short);
+        }
+    }
+}
+
+fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, data_dir: &Path, out_dir: &Path) {
+    let yt_exe = match ensure_ytdlp(data_dir, &s.canceled) {
+        Ok(p) => p,
+        Err(e) => {
+            *s.status.lock().unwrap() = Status::Error(e);
+            return;
+        }
+    };
+    if s.canceled.load(Ordering::Relaxed) {
+        *s.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+        return;
+    }
+    let has_ffmpeg = find_tool(data_dir, "ffmpeg.exe");
+    let tmp_dir = data_dir.join("dl_tmp");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(out_dir);
+
+    *s.note.lock().unwrap() = "Mengambil info video…".into();
+    let mut cmd = Command::new(&yt_exe);
+    cmd.args([
+        "--no-playlist",
+        "--no-simulate",
+        "--newline",
+        "--progress",
+        "--no-color",
+        "--windows-filenames",
+        "--encoding",
+        "utf-8",
+        "--progress-template",
+        "download:MADIFY_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        "--print",
+        "after_move:MADIFY_FILE|%(filepath)s",
+        "-o",
+        "%(title).110B.%(ext)s",
+    ]);
+    cmd.arg("-P").arg(format!("home:{}", out_dir.display()));
+    cmd.arg("-P").arg(format!("temp:{}", tmp_dir.display()));
+    if let Some(ff) = &has_ffmpeg {
+        if let Some(dir) = ff.parent() {
+            cmd.arg("--ffmpeg-location").arg(dir);
+        }
+    }
+    let limit_bps = DL_LIMIT_BPS.load(Ordering::Relaxed);
+    if limit_bps > 0 {
+        cmd.arg("-r").arg(format!("{}K", (limit_bps / 1024).max(64)));
+    }
+    match fmt {
+        YtdlpFmt::BestMp4 => {
+            if has_ffmpeg.is_some() {
+                cmd.args(["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4"]);
+            } else {
+                cmd.args(["-f", "b[ext=mp4]/b"]);
+            }
+        }
+        YtdlpFmt::Mp4720 => {
+            if has_ffmpeg.is_some() {
+                cmd.args([
+                    "-f",
+                    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b",
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            } else {
+                cmd.args(["-f", "b[height<=720][ext=mp4]/b[height<=720]/b"]);
+            }
+        }
+        YtdlpFmt::Mp4480 => {
+            if has_ffmpeg.is_some() {
+                cmd.args([
+                    "-f",
+                    "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480]+ba/b",
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            } else {
+                cmd.args(["-f", "b[height<=480][ext=mp4]/b[height<=480]/b"]);
+            }
+        }
+        YtdlpFmt::AudioMp3 => {
+            if has_ffmpeg.is_some() {
+                cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+            } else {
+                cmd.args(["-f", "ba[ext=m4a]/ba"]);
+            }
+        }
+        YtdlpFmt::AudioM4a => {
+            cmd.args(["-f", "ba[ext=m4a]/ba"]);
+        }
+    }
+    cmd.arg(url);
+    // CREATE_NO_WINDOW (0x0800_0000): jangan munculkan jendela konsol hitam.
+    cmd.creation_flags(0x0800_0000).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            *s.status.lock().unwrap() = Status::Error("Gagal menjalankan yt-dlp".into());
+            return;
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    *s.child.lock().unwrap() = Some(child);
+
+    let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let s_err = s.clone();
+    let err_clone = last_err.clone();
+    let err_thread = stderr.map(|pipe| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                handle_ytdlp_line(&s_err, &line, &err_clone);
+            }
+        })
+    });
+    if let Some(pipe) = stdout {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            handle_ytdlp_line(s, &line, &last_err);
+        }
+    }
+    if let Some(t) = err_thread {
+        let _ = t.join();
+    }
+    let exit_ok = s
+        .child
+        .lock()
+        .unwrap()
+        .take()
+        .and_then(|mut ch| ch.wait().ok())
+        .is_some_and(|st| st.success());
+
+    if s.canceled.load(Ordering::Relaxed) {
+        *s.status.lock().unwrap() = Status::Error("Dibatalkan".into());
+        return;
+    }
+    if exit_ok {
+        let final_p = s.path.lock().unwrap().clone();
+        if let Ok(meta) = std::fs::metadata(&final_p) {
+            s.got.store(meta.len(), Ordering::Relaxed);
+            s.total.store(meta.len(), Ordering::Relaxed);
+        } else {
+            let g = s.got.load(Ordering::Relaxed);
+            if s.total.load(Ordering::Relaxed) == 0 {
+                s.total.store(g, Ordering::Relaxed);
+            }
+        }
+        s.speed_bps.store(0, Ordering::Relaxed);
+        s.note.lock().unwrap().clear();
+        *s.status.lock().unwrap() = Status::Done;
+    } else {
+        let msg = last_err.lock().unwrap().clone().unwrap_or_else(|| "Unduhan media gagal".into());
+        *s.status.lock().unwrap() = Status::Error(msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,5 +1716,15 @@ mod tests {
         // Nama file rapi dari judul tab bila nama URL terlalu umum
         let g = classify_media("https://cdn.example.com/video", "video/mp4", "", "5000000").unwrap();
         assert_eq!(media_filename(&g, "Anime Ep 1: Petualangan"), "Anime Ep 1 Petualangan.mp4");
+        // Deteksi halaman YouTube & media sosial untuk yt-dlp
+        assert_eq!(is_ytdlp_page("https://www.youtube.com/watch?v=e1mOmdykmwI&list=RDPZf11D5pTgU&index=4"), Some("YouTube"));
+        assert_eq!(is_ytdlp_page("https://www.youtube.com/shorts/abc123"), Some("YouTube"));
+        assert_eq!(is_ytdlp_page("https://youtu.be/e1mOmdykmwI"), Some("YouTube"));
+        assert_eq!(is_ytdlp_page("https://www.youtube.com/"), None);
+        assert_eq!(is_ytdlp_page("https://www.tiktok.com/@user/video/123456"), Some("TikTok"));
+        assert_eq!(is_ytdlp_page("https://www.instagram.com/reel/abc123/"), Some("Instagram"));
+        assert_eq!(is_ytdlp_page("https://x.com/user/status/99999"), Some("X"));
+        assert_eq!(parse_ytdlp_prog("MADIFY_PROG|524288|1048576|NA|262144.5"), Some((524_288, 1_048_576, 262_144)));
+        assert_eq!(parse_ytdlp_prog("MADIFY_PROG|1000|NA|2000|500"), Some((1000, 2000, 500)));
     }
 }

@@ -738,9 +738,10 @@ impl App {
                 self.offer_w += bw + s(8);
             }
         }
-        if page == Page::Web && !self.tabs[self.active].media.is_empty() {
+        let yt_site = if page == Page::Web { crate::idm::is_ytdlp_page(&url) } else { None };
+        if page == Page::Web && (!self.tabs[self.active].media.is_empty() || yt_site.is_some()) {
             let n = self.tabs[self.active].media.len();
-            let label = if n == 1 {
+            let label = if yt_site.is_some() || n <= 1 {
                 tr("Unduh media").to_string()
             } else {
                 trf("Unduh media ({})", &[&n])
@@ -2431,9 +2432,38 @@ impl App {
                     self.open_menu(v, 300, 9, Some(Hit::Shield));
                 }
                 Modal::MediaMenu => {
+                    use crate::idm::YtdlpFmt;
                     let media = self.tabs[self.active].media.clone();
                     let title = self.tabs[self.active].title.clone();
-                    let mut v = vec![item("\u{E896}", "Media terdeteksi di halaman ini", "", None), sep()];
+                    let url = self.tabs[self.active].url.clone();
+                    let yt_site = crate::idm::is_ytdlp_page(&url);
+                    let mut v: Vec<Item> = Vec::new();
+                    if let Some(site) = yt_site {
+                        v.push(item("\u{E896}", &trf("Unduh dari {} (yt-dlp)", &[&site]), "", None));
+                        v.push(sep());
+                        for (glyph, lbl, key, fmt) in [
+                            ("\u{E714}", "Video Terbaik (MP4 + Audio)", "HD", YtdlpFmt::BestMp4),
+                            ("\u{E714}", "Video 720p (MP4 + Audio)", "720p", YtdlpFmt::Mp4720),
+                            ("\u{E714}", "Video 480p (MP4 + Audio)", "480p", YtdlpFmt::Mp4480),
+                            ("\u{E8D6}", "Audio MP3 (320k)", "MP3", YtdlpFmt::AudioMp3),
+                            ("\u{E8D6}", "Audio M4A (Asli)", "M4A", YtdlpFmt::AudioM4a),
+                        ] {
+                            v.push(Item {
+                                look: Look::Row,
+                                glyph,
+                                text: tr(lbl).to_string(),
+                                key,
+                                on: false,
+                                ev: Some(Ev::MediaYtdlp(fmt)),
+                            });
+                        }
+                        if !media.is_empty() {
+                            v.push(sep());
+                        }
+                    } else {
+                        v.push(item("\u{E896}", "Media terdeteksi di halaman ini", "", None));
+                        v.push(sep());
+                    }
                     for (idx, m) in media.iter().enumerate() {
                         let is_vid = matches!(m.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
                         let fname = crate::idm::media_filename(m, &title);
@@ -2457,11 +2487,13 @@ impl App {
                             ev: Some(Ev::MediaGrab(idx)),
                         });
                     }
-                    if media.len() == 1 {
+                    if media.len() == 1 && yt_site.is_none() {
                         v.push(item("\u{E8C8}", "Salin tautan media", "", Some(Ev::MediaCopy(0))));
                     }
-                    v.push(sep());
-                    v.push(item("\u{E72C}", "Pindai ulang media", "", Some(Ev::MediaRescan)));
+                    if yt_site.is_none() {
+                        v.push(sep());
+                        v.push(item("\u{E72C}", "Pindai ulang media", "", Some(Ev::MediaRescan)));
+                    }
                     self.open_menu(v, 420, 11, Some(Hit::Media));
                 }
                 Modal::ClosedMenu => {

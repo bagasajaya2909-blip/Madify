@@ -525,3 +525,14 @@ Hari ini|Today|Hoy|今天
 Kemarin|Yesterday|Ayer|昨天
 Minggu ini|This week|Esta semana|本周
 Lebih lama|Older|Anteriores|更早
+# Madify 1.9.1
+Unduh dari {} (yt-dlp)|Download from {} (yt-dlp)|Descargar desde {} (yt-dlp)|从 {} 下载 (yt-dlp)
+Video Terbaik (MP4 + Audio)|Best Video (MP4 + Audio)|Mejor video (MP4 + Audio)|最佳画质视频 (MP4 + 音频)
+Video 720p (MP4 + Audio)|720p Video (MP4 + Audio)|Video 720p (MP4 + Audio)|720p 视频 (MP4 + 音频)
+Video 480p (MP4 + Audio)|480p Video (MP4 + Audio)|Video 480p (MP4 + Audio)|480p 视频 (MP4 + 音频)
+Audio MP3 (320k)|MP3 Audio (320k)|Audio MP3 (320k)|MP3 音频 (320k)
+Audio M4A (Asli)|M4A Audio (Original)|Audio M4A (Original)|M4A 原声音频
+Menyiapkan yt-dlp…|Preparing yt-dlp…|Preparando yt-dlp…|正在准备 yt-dlp…
+Mengambil info video…|Fetching video info…|Obteniendo info del video…|正在获取视频信息…
+Menggabungkan audio & video…|Merging audio & video…|Combinando audio y video…|正在合并音视频…
+Unduhan media gagal|Media download failed|Error al descargar el medio|媒体下载失败

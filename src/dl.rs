@@ -24,6 +24,9 @@ pub struct Dl {
     key: u64,
     op: Option<ICoreWebView2DownloadOperation>,
     turbo: Option<idm::Job>,
+    ytdlp: Option<idm::YtdlpJob>,
+    yt_note: String,
+    yt_tag: &'static str,
     probing: bool,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
@@ -102,10 +105,36 @@ impl Dl {
         if self.state == State::Done { 1.0 } else if self.total > 0 { (self.got as f32 / self.total as f32).clamp(0.0, 1.0) } else { 0.0 }
     }
     fn is_live(&self) -> bool {
-        self.op.is_some() || self.turbo.is_some()
+        self.op.is_some() || self.turbo.is_some() || self.ytdlp.is_some()
     }
     fn poll(&mut self) {
         let now = Instant::now();
+        if let Some(yt) = &self.ytdlp {
+            let snap = yt.snapshot();
+            if !snap.path.as_os_str().is_empty() && !snap.path.is_dir() {
+                self.path = snap.path;
+            }
+            self.got = snap.got as i64;
+            self.total = snap.total as i64;
+            self.yt_note = snap.note;
+            self.probing = snap.status == idm::Status::Probing;
+            if self.state == State::Run {
+                self.active += now.duration_since(self.last);
+            }
+            self.last = now;
+            self.state = match snap.status {
+                idm::Status::Probing | idm::Status::Running => State::Run,
+                idm::Status::Paused => State::Paused,
+                idm::Status::Done => State::Done,
+                idm::Status::Error(msg) => {
+                    self.err_msg = msg;
+                    self.why = "";
+                    State::Stopped
+                }
+            };
+            self.speed = if self.state == State::Run { snap.speed } else { 0.0 };
+            return;
+        }
         if let Some(job) = &self.turbo {
             let snap = job.snapshot();
             if !snap.path.as_os_str().is_empty() && !snap.path.is_dir() {
@@ -181,6 +210,9 @@ impl Dl {
         self.speed = if state == State::Run && !self.probing { rate(&self.marks, now) } else { 0.0 };
     }
     fn info(&self) -> String {
+        if !self.yt_note.is_empty() && self.state == State::Run {
+            return tr(&self.yt_note).into();
+        }
         if self.probing && self.state == State::Run {
             return tr("Memeriksa server…").into();
         }
@@ -216,7 +248,7 @@ impl App {
                 let conns = if d.conns == 0 { 8 } else { d.conns };
                 let job = idm::Job::from_saved(d.url.clone(), d.path.clone(), d.total.max(0) as u64, conns);
                 let mut dl = Dl {
-                    key: 0, op: None, turbo: Some(job), probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: Some(job), ytdlp: None, yt_note: String::new(), yt_tag: "", probing: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.total, state: State::Paused, why: "", err_msg: String::new(),
                     conns, active_conns: 0, segments: Vec::new(), can_resume: true,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -225,7 +257,7 @@ impl App {
                 self.dls.push(dl);
             } else {
                 self.dls.push(Dl {
-                    key: 0, op: None, turbo: None, probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: None, ytdlp: None, yt_note: String::new(), yt_tag: "", probing: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.size, state: State::Done, why: "", err_msg: String::new(),
                     conns: d.conns, active_conns: 0, segments: Vec::new(), can_resume: false,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -265,6 +297,9 @@ impl App {
             url,
             op: Some(op),
             turbo: None,
+            ytdlp: None,
+            yt_note: String::new(),
+            yt_tag: "",
             probing: false,
             keep,
             path: PathBuf::new(),
@@ -362,6 +397,10 @@ impl App {
             self.modals.push(Modal::Msg(tr("Alamat unduhan harus diawali http:// atau https://").into()));
             return;
         }
+        if suggested.is_none() && cookie.is_empty() && idm::is_ytdlp_page(&u).is_some() {
+            self.dl_ytdlp(u, String::new(), idm::YtdlpFmt::BestMp4);
+            return;
+        }
         let conns = if self.set.dl_conns > 1 { self.set.dl_conns } else { 8 };
         let dir = crate::shell::downloads_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -375,6 +414,9 @@ impl App {
             key: 0,
             op: None,
             turbo: Some(job),
+            ytdlp: None,
+            yt_note: String::new(),
+            yt_tag: "",
             probing: true,
             keep: !self.private,
             path: init_path,
@@ -386,6 +428,52 @@ impl App {
             why: "",
             err_msg: String::new(),
             conns,
+            active_conns: 0,
+            segments: Vec::new(),
+            can_resume: false,
+            marks: VecDeque::new(),
+            speed: 0.0,
+            active: Duration::ZERO,
+            last: Instant::now(),
+        };
+        d.poll();
+        self.dls.push(d);
+        self.open_page(Page::Downloads);
+    }
+
+    /// Mulai unduhan media YouTube / media sosial via `yt-dlp` langsung masuk ke halaman Unduhan.
+    pub(super) fn dl_ytdlp(&mut self, url: String, title: String, fmt: idm::YtdlpFmt) {
+        let u = url.trim().to_string();
+        if !u.starts_with("http://") && !u.starts_with("https://") {
+            return;
+        }
+        let clean_title = idm::sanitize_filename(title.trim_end_matches(" - YouTube").trim());
+        let fname = if clean_title.is_empty() {
+            format!("media.{}", fmt.ext())
+        } else {
+            format!("{clean_title}.{}", fmt.ext())
+        };
+        let out_dir = crate::shell::downloads_dir();
+        let init_path = out_dir.join(&fname);
+        let job = idm::YtdlpJob::start(u.clone(), fmt, self.dir.clone(), out_dir, init_path.clone());
+        let mut d = Dl {
+            key: 0,
+            op: None,
+            turbo: None,
+            ytdlp: Some(job),
+            yt_note: "Menyiapkan yt-dlp…".into(),
+            yt_tag: fmt.tag(),
+            probing: true,
+            keep: !self.private,
+            path: init_path,
+            host: host_of(&u).into(),
+            url: u,
+            got: 0,
+            total: 0,
+            state: State::Run,
+            why: "",
+            err_msg: String::new(),
+            conns: 0,
             active_conns: 0,
             segments: Vec::new(),
             can_resume: false,
@@ -434,6 +522,8 @@ impl App {
             if d.state == State::Done {
                 d.op = None;
                 d.turbo = None;
+                d.ytdlp = None;
+                d.yt_note.clear();
                 d.segments.clear();
                 dirty = true;
             } else if prev != d.state && d.turbo.is_some() {
@@ -470,7 +560,9 @@ impl App {
                 }
             }
             2 => {
-                if let Some(job) = &d.turbo {
+                if let Some(yt) = &d.ytdlp {
+                    yt.cancel();
+                } else if let Some(job) = &d.turbo {
                     job.cancel();
                 } else if let Some(op) = &d.op {
                     let _ = unsafe { op.Cancel() };
@@ -487,6 +579,9 @@ impl App {
                 }
             }
             4 => {
+                if let Some(yt) = &d.ytdlp {
+                    yt.cancel();
+                }
                 if let Some(job) = &d.turbo {
                     job.cancel();
                 }
@@ -597,7 +692,7 @@ impl App {
             }
             self.card(&c, &r, 0.0);
             let d = &self.dls[i];
-            let (state, part, name, host, info, why, resumable, segs, conns, active_conns) = (
+            let (state, part, name, host, info, why, resumable, segs, conns, active_conns, is_yt, yt_tag) = (
                 d.state,
                 d.part(),
                 d.name(),
@@ -608,9 +703,12 @@ impl App {
                 d.segments.clone(),
                 d.conns,
                 d.active_conns,
+                d.ytdlp.is_some(),
+                d.yt_tag,
             );
             // tombol, dari kanan ke kiri
             let mut acts: Vec<(&str, &str, u8, bool)> = match state {
+                State::Run if is_yt => vec![("\u{E711}", "Batal", 2, false)],
                 State::Run => vec![("\u{E711}", "Batal", 2, false), ("\u{E769}", "Jeda", 1, false)],
                 State::Paused => vec![("\u{E711}", "Batal", 2, false), ("\u{E768}", "Lanjut", 1, true)],
                 State::Done => vec![("\u{E8BB}", "", 4, false), ("\u{E8B7}", "Folder", 3, false), ("\u{E8A7}", "Buka", 0, true)],
@@ -652,6 +750,13 @@ impl App {
             if conns > 1 {
                 let shown_c = if state == State::Run && active_conns > 0 { active_conns } else { conns as u32 };
                 let bt = trf("Turbo · {} koneksi", &[&shown_c]);
+                let bw = c.text_width(&bt, &self.fonts.small) + s(14);
+                let br = rect(host_x, r.top + s(33), bw, s(18));
+                c.round(&br, s(9), op(lerp(k.field, self.ac(), if self.dark { 0.24 } else { 0.14 })));
+                c.text(&bt, &br, &self.fonts.small, self.ac(), CENTER);
+                host_x = br.right + s(8);
+            } else if !yt_tag.is_empty() {
+                let bt = format!("yt-dlp · {yt_tag}");
                 let bw = c.text_width(&bt, &self.fonts.small) + s(14);
                 let br = rect(host_x, r.top + s(33), bw, s(18));
                 c.round(&br, s(9), op(lerp(k.field, self.ac(), if self.dark { 0.24 } else { 0.14 })));

@@ -175,6 +175,7 @@ pub enum Ev {
     /// Deteksi media langsung (video/audio non-DRM) pada halaman aktif ala IDM.
     MediaFound(u64, crate::idm::MediaItem),
     MediaGrab(usize),
+    MediaYtdlp(crate::idm::YtdlpFmt),
     MediaCopy(usize),
     MediaRescan,
     DlTick,
@@ -2478,6 +2479,13 @@ impl App {
                 if let (Some(item), Some(v)) = (t.media.get(idx).cloned(), t.view.as_ref()) {
                     let name = crate::idm::media_filename(&item, &t.title);
                     v.download_with_cookies(item.url, Some(name));
+                }
+            }
+            Ev::MediaYtdlp(fmt) => {
+                let t = &self.tabs[self.active];
+                if t.page == Page::Web {
+                    let (url, title) = (t.url.clone(), t.title.clone());
+                    self.dl_ytdlp(url, title, fmt);
                 }
             }
             Ev::MediaCopy(idx) => {
