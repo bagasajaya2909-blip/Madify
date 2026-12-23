@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -273,13 +273,13 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
 
 fn part_path(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
-    os.push(".madpart");
+    os.push(".part");
     PathBuf::from(os)
 }
 
 fn sidecar_path(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
-    os.push(".madpart.json");
+    os.push(".part.tmp");
     PathBuf::from(os)
 }
 
@@ -580,7 +580,29 @@ fn run_job(s: &Arc<Shared>) {
     let total = s.total.load(Ordering::Relaxed);
     let range_ok = s.range_ok.load(Ordering::Relaxed);
 
-    let file = match OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&part) {
+    // Jika berkas `.part` hilang (mis. dihapus/dipindah aplikasi lain), reset progres segmen
+    // agar tidak pernah menghasilkan berkas berisi nol byte.
+    let part_existed = part.is_file();
+    if !part_existed {
+        let mut segs = s.segs.lock().unwrap();
+        for seg in segs.iter_mut() {
+            seg.done = 0;
+            seg.active = false;
+        }
+        s.got.store(0, Ordering::Relaxed);
+    }
+
+    // Kunci berkas `.part` hanya untuk baca (FILE_SHARE_READ = 1) tanpa SHARE_DELETE/SHARE_WRITE
+    // agar skrip perapi folder atau proses lain tidak bisa memindahkannya saat sedang diunduh.
+    const FILE_SHARE_READ: u32 = 1;
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&part)
+    {
         Ok(f) => f,
         Err(_) => {
             *s.status.lock().unwrap() = Status::Error("Berkas gagal ditulis".into());
@@ -639,9 +661,14 @@ fn run_job(s: &Arc<Shared>) {
         return;
     }
     let all_done = if range_ok && total > 0 {
-        s.segs.lock().unwrap().iter().all(Seg::finished)
+        let segs_ok = {
+            let segs = s.segs.lock().unwrap();
+            !segs.is_empty() && segs.iter().all(Seg::finished)
+        };
+        let disk_ok = std::fs::metadata(&part).map(|m| m.len() >= total).unwrap_or(false);
+        segs_ok && disk_ok && s.got.load(Ordering::Relaxed) >= total
     } else {
-        err_slot.lock().unwrap().is_none()
+        err_slot.lock().unwrap().is_none() && part.is_file()
     };
     if all_done {
         let final_target = if target.exists() {
@@ -959,6 +986,10 @@ mod tests {
         assert_eq!(snap.got, payload.len() as u64);
         assert!(snap.segments.len() >= 4);
         assert_eq!(std::fs::read(&snap.path).unwrap(), *payload);
+        // Pastikan nama file sementara memakai `.part` & `.part.tmp` (diabaikan perapi folder).
+        let sample = Path::new("C:\\Downloads\\file.rar");
+        assert_eq!(part_path(sample), Path::new("C:\\Downloads\\file.rar.part"));
+        assert_eq!(sidecar_path(sample), Path::new("C:\\Downloads\\file.rar.part.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
