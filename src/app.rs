@@ -170,7 +170,12 @@ pub enum Ev {
     DlNew(u64, u64, ICoreWebView2DownloadOperation),
     DlProbe { key: u64, url: String, path: PathBuf, cookie: String, referer: String },
     DlProbeMsg,
-    DlAddUrl(String, String, String),
+    DlAddUrl(String, String, String, Option<String>),
+    /// Deteksi media langsung (video/audio non-DRM) pada halaman aktif ala IDM.
+    MediaFound(u64, crate::idm::MediaItem),
+    MediaGrab(usize),
+    MediaCopy(usize),
+    MediaRescan,
     DlTick,
     LoginDone,
     Update,
@@ -219,6 +224,7 @@ pub enum Modal {
     ImportMenu,
     RowMenu(usize),
     ShieldMenu,
+    MediaMenu,
     Palette,
     ExtMenu,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
@@ -246,7 +252,7 @@ enum Hit {
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize), AddDl, DlTurbo,
+    ZoomReset, MemSleep(usize), AddDl, DlTurbo, Media,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -308,6 +314,8 @@ struct Tab {
     group: u8,
     /// Tingkat zoom terakhir pada tab ini (1.0 = 100%).
     zoom: f64,
+    /// Media langsung (MP4/WebM/MP3, non-DRM) yang terdeteksi di halaman ini.
+    media: Vec<crate::idm::MediaItem>,
 }
 
 impl Tab {
@@ -950,6 +958,7 @@ impl App {
             icon: self.icons.get(host_of(url)).cloned(),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0, zoom: 1.0,
+            media: Vec::new(),
         });
         self.tabs.len() - 1
     }
@@ -1499,8 +1508,12 @@ impl App {
             Ev::Source(id, url, new_doc) => {
                 if let Some(i) = self.index(id) {
                     let host_changed = host_of(&url) != host_of(&self.tabs[i].url);
+                    let url_changed = url != self.tabs[i].url;
                     if host_changed {
                         self.tabs[i].icon = self.icons.get(host_of(&url)).cloned();
+                    }
+                    if new_doc && url_changed {
+                        self.tabs[i].media.clear();
                     }
                     self.tabs[i].url = url;
                     if host_changed {
@@ -1525,6 +1538,9 @@ impl App {
                     self.tabs[i].err = if ok { None } else { engine::why_failed(code) };
                     if ok {
                         self.visit(i);
+                        if let Some(v) = &self.tabs[i].view {
+                            v.scan_media(id);
+                        }
                     }
                 }
             }
@@ -1990,7 +2006,42 @@ impl App {
             }
             Ev::DlProbe { key, url, path, cookie, referer } => self.dl_probe(key, url, path, cookie, referer),
             Ev::DlProbeMsg => self.dl_probe_msg(),
-            Ev::DlAddUrl(url, cookie, referer) => self.dl_add_url(url, cookie, referer),
+            Ev::DlAddUrl(url, cookie, referer, suggested) => self.dl_add_url(url, cookie, referer, suggested),
+            Ev::MediaFound(id, item) => {
+                if let Some(i) = self.index(id) {
+                    let list = &mut self.tabs[i].media;
+                    if let Some(ex) = list.iter_mut().find(|m| m.url == item.url) {
+                        if item.size > ex.size {
+                            ex.size = item.size;
+                        }
+                    } else if list.len() < 12 {
+                        list.push(item);
+                    }
+                    list.sort_by(|a, b| {
+                        let av = matches!(a.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
+                        let bv = matches!(b.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
+                        bv.cmp(&av).then_with(|| b.size.cmp(&a.size))
+                    });
+                }
+            }
+            Ev::MediaGrab(idx) => {
+                let t = &self.tabs[self.active];
+                if let (Some(item), Some(v)) = (t.media.get(idx).cloned(), t.view.as_ref()) {
+                    let name = crate::idm::media_filename(&item, &t.title);
+                    v.download_with_cookies(item.url, Some(name));
+                }
+            }
+            Ev::MediaCopy(idx) => {
+                if let Some(item) = self.tabs[self.active].media.get(idx) {
+                    let _ = crate::shell::copy_text(self.hwnd, &item.url);
+                }
+            }
+            Ev::MediaRescan => {
+                let id = self.tabs[self.active].id;
+                if let Some(v) = &self.tabs[self.active].view {
+                    v.scan_media(id);
+                }
+            }
             Ev::DlTick => {
                 self.dl_poll();
                 paint = !self.minimized;
@@ -2887,6 +2938,7 @@ impl App {
             Hit::MemSleep(i) => self.handle(Ev::MemSleep(i)),
             Hit::AddDl => self.modals.push(Modal::AddDl),
             Hit::DlTurbo => self.cycle_dl_turbo(),
+            Hit::Media => self.modals.push(Modal::MediaMenu),
             Hit::Nav(i) => {
                 self.section = i;
                 self.scroll = 0;

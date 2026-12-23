@@ -355,8 +355,8 @@ impl App {
         }
     }
 
-    /// Mulai unduhan Turbo baru dari URL manual (+ Tambah URL atau klik kanan tautan).
-    pub(super) fn dl_add_url(&mut self, url: String, cookie: String, referer: String) {
+    /// Mulai unduhan Turbo baru dari URL manual (+ Tambah URL, klik kanan tautan, atau Deteksi Media).
+    pub(super) fn dl_add_url(&mut self, url: String, cookie: String, referer: String, suggested: Option<String>) {
         let u = url.trim().to_string();
         if !u.starts_with("http://") && !u.starts_with("https://") {
             self.modals.push(Modal::Msg(tr("Alamat unduhan harus diawali http:// atau https://").into()));
@@ -365,14 +365,19 @@ impl App {
         let conns = if self.set.dl_conns > 1 { self.set.dl_conns } else { 8 };
         let dir = crate::shell::downloads_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let job = idm::Job::start(u.clone(), dir, conns, cookie, referer, None);
+        let target = match suggested.filter(|s| !s.trim().is_empty()) {
+            Some(name) => idm::unique_path(&dir, &name),
+            None => dir,
+        };
+        let init_path = if target.is_dir() { PathBuf::new() } else { target.clone() };
+        let job = idm::Job::start(u.clone(), target, conns, cookie, referer, None);
         let mut d = Dl {
             key: 0,
             op: None,
             turbo: Some(job),
             probing: true,
             keep: !self.private,
-            path: PathBuf::new(),
+            path: init_path,
             host: host_of(&u).into(),
             url: u,
             got: 0,

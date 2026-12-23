@@ -641,6 +641,25 @@ impl App {
                 }
                 c.text(tr(label), &r, &self.fonts.semi, if main { 0xffffff } else { k.text }, CENTER);
                 self.hits.push((r, hit));
+                right_edge -= bw + s(8);
+                self.offer_w += bw + s(8);
+            }
+        }
+        if page == Page::Web && !self.tabs[self.active].media.is_empty() {
+            let n = self.tabs[self.active].media.len();
+            let label = if n == 1 {
+                tr("Unduh media").to_string()
+            } else {
+                trf("Unduh media ({})", &[&n])
+            };
+            let bw = c.text_width(&label, &self.fonts.semi) + s(40);
+            if right_edge - o.left > bw + s(110) {
+                let r = rect(right_edge - bw, o.top + s(4), bw, s(26));
+                let g = self.glow(Hit::Media);
+                c.round2(&inset(&r, -(s(2) as f32 * g) as i32), s(14), ga, gb);
+                c.text("\u{E896}", &rect(r.left + s(8), r.top, s(18), s(26)), &self.fonts.tiny, 0xffffff, CENTER);
+                c.text(&label, &RECT { left: r.left + s(26), top: r.top, right: r.right - s(8), bottom: r.bottom }, &self.fonts.semi, 0xffffff, LEFT);
+                self.hits.push((r, Hit::Media));
                 self.offer_w += bw + s(8);
             }
         }
@@ -2060,6 +2079,35 @@ impl App {
                     v.push(item("\u{E713}", "Pengaturan pemblokir iklan", "", Some(Ev::Section(3))));
                     self.open_menu(v, 300, 9, Some(Hit::Shield));
                 }
+                Modal::MediaMenu => {
+                    let media = self.tabs[self.active].media.clone();
+                    let title = self.tabs[self.active].title.clone();
+                    let mut v = vec![item("\u{E896}", "Media terdeteksi di halaman ini", "", None), sep()];
+                    for (idx, m) in media.iter().enumerate() {
+                        let is_vid = matches!(m.kind, "MP4" | "WEBM" | "MKV" | "MOV" | "OGV");
+                        let fname = crate::idm::media_filename(m, &title);
+                        let short: String = fname.chars().take(28).collect();
+                        let label = if m.size > 0 {
+                            format!("[{}]  {}  ·  {}", m.kind, short, dl::size(m.size as f64))
+                        } else {
+                            format!("[{}]  {}", m.kind, short)
+                        };
+                        v.push(Item {
+                            look: Look::Row,
+                            glyph: if is_vid { "\u{E714}" } else { "\u{E8D6}" },
+                            text: label,
+                            key: "Turbo",
+                            on: false,
+                            ev: Some(Ev::MediaGrab(idx)),
+                        });
+                    }
+                    if media.len() == 1 {
+                        v.push(item("\u{E8C8}", "Salin tautan media", "", Some(Ev::MediaCopy(0))));
+                    }
+                    v.push(sep());
+                    v.push(item("\u{E72C}", "Pindai ulang media", "", Some(Ev::MediaRescan)));
+                    self.open_menu(v, 360, 11, Some(Hit::Media));
+                }
                 Modal::Palette => self.open_palette(),
                 Modal::ExtMenu => {
                     let mut v: Vec<Item> = self.ext_items().into_iter().map(|(id, name, on)| Item { look: Look::Row, glyph: "\u{EA86}", text: name, key: if on { "" } else { "Off" }, on: false, ev: Some(Ev::Ext(ExtEv::Open(id))) }).collect();
@@ -2543,7 +2591,7 @@ impl App {
                 let url = win_text(ed);
                 self.close_pop();
                 if !url.trim().is_empty() {
-                    self.dl_add_url(url, String::new(), String::new());
+                    self.dl_add_url(url, String::new(), String::new(), None);
                 }
             } else {
                 self.close_pop();

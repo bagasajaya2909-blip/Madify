@@ -436,3 +436,10 @@ Turbo: Mati|Turbo: Off|Turbo: Desactivado|极速: 关闭
 Turbo · {} koneksi|Turbo · {} streams|Turbo · {} conexiones|极速 · {} 线程
 Memeriksa server…|Checking server…|Comprobando servidor…|正在检测服务器…
 Alamat unduhan harus diawali http:// atau https://|Download URL must start with http:// or https://|La URL de descarga debe empezar por http:// o https://|下载链接必须以 http:// 或 https:// 开头
+# Madify 1.6.0
+Unduh media (Turbo)|Download media (Turbo)|Descargar multimedia (Turbo)|下载媒体 (极速)
+Unduh media|Download media|Descargar multimedia|下载媒体
+Unduh media ({})|Download media ({})|Descargar multimedia ({})|下载媒体 ({})
+Media terdeteksi di halaman ini|Media detected on this page|Multimedia detectada en esta página|此页面检测到媒体
+Pindai ulang media|Rescan media|Volver a buscar multimedia|重新扫描媒体
+Salin tautan media|Copy media link|Copiar enlace multimedia|复制媒体链接

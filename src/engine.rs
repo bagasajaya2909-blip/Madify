@@ -678,12 +678,88 @@ impl View {
                         t,
                     );
                 }
+                if let Ok(w2) = web.cast::<ICoreWebView2_2>() {
+                    let _ = w2.add_WebResourceResponseReceived(
+                        &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            let Ok(req) = args.Request() else { return Ok(()) };
+                            let uri = read(|p| req.Uri(p));
+                            if !uri.starts_with("http://") && !uri.starts_with("https://") {
+                                return Ok(());
+                            }
+                            let Ok(resp) = args.Response() else { return Ok(()) };
+                            let mut code = 0i32;
+                            if resp.StatusCode(&mut code).is_err() || (code != 200 && code != 206) {
+                                return Ok(());
+                            }
+                            let Ok(hdrs) = resp.Headers() else { return Ok(()) };
+                            let ct = read(|p| hdrs.GetHeader(windows::core::w!("Content-Type"), p));
+                            let cr = read(|p| hdrs.GetHeader(windows::core::w!("Content-Range"), p));
+                            let cl = read(|p| hdrs.GetHeader(windows::core::w!("Content-Length"), p));
+                            if let Some(item) = crate::idm::classify_media(&uri, &ct, &cr, &cl) {
+                                post(Ev::MediaFound(id, item));
+                            }
+                            Ok(())
+                        })),
+                        t,
+                    );
+                }
                 if let (Ok(w11), Ok(env9)) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
                     let web_cm = web.clone();
                     let _ = w11.add_ContextMenuRequested(
                         &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                             let Some(args) = args else { return Ok(()) };
                             let Ok(target) = args.ContextMenuTarget() else { return Ok(()) };
+                            let Ok(items) = args.MenuItems() else { return Ok(()) };
+                            let mut count = 0u32;
+                            let _ = items.Count(&mut count);
+                            // 1. Klik kanan video/audio langsung -> Unduh media (Turbo)
+                            let mut tkind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+                            let _ = target.Kind(&mut tkind);
+                            if (tkind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO
+                                || tkind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO)
+                                && flag(|p| target.HasSourceUri(p))
+                            {
+                                let src = read(|p| target.SourceUri(p));
+                                if src.starts_with("http://") || src.starts_with("https://") {
+                                    if let Ok(mi) = env9.CreateContextMenuItem(
+                                        &HSTRING::from(tr("Unduh media (Turbo)")),
+                                        None,
+                                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                                    ) {
+                                        let u = src.clone();
+                                        let w_ref = web_cm.clone();
+                                        let mut tok = 0i64;
+                                        let _ = mi.add_CustomItemSelected(
+                                            &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                                let referer = read(|p| w_ref.Source(p));
+                                                let u2 = u.clone();
+                                                if let Ok(cm) = w_ref.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
+                                                    let u3 = u2.clone();
+                                                    let r3 = referer.clone();
+                                                    let h = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                                                        let cookie = if hr.is_ok() {
+                                                            list.as_ref().map(|l| read_cookie_list(l)).unwrap_or_default()
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                        post(Ev::DlAddUrl(u3.clone(), cookie, r3.clone(), None));
+                                                        Ok(())
+                                                    }));
+                                                    if cm.GetCookies(&HSTRING::from(&u2), &h).is_err() {
+                                                        post(Ev::DlAddUrl(u2, String::new(), referer, None));
+                                                    }
+                                                } else {
+                                                    post(Ev::DlAddUrl(u2, String::new(), referer, None));
+                                                }
+                                                Ok(())
+                                            })),
+                                            &mut tok,
+                                        );
+                                        let _ = items.InsertValueAtIndex(0, &mi);
+                                    }
+                                }
+                            }
                             if !flag(|p| target.HasLinkUri(p)) {
                                 return Ok(());
                             }
@@ -691,9 +767,6 @@ impl View {
                             if !uri.starts_with("http://") && !uri.starts_with("https://") {
                                 return Ok(());
                             }
-                            let Ok(items) = args.MenuItems() else { return Ok(()) };
-                            let mut count = 0u32;
-                            let _ = items.Count(&mut count);
                             let mut pos = count.min(1);
                             for (label, kind) in [("Buka di Split View", 0u8), ("Buka di Tab Bara", 1u8), ("Unduh cepat (Turbo)", 2u8)] {
                                 let Ok(mi) = env9.CreateContextMenuItem(
@@ -721,14 +794,14 @@ impl View {
                                                         } else {
                                                             String::new()
                                                         };
-                                                        post(Ev::DlAddUrl(u3.clone(), cookie, r3.clone()));
+                                                        post(Ev::DlAddUrl(u3.clone(), cookie, r3.clone(), None));
                                                         Ok(())
                                                     }));
                                                     if cm.GetCookies(&HSTRING::from(&u2), &h).is_err() {
-                                                        post(Ev::DlAddUrl(u2, String::new(), referer));
+                                                        post(Ev::DlAddUrl(u2, String::new(), referer, None));
                                                     }
                                                 } else {
-                                                    post(Ev::DlAddUrl(u2, String::new(), referer));
+                                                    post(Ev::DlAddUrl(u2, String::new(), referer, None));
                                                 }
                                             }
                                         }
@@ -1197,6 +1270,51 @@ impl View {
     pub fn devtools(&self) {
         let _ = unsafe { self.web.OpenDevToolsWindow() };
     }
+    /// Pindai elemen `<video>` / `<audio>` langsung di DOM (satu kali, tanpa timer latar).
+    pub fn scan_media(&self, id: u64) {
+        let ask = serde_json::json!({ "expression": MEDIA_SCAN_JS, "returnByValue": true });
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, r| {
+            let v: serde_json::Value = serde_json::from_str(&r).unwrap_or_default();
+            if let Some(arr) = v["result"]["value"].as_array() {
+                for item in arr {
+                    if let Some(u) = item.as_str() {
+                        if let Some(m) = crate::idm::classify_media(u, "", "", "") {
+                            post(Ev::MediaFound(id, m));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
+    }
+
+    /// Ambil cookie halaman untuk tautan media lalu mulai Unduhan Turbo dengan referer asli.
+    pub fn download_with_cookies(&self, url: String, suggested: Option<String>) {
+        let referer = self.source();
+        unsafe {
+            if let Ok(cm) = self.web.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
+                let u2 = url.clone();
+                let r2 = referer.clone();
+                let s2 = suggested.clone();
+                let h = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                    let cookie = if hr.is_ok() {
+                        list.as_ref().map(|l| read_cookie_list(l)).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    post(Ev::DlAddUrl(u2.clone(), cookie, r2.clone(), s2.clone()));
+                    Ok(())
+                }));
+                if cm.GetCookies(&HSTRING::from(&url), &h).is_err() {
+                    post(Ev::DlAddUrl(url, String::new(), referer, suggested));
+                }
+            } else {
+                post(Ev::DlAddUrl(url, String::new(), referer, suggested));
+            }
+        }
+    }
+
     /// Simpan tangkapan layar viewport halaman aktif sebagai berkas PNG.
     pub fn capture_png(&self, path: PathBuf) {
         // STGM_CREATE (0x1000) | STGM_WRITE (0x1) | STGM_SHARE_DENY_NONE (0x40)
@@ -1256,6 +1374,8 @@ document.documentElement.style.overflow='hidden';document.body.appendChild(wrap)
 wrap.tabIndex=-1;wrap.focus();
 wrap.addEventListener('keydown',e=>{if(e.key==='Escape'){wrap.remove();document.documentElement.style.overflow='';}});
 return 'on';}catch(e){return String(e);}})()"#;
+
+const MEDIA_SCAN_JS: &str = r#"(()=>{try{const out=new Set();const add=u=>{if(u&&/^https?:\/\//i.test(u))out.add(u);};const walk=d=>{for(const v of d.querySelectorAll('video,audio')){add(v.currentSrc);add(v.src);for(const s of v.querySelectorAll('source'))add(s.src);}for(const f of d.querySelectorAll('iframe')){try{if(f.contentDocument)walk(f.contentDocument);}catch{}}};walk(document);return [...out].slice(0,12);}catch{return [];}})()"#;
 
 const PIP_JS: &str = r#"(async()=>{const all=[];const walk=d=>{all.push(...d.querySelectorAll('video'));
 for(const f of d.querySelectorAll('iframe')){try{if(f.contentDocument)walk(f.contentDocument)}catch{}}};walk(document);

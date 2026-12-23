@@ -76,6 +76,108 @@ struct Sidecar {
     segments: Vec<Seg>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaItem {
+    pub url: String,
+    pub kind: &'static str,
+    pub label: String,
+    pub size: u64,
+}
+
+/// Deteksi apakah URL/respons HTTP merupakan berkas video/audio langsung (non-DRM, bukan potongan HLS/DASH).
+pub fn classify_media(url: &str, content_type: &str, content_range: &str, content_len: &str) -> Option<MediaItem> {
+    let u = url.trim();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        return None;
+    }
+    let ul = u.to_ascii_lowercase();
+    let path_only = ul.split(['?', '#']).next().unwrap_or(&ul);
+    // Lewati aliran terpecah/DRM/chunk HLS & DASH yang tidak bisa langsung diputar utuh.
+    if ul.contains("googlevideo.com/videoplayback")
+        || path_only.ends_with(".m3u8")
+        || path_only.ends_with(".mpd")
+        || path_only.ends_with(".ts")
+        || path_only.ends_with(".m4s")
+        || path_only.ends_with(".cmfv")
+        || path_only.ends_with(".cmfa")
+        || path_only.ends_with("/init.mp4")
+    {
+        return None;
+    }
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("mp2t") {
+        return None;
+    }
+    let from_ct = match ct.as_str() {
+        "video/mp4" | "video/x-m4v" => Some("MP4"),
+        "video/webm" => Some("WEBM"),
+        "video/x-matroska" | "video/mkv" => Some("MKV"),
+        "video/quicktime" => Some("MOV"),
+        "video/ogg" => Some("OGV"),
+        "audio/mpeg" | "audio/mp3" => Some("MP3"),
+        "audio/mp4" | "audio/x-m4a" | "audio/aac" => Some("M4A"),
+        "audio/webm" => Some("WEBA"),
+        "audio/ogg" => Some("OGG"),
+        "audio/wav" | "audio/x-wav" => Some("WAV"),
+        "audio/flac" => Some("FLAC"),
+        _ => None,
+    };
+    let from_ext = if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+        if path_only.ends_with(".mp4") || path_only.ends_with(".m4v") {
+            Some("MP4")
+        } else if path_only.ends_with(".webm") {
+            Some("WEBM")
+        } else if path_only.ends_with(".mkv") {
+            Some("MKV")
+        } else if path_only.ends_with(".mov") {
+            Some("MOV")
+        } else if path_only.ends_with(".mp3") {
+            Some("MP3")
+        } else if path_only.ends_with(".m4a") {
+            Some("M4A")
+        } else if path_only.ends_with(".ogg") {
+            Some("OGG")
+        } else if path_only.ends_with(".wav") {
+            Some("WAV")
+        } else if path_only.ends_with(".flac") {
+            Some("FLAC")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let kind = from_ct.or(from_ext)?;
+    let size = parse_content_range(content_range)
+        .or_else(|| content_len.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    // Lewati efek suara/ikon kecil di bawah 40 KB.
+    if size > 0 && size < 40_000 {
+        return None;
+    }
+    let mut label = filename_from_url(u);
+    let ext_dot = format!(".{}", kind.to_ascii_lowercase());
+    if label == "download.bin" {
+        label = format!("media{ext_dot}");
+    } else if !label.contains('.') {
+        label.push_str(&ext_dot);
+    }
+    Some(MediaItem { url: u.to_string(), kind, label, size })
+}
+
+/// Pilih nama berkas yang rapi dari judul tab bila nama di URL terlalu umum (`media.mp4`, `video.mp4`, dll.).
+pub fn media_filename(item: &MediaItem, tab_title: &str) -> String {
+    let stem = Path::new(&item.label).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let generic = stem.is_empty() || matches!(stem.as_str(), "media" | "video" | "audio" | "stream" | "file" | "index" | "play" | "watch");
+    if generic {
+        let clean = sanitize_filename(tab_title);
+        if !clean.is_empty() {
+            return format!("{clean}.{}", item.kind.to_ascii_lowercase());
+        }
+    }
+    item.label.clone()
+}
+
 pub struct ProbeResult {
     pub final_url: String,
     pub total: u64,
@@ -991,5 +1093,31 @@ mod tests {
         assert_eq!(part_path(sample), Path::new("C:\\Downloads\\file.rar.part"));
         assert_eq!(sidecar_path(sample), Path::new("C:\\Downloads\\file.rar.part.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deteksi_media_langsung() {
+        let m = classify_media(
+            "https://cdn.example.com/stream/ep01?tok=abc",
+            "video/mp4",
+            "bytes 0-1048575/125829120",
+            "1048576",
+        )
+        .unwrap();
+        assert_eq!(m.kind, "MP4");
+        assert_eq!(m.size, 125_829_120);
+        assert_eq!(m.label, "ep01.mp4");
+        // Audio MP3 dari URL langsung tanpa header (hasil pindai DOM)
+        let a = classify_media("https://cdn.example.com/lagu%20santai.mp3", "", "", "").unwrap();
+        assert_eq!(a.kind, "MP3");
+        assert_eq!(a.label, "lagu santai.mp3");
+        // Lewati potongan kecil, HLS/DASH, blob, dan chunk YouTube
+        assert!(classify_media("https://cdn.example.com/click.mp3", "audio/mpeg", "", "8000").is_none());
+        assert!(classify_media("https://cdn.example.com/live.m3u8", "application/vnd.apple.mpegurl", "", "0").is_none());
+        assert!(classify_media("https://rr1---sn.googlevideo.com/videoplayback?id=1", "video/mp4", "", "5000000").is_none());
+        assert!(classify_media("blob:https://example.com/1234", "video/mp4", "", "5000000").is_none());
+        // Nama file rapi dari judul tab bila nama URL terlalu umum
+        let g = classify_media("https://cdn.example.com/video", "video/mp4", "", "5000000").unwrap();
+        assert_eq!(media_filename(&g, "Anime Ep 1: Petualangan"), "Anime Ep 1 Petualangan.mp4");
     }
 }
