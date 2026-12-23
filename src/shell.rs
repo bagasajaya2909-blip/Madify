@@ -2,7 +2,10 @@
 use crate::store::Bookmark;
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -59,6 +62,48 @@ pub fn ask_default() -> windows::core::Result<()> {
     register(&std::env::current_exe()?)?;
     unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Madify"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     Ok(())
+}
+
+/// Folder Unduhan bawaan pengguna Windows (fallback ke `%USERPROFILE%\Downloads`).
+pub fn downloads_dir() -> PathBuf {
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_else(|| ".".into())).join("Downloads")
+}
+
+/// Salin teks UTF-16 ke papan klip Windows.
+pub fn copy_text(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else { return false };
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        let _ = GlobalUnlock(hmem);
+        if OpenClipboard(Some(hwnd)).is_err() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
+        let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
+        }
+        ok
+    }
 }
 
 /// Berkas bookmark dari browser Chromium di komputer ini: nama browser dan profilnya.

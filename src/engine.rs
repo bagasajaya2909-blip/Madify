@@ -2,18 +2,20 @@
 //! Callback di sini tidak pernah menyentuh state aplikasi langsung; semuanya lewat `post`.
 use crate::app::{key_to_cmd, post, Ev, ExtEv};
 use crate::gfx::Image;
+use crate::lang::tr;
 use crate::store::{host_of, is_allowed, is_blocked, BLOCKED};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use windows::Win32::System::Com::IStream;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, E_POINTER, HWND, RECT};
+use windows::Win32::System::Com::{IStream, STGC_DEFAULT};
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
@@ -23,6 +25,16 @@ thread_local! {
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+    /// Peta PID proses renderer -> daftar host yang terbuka di proses tersebut (untuk rincian RAM per situs).
+    static PROC_HOSTS: RefCell<HashMap<u32, Vec<String>>> = RefCell::new(HashMap::new());
+}
+
+/// Satu baris laporan memori: label tampil, ukuran memori privat (byte), dan host terkait (bila renderer).
+#[derive(Clone)]
+pub struct MemRow {
+    pub name: String,
+    pub bytes: u64,
+    pub hosts: Vec<String>,
 }
 
 pub fn set_allowlist(hosts: &[String]) {
@@ -55,6 +67,64 @@ pub(crate) fn should_trim_renderer(frame_hosts: &[String], protected_hosts: &[St
     !frame_hosts.iter().any(|h| protected_hosts.iter().any(|p| p == h))
 }
 
+/// Perbarui peta PID -> host renderer secara asinkron untuk halaman `madify://memory`.
+pub fn refresh_process_hosts(env: &Env) {
+    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+        return;
+    };
+    let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, list| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list else {
+            return Ok(());
+        };
+        let mut map = HashMap::new();
+        unsafe {
+            let mut n = 0u32;
+            if list.Count(&mut n).is_err() {
+                return Ok(());
+            }
+            for i in 0..n {
+                let Ok(ext) = list.GetValueAtIndex(i) else { continue };
+                let Ok(info) = ext.ProcessInfo() else { continue };
+                let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
+                    continue;
+                }
+                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || pid <= 0 {
+                    continue;
+                }
+                let mut hosts = Vec::new();
+                if let Ok(frames) = ext.AssociatedFrameInfos() {
+                    if let Ok(iter) = frames.GetIterator() {
+                        let mut has = BOOL(0);
+                        while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                            if let Ok(frame) = iter.GetCurrent() {
+                                let src = read(|p| frame.Source(p));
+                                let h = host_of(&src).to_ascii_lowercase();
+                                if !h.is_empty() && !src.starts_with("chrome-extension://") && !hosts.contains(&h) {
+                                    hosts.push(h);
+                                }
+                            }
+                            let mut moved = BOOL(0);
+                            if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !hosts.is_empty() {
+                    map.insert(pid as u32, hosts);
+                }
+            }
+        }
+        PROC_HOSTS.with(|p| *p.borrow_mut() = map);
+        Ok(())
+    }));
+    let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
+}
+
 /// Pangkas working set proses renderer WebView2 yang sedang menganggur tanpa melepas atau memuat ulang tab.
 /// Proses yang memuat frame milik `protected_hosts` atau ekstensi (`chrome-extension://`) tidak disentuh.
 pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
@@ -68,6 +138,7 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
         let Some(list) = list else {
             return Ok(());
         };
+        let mut map = HashMap::new();
         unsafe {
             let mut n = 0u32;
             if list.Count(&mut n).is_err() {
@@ -96,7 +167,7 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
                                     break;
                                 }
                                 let h = host_of(&src).to_ascii_lowercase();
-                                if !h.is_empty() {
+                                if !h.is_empty() && !hosts.contains(&h) {
                                     hosts.push(h);
                                 }
                             }
@@ -107,11 +178,15 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
                         }
                     }
                 }
+                if !has_ext && !hosts.is_empty() {
+                    map.insert(pid as u32, hosts.clone());
+                }
                 if !has_ext && should_trim_renderer(&hosts, &protected_hosts) {
                     trim_pid(pid as u32);
                 }
             }
         }
+        PROC_HOSTS.with(|p| *p.borrow_mut() = map);
         Ok(())
     }));
     let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
@@ -543,6 +618,46 @@ impl View {
                     let _ = find.add_ActiveMatchIndexChanged(
                         &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |_, _| {
                             report(&f2);
+                            Ok(())
+                        })),
+                        t,
+                    );
+                }
+                if let (Ok(w11), Ok(env9)) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
+                    let _ = w11.add_ContextMenuRequested(
+                        &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            let Ok(target) = args.ContextMenuTarget() else { return Ok(()) };
+                            if !flag(|p| target.HasLinkUri(p)) {
+                                return Ok(());
+                            }
+                            let uri = read(|p| target.LinkUri(p));
+                            if !uri.starts_with("http://") && !uri.starts_with("https://") {
+                                return Ok(());
+                            }
+                            let Ok(items) = args.MenuItems() else { return Ok(()) };
+                            let mut count = 0u32;
+                            let _ = items.Count(&mut count);
+                            let mut pos = count.min(1);
+                            for (label, burn) in [("Buka di Split View", false), ("Buka di Tab Bara", true)] {
+                                let Ok(mi) = env9.CreateContextMenuItem(
+                                    &HSTRING::from(tr(label)),
+                                    None,
+                                    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                                ) else { continue };
+                                let u = uri.clone();
+                                let mut tok = 0i64;
+                                let _ = mi.add_CustomItemSelected(
+                                    &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                        post(if burn { Ev::OpenBurnUrl(u.clone()) } else { Ev::OpenSplitUrl(u.clone()) });
+                                        Ok(())
+                                    })),
+                                    &mut tok,
+                                );
+                                if items.InsertValueAtIndex(pos, &mi).is_ok() {
+                                    pos += 1;
+                                }
+                            }
                             Ok(())
                         })),
                         t,
@@ -986,12 +1101,40 @@ impl View {
         let _ = unsafe { self.ctl.ZoomFactor(&mut z) };
         z
     }
-    pub fn zoom(&self, step: f64) {
+    pub fn set_zoom(&self, z: f64) -> f64 {
+        let z = ((z.clamp(0.3, 4.0)) * 100.0).round() / 100.0;
+        let _ = unsafe { self.ctl.SetZoomFactor(z) };
+        z
+    }
+    pub fn zoom(&self, step: f64) -> f64 {
+        let now = self.zoom_now();
+        let next = if step == 0.0 { 1.0 } else { now + step };
+        self.set_zoom(next)
+    }
+    /// Buka jendela DevTools bawaan WebView2 untuk halaman aktif (`F12` / `Ctrl+Shift+I`).
+    pub fn devtools(&self) {
+        let _ = unsafe { self.web.OpenDevToolsWindow() };
+    }
+    /// Simpan tangkapan layar viewport halaman aktif sebagai berkas PNG.
+    pub fn capture_png(&self, path: PathBuf) {
+        // STGM_CREATE (0x1000) | STGM_WRITE (0x1) | STGM_SHARE_DENY_NONE (0x40)
+        const MODE: u32 = 0x0000_1000 | 0x0000_0001 | 0x0000_0040;
         unsafe {
-            let mut z = 1.0;
-            let _ = self.ctl.ZoomFactor(&mut z);
-            let z = if step == 0.0 { 1.0 } else { (z + step).clamp(0.3, 4.0) };
-            let _ = self.ctl.SetZoomFactor(z);
+            let Ok(stream) = SHCreateStreamOnFileEx(&HSTRING::from(path.as_os_str()), MODE, 0, true, None) else {
+                post(Ev::ShotSaved(path, false));
+                return;
+            };
+            let p_done = path.clone();
+            let s_done = stream.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+                let _ = s_done.Commit(STGC_DEFAULT);
+                drop(s_done);
+                post(Ev::ShotSaved(p_done.clone(), hr.is_ok()));
+                Ok(())
+            }));
+            if self.web.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler).is_err() {
+                post(Ev::ShotSaved(path, false));
+            }
         }
     }
 }
@@ -1198,9 +1341,22 @@ fn private_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+pub(crate) fn format_renderer_hosts(hosts: &[String]) -> String {
+    match hosts.len() {
+        0 => "Mesin web: halaman".to_string(),
+        1 => hosts[0].clone(),
+        2 => format!("{}, {}", hosts[0], hosts[1]),
+        n => format!("{}, {} (+{})", hosts[0], hosts[1], n - 2),
+    }
+}
+
 /// Nama proses dan memori privatnya (angka yang sama dengan kolom Memory di Task Manager).
-pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
-    let mut out = vec![("Aplikasi Madify (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
+pub fn memory_report(env: Option<&Env>) -> Vec<MemRow> {
+    let mut out = vec![MemRow {
+        name: "Aplikasi Madify (Rust)".to_string(),
+        bytes: private_bytes(std::process::id()).unwrap_or(0),
+        hosts: Vec::new(),
+    }];
     let Some(list) = env
         .and_then(|e| e.cast::<ICoreWebView2Environment8>().ok())
         .and_then(|e| unsafe { e.GetProcessInfos().ok() })
@@ -1214,24 +1370,28 @@ pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
         let (mut pid, mut kind) = (0, COREWEBVIEW2_PROCESS_KIND::default());
         let _ = unsafe { p.ProcessId(&mut pid) };
         let _ = unsafe { p.Kind(&mut kind) };
-        let name = match kind {
-            COREWEBVIEW2_PROCESS_KIND_BROWSER => "Mesin web: induk",
-            COREWEBVIEW2_PROCESS_KIND_RENDERER => "Mesin web: halaman",
-            COREWEBVIEW2_PROCESS_KIND_GPU => "Mesin web: grafis (GPU)",
-            COREWEBVIEW2_PROCESS_KIND_UTILITY => "Mesin web: jaringan/audio/penyimpanan",
-            _ => "Mesin web: lainnya",
+        let (name, hosts) = match kind {
+            COREWEBVIEW2_PROCESS_KIND_BROWSER => ("Mesin web: induk".to_string(), Vec::new()),
+            COREWEBVIEW2_PROCESS_KIND_RENDERER => {
+                let hs = PROC_HOSTS.with(|m| m.borrow().get(&(pid as u32)).cloned().unwrap_or_default());
+                let label = format_renderer_hosts(&hs);
+                (label, hs)
+            }
+            COREWEBVIEW2_PROCESS_KIND_GPU => ("Mesin web: grafis (GPU)".to_string(), Vec::new()),
+            COREWEBVIEW2_PROCESS_KIND_UTILITY => ("Mesin web: jaringan/audio/penyimpanan".to_string(), Vec::new()),
+            _ => ("Mesin web: lainnya".to_string(), Vec::new()),
         };
         if let Some(b) = private_bytes(pid as u32) {
-            out.push((name.to_string(), b));
+            out.push(MemRow { name, bytes: b, hosts });
         }
     }
-    out[1..].sort_by_key(|x| std::cmp::Reverse(x.1));
+    out[1..].sort_by_key(|x| std::cmp::Reverse(x.bytes));
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_trim_renderer;
+    use super::{format_renderer_hosts, should_trim_renderer};
 
     #[test]
     fn pangkas_hanya_renderer_menganggur() {
@@ -1243,5 +1403,8 @@ mod tests {
         assert!(should_trim_renderer(&["aistudio.google.com".into()], &protected));
         // Renderer cadangan tanpa frame aman dipangkas.
         assert!(should_trim_renderer(&[], &protected));
+        assert_eq!(format_renderer_hosts(&[]), "Mesin web: halaman");
+        assert_eq!(format_renderer_hosts(&["youtube.com".into()]), "youtube.com");
+        assert_eq!(format_renderer_hosts(&["a.com".into(), "b.com".into(), "c.com".into()]), "a.com, b.com (+1)");
     }
 }

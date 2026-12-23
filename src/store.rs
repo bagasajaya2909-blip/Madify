@@ -187,9 +187,142 @@ fn encode_query(s: &str) -> String {
     out
 }
 
+/// Pintasan mesin pencari cepat di kotak alamat (`!yt`, `!g`, `!ddg`, `!gh`, `!wiki`, `!id`, `!maps`, `!tr`).
+pub fn bang_resolve(input: &str) -> Option<(&'static str, String)> {
+    let text = input.trim();
+    let rest = text.strip_prefix('!')?;
+    let (cmd, q) = rest.split_once(char::is_whitespace)?;
+    let q = q.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let enc = encode_query(q);
+    let (label, url) = match cmd.to_ascii_lowercase().as_str() {
+        "yt" | "youtube" => ("YouTube", format!("https://www.youtube.com/results?search_query={enc}")),
+        "g" | "google" => ("Google", format!("https://www.google.com/search?q={enc}")),
+        "ddg" => ("DuckDuckGo", format!("https://duckduckgo.com/?q={enc}")),
+        "gh" | "github" => ("GitHub", format!("https://github.com/search?q={enc}")),
+        "wiki" | "w" => ("Wikipedia", format!("https://en.wikipedia.org/wiki/Special:Search?search={enc}")),
+        "id" | "wid" => ("Wikipedia ID", format!("https://id.wikipedia.org/wiki/Special:Search?search={enc}")),
+        "maps" | "map" => ("Google Maps", format!("https://www.google.com/maps/search/{enc}")),
+        "tr" | "translate" => ("Google Translate", format!("https://translate.google.com/?sl=auto&tl=id&text={enc}&op=translate")),
+        _ => return None,
+    };
+    Some((label, url))
+}
+
+/// Evaluasi ekspresi matematika sederhana di kotak alamat (mis. `125000*12`, `(45+55)/4`, `2^10`).
+pub fn eval_math(input: &str) -> Option<String> {
+    let s = input.trim();
+    let s = s.strip_prefix('=').unwrap_or(s).trim();
+    if s.is_empty() || s.len() > 120 {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum Tok { Num(f64), Op(u8), LParen, RParen }
+    let mut toks = Vec::new();
+    let mut has_op = false;
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' => i += 1,
+            b'(' => { toks.push(Tok::LParen); i += 1; }
+            b')' => { toks.push(Tok::RParen); i += 1; }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                has_op = true;
+                toks.push(Tok::Op(b[i]));
+                i += 1;
+            }
+            b'0'..=b'9' | b'.' => {
+                let start = i;
+                let mut dots = 0;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                    if b[i] == b'.' { dots += 1; }
+                    i += 1;
+                }
+                if dots > 1 { return None; }
+                let n: f64 = s[start..i].parse().ok()?;
+                toks.push(Tok::Num(n));
+            }
+            _ => return None,
+        }
+    }
+    if !has_op || toks.is_empty() {
+        return None;
+    }
+    struct P<'a> { t: &'a [Tok], pos: usize }
+    impl<'a> P<'a> {
+        fn peek(&self) -> Option<Tok> { self.t.get(self.pos).copied() }
+        fn expr(&mut self) -> Option<f64> {
+            let mut v = self.term()?;
+            while let Some(Tok::Op(op @ (b'+' | b'-'))) = self.peek() {
+                self.pos += 1;
+                let r = self.term()?;
+                v = if op == b'+' { v + r } else { v - r };
+            }
+            Some(v)
+        }
+        fn term(&mut self) -> Option<f64> {
+            let mut v = self.power()?;
+            while let Some(Tok::Op(op @ (b'*' | b'/' | b'%'))) = self.peek() {
+                self.pos += 1;
+                let r = self.power()?;
+                if (op == b'/' || op == b'%') && r == 0.0 { return None; }
+                v = match op { b'*' => v * r, b'/' => v / r, _ => v % r };
+            }
+            Some(v)
+        }
+        fn power(&mut self) -> Option<f64> {
+            let base = self.unary()?;
+            if let Some(Tok::Op(b'^')) = self.peek() {
+                self.pos += 1;
+                let exp = self.power()?;
+                if exp.abs() > 1000.0 { return None; }
+                return Some(base.powf(exp));
+            }
+            Some(base)
+        }
+        fn unary(&mut self) -> Option<f64> {
+            match self.peek()? {
+                Tok::Op(b'+') => { self.pos += 1; self.unary() }
+                Tok::Op(b'-') => { self.pos += 1; Some(-self.unary()?) }
+                _ => self.primary(),
+            }
+        }
+        fn primary(&mut self) -> Option<f64> {
+            match self.peek()? {
+                Tok::Num(n) => { self.pos += 1; Some(n) }
+                Tok::LParen => {
+                    self.pos += 1;
+                    let v = self.expr()?;
+                    matches!(self.peek(), Some(Tok::RParen)).then(|| { self.pos += 1; v })
+                }
+                _ => None,
+            }
+        }
+    }
+    let mut p = P { t: &toks, pos: 0 };
+    let v = p.expr()?;
+    if p.pos != toks.len() || !v.is_finite() {
+        return None;
+    }
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        Some(format!("{}", v.round() as i64))
+    } else {
+        let mut s = format!("{v:.6}");
+        while s.ends_with('0') { s.pop(); }
+        if s.ends_with('.') { s.pop(); }
+        Some(s)
+    }
+}
+
 /// Ubah ketikan pengguna menjadi URL, atau pencarian bila bukan alamat.
 pub fn resolve(input: &str, engine: usize) -> String {
     let text = input.trim();
+    if let Some((_, url)) = bang_resolve(text) {
+        return url;
+    }
     let lower = text.to_ascii_lowercase();
     if ["http://", "https://", "file:///", "madify://", "view-source:", "chrome-extension://"].iter().any(|p| lower.starts_with(p))
         || lower == "about:blank"
@@ -448,5 +581,21 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.discard_min, 0);
         assert!(s.sleep_secs > 0);
+    }
+
+    #[test]
+    fn bang_dan_kalkulator_omnibox() {
+        assert_eq!(bang_resolve("!yt lofi beats"), Some(("YouTube", "https://www.youtube.com/results?search_query=lofi+beats".into())));
+        assert_eq!(bang_resolve("!gh rust webview2"), Some(("GitHub", "https://github.com/search?q=rust+webview2".into())));
+        assert_eq!(bang_resolve("!yt"), None);
+        assert_eq!(bang_resolve("!unknown test"), None);
+        assert_eq!(resolve("!yt rust", 0), "https://www.youtube.com/results?search_query=rust");
+        assert_eq!(eval_math("125000*12"), Some("1500000".into()));
+        assert_eq!(eval_math("(45 + 55) / 4"), Some("25".into()));
+        assert_eq!(eval_math("2^10"), Some("1024".into()));
+        assert_eq!(eval_math("= 10 / 4"), Some("2.5".into()));
+        assert_eq!(eval_math("10 / 0"), None);
+        assert_eq!(eval_math("192.168.1.1"), None);
+        assert_eq!(eval_math("42"), None);
     }
 }

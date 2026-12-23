@@ -415,3 +415,13 @@ Tanpa reload, seimbang untuk harian|No reload, balanced for everyday use|Sin rec
 Tanpa reload, tidur & pangkas RAM lebih cepat|No reload, faster sleep & RAM trim|Sin recargas, suspensión y recorte de RAM más rápidos|不刷新标签页，更快休眠并精简内存
 Paling ringan, tab lama dilepas setelah 15 menit|Lightest mode, idle tabs unloaded after 15 min|Modo más ligero, las pestañas inactivas se descargan tras 15 min|最轻量模式，闲置 15 分钟后释放标签页
 Pengaturan kustom|Custom settings|Ajustes personalizados|自定义设置
+# Madify 1.4.0
+Buka di Tab Bara|Open in Ember tab|Abrir en pestaña Brasa|在余烬标签页中打开
+Tangkapan layar|Screenshot|Captura de pantalla|网页截图
+Alat pengembang|Developer Tools|Herramientas de desarrollo|开发者工具
+Tangkapan layar disimpan di {}|Screenshot saved to {}|Captura guardada en {}|截图已保存至 {}
+Gagal menyimpan tangkapan layar.|Failed to save screenshot.|No se pudo guardar la captura.|保存截图失败。
+Salin hasil|Copy result|Copiar resultado|复制结果
+Tidurkan|Sleep|Suspender|休眠
+Proses halaman web|Web page process|Proceso de página web|网页进程
+Perbesar / perkecil|Zoom in / out|Acercar / alejar|放大 / 缩小

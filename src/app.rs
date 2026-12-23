@@ -65,7 +65,7 @@ pub enum Cmd {
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader,
-    PinTab, Find, FindNext, FindPrev, Split, Palette,
+    PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot,
 }
 
 pub enum ExtEv {
@@ -178,6 +178,13 @@ pub enum Ev {
     Pip(u64, bool, bool),
     /// Impor bookmark dari berkas browser lain.
     Import(PathBuf),
+    /// Buka tautan dari menu klik kanan halaman web ke Split View atau Tab Bara.
+    OpenSplitUrl(String),
+    OpenBurnUrl(String),
+    /// Hasil simpan tangkapan layar PNG (path, berhasil).
+    ShotSaved(PathBuf, bool),
+    /// Tidurkan tab latar yang berbagi proses renderer pada baris `madify://memory`.
+    MemSleep(usize),
     Ext(ExtEv),
     ExtMsg,
     /// Cari di halaman & filter riwayat/bookmark.
@@ -233,6 +240,7 @@ enum Hit {
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
+    ZoomReset, MemSleep(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -292,6 +300,8 @@ struct Tab {
     pinned: bool,
     /// Grup warna, 0 = tanpa grup, 1..=6 = warna.
     group: u8,
+    /// Tingkat zoom terakhir pada tab ini (1.0 = 100%).
+    zoom: f64,
 }
 
 impl Tab {
@@ -364,6 +374,7 @@ pub struct App {
     marks: Vec<Bookmark>,
     history: Vec<Visit>,
     allowlist: Vec<String>,
+    zooms: HashMap<String, f64>,
     history_dirty: bool,
     saved_session: String,
     save_warned: bool,
@@ -407,7 +418,7 @@ pub struct App {
     sidebuf: Option<Surface>,
     partbuf: Option<Surface>,
     painting: Option<std::sync::mpsc::Receiver<Painted>>,
-    mem: Vec<(String, u64)>,
+    mem: Vec<engine::MemRow>,
     minute: u16,
     content: RECT,
     menu: HWND,
@@ -525,6 +536,9 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_D => Star,
             VK_H => History,
             VK_J => Downloads,
+            VK_OEM_PLUS | VK_ADD => ZoomIn,
+            VK_OEM_MINUS | VK_SUBTRACT => ZoomOut,
+            VK_0 | VK_NUMPAD0 => ZoomReset,
             VK_TAB | VK_NEXT => NextTab,
             VK_PRIOR => PrevTab,
             _ if (0x31..=0x39).contains(&vk) => TabN((vk - 0x31) as usize),
@@ -538,6 +552,8 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_E => Burn,
             VK_P => Palette,
             VK_S => Split,
+            VK_I => DevTools,
+            VK_X => Screenshot,
             VK_OEM_COMMA => SideTabs,
             VK_TAB => PrevTab,
             _ => return None,
@@ -563,6 +579,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_F5 => Reload,
             VK_F6 => FocusUrl,
             VK_F11 => Fullscreen,
+            VK_F12 => DevTools,
             _ => return None,
         },
         _ => return None,
@@ -579,6 +596,7 @@ impl App {
         engine::ADBLOCK.set(set.adblock);
         let allowlist: Vec<String> = load(&dir, "allowlist.json").unwrap_or_default();
         engine::set_allowlist(&allowlist);
+        let zooms: HashMap<String, f64> = load(&dir, "zoom.json").unwrap_or_default();
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into() })
@@ -590,6 +608,7 @@ impl App {
             hwnd, edit, find_edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
             allowlist,
+            zooms,
             dir,
             history_dirty: false,
             saved_session: String::new(),
@@ -757,7 +776,39 @@ impl App {
     }
     /// Memori seluruh proses, dalam MB.
     fn mem_total(&self) -> u64 {
-        self.mem.iter().map(|m| m.1).sum::<u64>() / 1_048_576
+        self.mem.iter().map(|m| m.bytes).sum::<u64>() / 1_048_576
+    }
+    fn site_zoom(&self, url: &str) -> f64 {
+        let h = host_of(url).to_ascii_lowercase();
+        if h.is_empty() {
+            1.0
+        } else {
+            self.zooms.get(&h).copied().unwrap_or(1.0).clamp(0.3, 4.0)
+        }
+    }
+    fn apply_site_zoom(&mut self, i: usize) {
+        let z = self.site_zoom(&self.tabs[i].url);
+        self.tabs[i].zoom = z;
+        if let Some(v) = &self.tabs[i].view {
+            v.set_zoom(z);
+        }
+    }
+    fn save_zooms(&self) {
+        if !self.private {
+            let _ = save(&self.dir, "zoom.json", &self.zooms);
+        }
+    }
+    pub(super) fn mem_row_can_sleep(&self, i: usize) -> bool {
+        let Some(row) = self.mem.get(i) else { return false };
+        if row.hosts.is_empty() {
+            return false;
+        }
+        self.tabs.iter().any(|t| {
+            t.can_sleep() && {
+                let h = host_of(&t.url).to_ascii_lowercase();
+                !h.is_empty() && row.hosts.iter().any(|rh| rh == &h)
+            }
+        })
     }
     /// Pemakaian memori terhadap batas, 0 sampai 1.
     fn heat(&self) -> f32 {
@@ -886,7 +937,7 @@ impl App {
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
             icon: self.icons.get(host_of(url)).cloned(),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
-            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
+            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0, zoom: 1.0,
         });
         self.tabs.len() - 1
     }
@@ -916,7 +967,12 @@ impl App {
     fn entered_page(&mut self) {
         match self.cur().page {
             Page::Web => self.ensure_view(self.active),
-            Page::Memory => self.mem = engine::memory_report(self.env.as_ref()),
+            Page::Memory => {
+                if let Some(env) = &self.env {
+                    engine::refresh_process_hosts(env);
+                }
+                self.mem = engine::memory_report(self.env.as_ref());
+            }
             Page::History | Page::Bookmarks => self.rebuild_list_rows(),
             _ => {}
         }
@@ -1430,10 +1486,14 @@ impl App {
             }
             Ev::Source(id, url, new_doc) => {
                 if let Some(i) = self.index(id) {
-                    if host_of(&url) != host_of(&self.tabs[i].url) {
+                    let host_changed = host_of(&url) != host_of(&self.tabs[i].url);
+                    if host_changed {
                         self.tabs[i].icon = self.icons.get(host_of(&url)).cloned();
                     }
                     self.tabs[i].url = url;
+                    if host_changed {
+                        self.apply_site_zoom(i);
+                    }
                     if !new_doc {
                         self.visit(i);
                     }
@@ -1831,14 +1891,33 @@ impl App {
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
                 self.typed = true;
-                self.sugg = suggest(&self.edit_text(), &self.marks, &self.history, 7);
+                let q = self.edit_text();
+                self.sugg = suggest(&q, &self.marks, &self.history, 7);
+                if let Some(ans) = store::eval_math(&q) {
+                    self.sugg.insert(0, Bookmark { url: format!("madify-copy:{ans}"), title: format!("= {ans}") });
+                    self.sugg.truncate(7);
+                } else if let Some((label, url)) = store::bang_resolve(&q) {
+                    let term = q.trim().split_once(char::is_whitespace).map_or("", |x| x.1.trim());
+                    self.sugg.insert(0, Bookmark { url, title: format!("{label}: {term}") });
+                    self.sugg.truncate(7);
+                }
                 self.sugg_sel = -1;
                 self.show_suggest();
                 paint = false;
             }
             Ev::UrlEnter => {
                 let t = self.edit_text();
-                if !t.trim().is_empty() && !self.typed_dns(&t) {
+                let picked_copy = (self.sugg_sel >= 0)
+                    .then(|| self.sugg.get(self.sugg_sel as usize))
+                    .flatten()
+                    .and_then(|b| b.url.strip_prefix("madify-copy:"))
+                    .map(str::to_string)
+                    .or_else(|| t.trim().starts_with('=').then(|| store::eval_math(&t)).flatten());
+                if let Some(ans) = picked_copy {
+                    let _ = crate::shell::copy_text(self.hwnd, &ans);
+                    self.set_edit(&ans);
+                    self.hide_suggest();
+                } else if !t.trim().is_empty() && !self.typed_dns(&t) {
                     let u = store::resolve(&t, self.set.engine);
                     self.navigate(&u);
                 }
@@ -1860,7 +1939,8 @@ impl App {
                 if !self.sugg.is_empty() {
                     let n = self.sugg.len() as i32;
                     self.sugg_sel = if self.sugg_sel < 0 && d < 0 { n - 1 } else { (self.sugg_sel + d).rem_euclid(n) };
-                    let u = self.sugg[self.sugg_sel as usize].url.clone();
+                    let raw = &self.sugg[self.sugg_sel as usize].url;
+                    let u = raw.strip_prefix("madify-copy:").unwrap_or(raw).to_string();
                     self.set_edit(&u);
                     let pos = u.encode_utf16().count();
                     unsafe {
@@ -1875,7 +1955,13 @@ impl App {
                 let i = (y / self.s(40)).max(0) as usize;
                 if let Some(b) = self.sugg.get(i) {
                     let u = b.url.clone();
-                    self.navigate(&u);
+                    if let Some(ans) = u.strip_prefix("madify-copy:") {
+                        let _ = crate::shell::copy_text(self.hwnd, ans);
+                        self.set_edit(ans);
+                        self.hide_suggest();
+                    } else {
+                        self.navigate(&u);
+                    }
                 }
             }
             Ev::DlNew(id, op) => {
@@ -1983,6 +2069,47 @@ impl App {
                 }
                 paint = false;
             }
+            Ev::OpenSplitUrl(url) => {
+                let left_id = self.tabs[self.active].id;
+                let idx = self.add_tab(&url, "");
+                let right_id = self.tabs[idx].id;
+                self.split = Some((left_id, right_id, 0.5));
+                self.entered_page();
+            }
+            Ev::OpenBurnUrl(url) => {
+                let idx = self.add_tab(&url, "");
+                self.tabs[idx].burn = Some(self.fuse());
+                self.activate(idx);
+            }
+            Ev::ShotSaved(path, ok) => {
+                if ok {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("screenshot.png");
+                    self.modals.push(Modal::Msg(trf("Tangkapan layar disimpan di {}", &[&name])));
+                } else {
+                    self.modals.push(Modal::Msg(tr("Gagal menyimpan tangkapan layar.").into()));
+                }
+            }
+            Ev::MemSleep(i) => {
+                let hosts = self.mem.get(i).map(|m| m.hosts.clone()).unwrap_or_default();
+                if !hosts.is_empty() {
+                    let mut slept = false;
+                    for t in &mut self.tabs {
+                        if t.can_sleep() {
+                            let h = host_of(&t.url).to_ascii_lowercase();
+                            if hosts.iter().any(|rh| rh == &h) {
+                                if let Some(v) = &mut t.view {
+                                    v.suspend();
+                                    slept = true;
+                                }
+                            }
+                        }
+                    }
+                    if slept {
+                        self.trim_background_renderers(false);
+                        self.trim_due = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+            }
         }
         self.sync();
         self.drive();
@@ -2065,7 +2192,8 @@ impl App {
                 if let Some(v) = &t.view {
                     v.go(&url);
                 }
-                if i == self.active && t.page == Page::Web && unsafe { GetFocus() } != self.edit {
+                self.apply_site_zoom(i);
+                if i == self.active && self.tabs[i].page == Page::Web && unsafe { GetFocus() } != self.edit {
                     self.focus_content();
                 }
             }
@@ -2237,19 +2365,44 @@ impl App {
                 }
             }
             Cmd::Palette => self.modals.push(Modal::Palette),
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
+            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot => {
                 let dark = self.dark;
-                let t = self.cur();
+                let url = self.tabs[self.active].url.clone();
+                let mut new_zoom = None;
+                let t = &self.tabs[self.active];
                 match (t.page, &t.view) {
                     (Page::Web, Some(v)) => match c {
                         Cmd::Pip => v.pip(t.id),
                         Cmd::Reader => v.reader(dark),
                         Cmd::Print => v.print(),
-                        Cmd::ZoomIn => v.zoom(0.1),
-                        Cmd::ZoomOut => v.zoom(-0.1),
-                        _ => v.zoom(0.0),
+                        Cmd::DevTools => v.devtools(),
+                        Cmd::Screenshot => {
+                            let st = unsafe { GetLocalTime() };
+                            let dir = crate::shell::downloads_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let name = format!(
+                                "madify-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+                                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+                            );
+                            v.capture_png(dir.join(name));
+                        }
+                        Cmd::ZoomIn => new_zoom = Some(v.zoom(0.1)),
+                        Cmd::ZoomOut => new_zoom = Some(v.zoom(-0.1)),
+                        _ => new_zoom = Some(v.zoom(0.0)),
                     },
                     _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                }
+                if let Some(z) = new_zoom {
+                    self.tabs[self.active].zoom = z;
+                    let h = host_of(&url).to_ascii_lowercase();
+                    if !h.is_empty() {
+                        if (z - 1.0).abs() < 0.01 {
+                            self.zooms.remove(&h);
+                        } else {
+                            self.zooms.insert(h, z);
+                        }
+                        self.save_zooms();
+                    }
                 }
             }
             Cmd::Private => self.modals.push(Modal::Private),
@@ -2309,6 +2462,11 @@ impl App {
         self.save_all();
         let mut changed = self.burn_out();
         if !self.minimized {
+            if self.tabs[self.active].page == Page::Memory {
+                if let Some(env) = &self.env {
+                    engine::refresh_process_hosts(env);
+                }
+            }
             let before = self.mem_total();
             self.mem = engine::memory_report(self.env.as_ref());
             changed |= before != self.mem_total();
@@ -2710,6 +2868,8 @@ impl App {
             Hit::SplitSwap => self.handle(Ev::SwapSplit),
             Hit::SplitClose => self.handle(Ev::ExitSplit),
             Hit::Palette => self.modals.push(Modal::Palette),
+            Hit::ZoomReset => self.command(Cmd::ZoomReset),
+            Hit::MemSleep(i) => self.handle(Ev::MemSleep(i)),
             Hit::Nav(i) => {
                 self.section = i;
                 self.scroll = 0;
@@ -2843,7 +3003,12 @@ impl App {
                 (v.title.clone(), v.url.clone(), when(v.time), true)
             }
             Page::Bookmarks => (self.marks[real].title.clone(), self.marks[real].url.clone(), String::new(), true),
-            _ => (tr(&self.mem[i].0).to_string(), String::new(), format!("{:.1} MB", self.mem[i].1 as f64 / 1048576.0), false),
+            _ => {
+                let m = &self.mem[i];
+                let title = if m.hosts.is_empty() { tr(&m.name).to_string() } else { m.name.clone() };
+                let sub = if m.hosts.is_empty() { String::new() } else { tr("Proses halaman web").to_string() };
+                (title, sub, format!("{:.1} MB", m.bytes as f64 / 1048576.0), false)
+            }
         }
     }
 
@@ -2952,6 +3117,12 @@ mod tests {
         assert_eq!(map_key(VK_SPACE.0, true, false, false), Some(Cmd::Palette));
         assert_eq!(map_key(VK_P.0, false, true, true), Some(Cmd::PinTab));
         assert_eq!(map_key(VK_P.0, false, false, true), Some(Cmd::Pip));
+        assert_eq!(map_key(VK_F12.0, false, false, false), Some(Cmd::DevTools));
+        assert_eq!(map_key(VK_I.0, true, true, false), Some(Cmd::DevTools));
+        assert_eq!(map_key(VK_X.0, true, true, false), Some(Cmd::Screenshot));
+        assert_eq!(map_key(VK_OEM_PLUS.0, true, false, false), Some(Cmd::ZoomIn));
+        assert_eq!(map_key(VK_OEM_MINUS.0, true, false, false), Some(Cmd::ZoomOut));
+        assert_eq!(map_key(VK_0.0, true, false, false), Some(Cmd::ZoomReset));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));
         assert_eq!(map_key(VK_T.0, false, false, false), None);
         // AltGr (Ctrl+Alt) dipakai untuk mengetik, bukan pintasan.

@@ -605,6 +605,18 @@ impl App {
             self.button(&c, rect(right_edge - s(26), o.top + s(3), s(28), s(28)), "\u{EA18}", Hit::Shield, true, Some(scol));
             right_edge -= s(30);
             self.offer_w += s(30);
+            let z = self.tabs[self.active].zoom;
+            if (z - 1.0).abs() > 0.01 && o.right - o.left > s(220) {
+                let zt = format!("{:.0}%", z * 100.0);
+                let zw = c.text_width(&zt, &self.fonts.small) + s(16);
+                let zr = rect(right_edge - zw, o.top + s(5), zw, s(24));
+                let g = self.glow(Hit::ZoomReset);
+                c.round(&zr, s(12), op(lerp(k.hover, ac, g * 0.25)));
+                c.text(&zt, &zr, &self.fonts.small, if g > 0.0 { k.text } else { ac }, CENTER);
+                self.hits.push((zr, Hit::ZoomReset));
+                right_edge -= zw + s(4);
+                self.offer_w += zw + s(4);
+            }
         }
         if self.split_active().is_some() && o.right - o.left > s(220) {
             self.button(&c, rect(right_edge - s(26), o.top + s(3), s(28), s(28)), "\u{E711}", Hit::SplitClose, true, Some(k.dim));
@@ -1206,7 +1218,7 @@ impl App {
                 c.text(&format!("{total} MB"), &rect(x + s(140), y + s(24), w - s(320), s(40)), &self.fonts.head, k.text, LEFT);
                 let asleep = self.tabs.iter().filter(|t| t.view.as_ref().is_some_and(|v| v.is_suspended())).count();
                 let unloaded = self.tabs.iter().filter(|t| t.page == Page::Web && t.view.is_none()).count();
-                let own = self.mem.first().map_or(0.0, |m| m.1 as f64 / 1048576.0);
+                let own = self.mem.first().map_or(0.0, |m| m.bytes as f64 / 1048576.0);
                 c.text(&trf("Aplikasi Madify {} MB, sisanya mesin web", &[&format!("{own:.1}")]), &rect(x + s(140), y + s(64), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
                 c.text(&trf("{} tab tidur  ·  {} tab belum dimuat", &[&asleep, &unloaded]), &rect(x + s(140), y + s(86), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
                 self.pill(&c, rect(right - s(132), y + s(48), s(132), s(38)), "\u{E950}", "Rincian", Hit::Set(BUTTON, 2), false);
@@ -1282,10 +1294,12 @@ impl App {
                 y += rh + gap;
             }
             5 => {
-                const KEYS: [(&str, &str); 16] = [
+                const KEYS: [(&str, &str); 22] = [
                     ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"), ("Tutup tab", "Ctrl+W"),
                     ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"), ("Kotak alamat", "Ctrl+L"),
                     ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"), ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"),
+                    ("Command Palette", "Ctrl+Shift+P"), ("Split View", "Ctrl+Shift+S"), ("Sematkan tab", "Alt+Shift+P"),
+                    ("Tangkapan layar", "Ctrl+Shift+X"), ("Alat pengembang", "F12"), ("Perbesar / perkecil", "Ctrl+±"),
                     ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Home page", "Alt+Home"),
                     ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
                 ];
@@ -1774,13 +1788,18 @@ impl App {
             let mut end = r.right - s(16);
             let mut l = x + s(18);
             if page == Page::Memory {
-                self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else { "\u{E950}" });
+                self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else if !self.mem[i].hosts.is_empty() { "\u{E774}" } else { "\u{E950}" });
                 l += s(48);
-                let max = self.mem.iter().map(|m| m.1).max().unwrap_or(1).max(1);
-                let full = s(240).min(w / 3);
+                if self.mem_row_can_sleep(i) {
+                    let bw = c.text_width(tr("Tidurkan"), &self.fonts.semi) + s(46);
+                    self.pill(&c, rect(end - bw, cy - s(16), bw, s(32)), "\u{E708}", "Tidurkan", Hit::MemSleep(i), false);
+                    end -= bw + s(10);
+                }
+                let max = self.mem.iter().map(|m| m.bytes).max().unwrap_or(1).max(1);
+                let full = s(200).min(w / 4);
                 let bar = rect(end - s(84) - full, cy - s(4), full, s(8));
                 c.round(&bar, s(4), op(k.hover));
-                let bw = (full as u64 * self.mem[i].1 / max) as i32;
+                let bw = (full as u64 * self.mem[i].bytes / max) as i32;
                 c.round2(&rect(bar.left, bar.top, bw.max(s(8)), s(8)), s(4), ga, gb);
                 c.text(&right, &rect(end - s(78), r.top, s(78), r.bottom - r.top), &self.fonts.semi, k.text, RIGHT);
                 end = bar.left - s(12);
@@ -1839,11 +1858,17 @@ impl App {
             if i as i32 == self.sugg_sel {
                 c.round(&rect(self.s(4), y + self.s(2), r.right - self.s(8), h - self.s(4)), self.s(8), op(k.hover));
             }
-            self.badge(&c, &b.url, &b.title, self.s(12), y + self.s(12), self.s(16), self.icons.get(host_of(&b.url)));
+            let is_copy = b.url.starts_with("madify-copy:");
+            if is_copy {
+                c.text("\u{E8EF}", &rect(self.s(10), y + self.s(10), self.s(20), self.s(20)), &self.fonts.icon, self.ac(), CENTER);
+            } else {
+                self.badge(&c, &b.url, &b.title, self.s(12), y + self.s(12), self.s(16), self.icons.get(host_of(&b.url)));
+            }
             let x = self.s(38);
             let w = r.right - x - self.s(10);
             c.text(&b.title, &rect(x, y + self.s(3), w, self.s(18)), &self.fonts.ui, k.text, LEFT);
-            c.text(&b.url, &rect(x, y + self.s(20), w, self.s(16)), &self.fonts.small, k.dim, LEFT);
+            let sub = if is_copy { tr("Salin hasil") } else { &b.url };
+            c.text(sub, &rect(x, y + self.s(20), w, self.s(16)), &self.fonts.small, k.dim, LEFT);
         }
         buf.copy_to(dc, 0, 0);
     }
@@ -1883,6 +1908,8 @@ impl App {
                         cmd("\u{E7A7}", "Buka lagi tab tertutup", "Ctrl+Shift+T", Cmd::Reopen),
                         cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
+                        cmd("\u{E722}", "Tangkapan layar", "Ctrl+Shift+X", Cmd::Screenshot),
+                        cmd("\u{EC7A}", "Alat pengembang", "F12", Cmd::DevTools),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
                         sep(),
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),

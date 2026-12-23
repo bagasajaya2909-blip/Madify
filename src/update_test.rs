@@ -10,8 +10,8 @@ fn banding_versi() {
 #[test]
 fn sumber_rilis() {
     let (api, trusted) = source().unwrap();
-    assert_eq!(api, "https://api.github.com/repos/madriztra/Madify/releases/latest");
-    assert_eq!(trusted, "https://github.com/madriztra/Madify/releases/download/");
+    assert_eq!(api, "https://api.github.com/repos/bagasajaya2909-blip/Madify/releases/latest");
+    assert_eq!(trusted, "https://github.com/bagasajaya2909-blip/Madify/releases/download/");
 }
 
 /// Server tiruan menggantikan GitHub: sidik cocok diterima, sidik salah dan alamat asing ditolak.
