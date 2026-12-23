@@ -8,9 +8,46 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
+
+/// Batas kecepatan Unduhan Turbo global (byte per detik; 0 = tanpa batas).
+static DL_LIMIT_BPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_speed_limit_kb(kb: u64) {
+    DL_LIMIT_BPS.store(kb.saturating_mul(1024), Ordering::Relaxed);
+}
+
+/// Rem lembut per worker agar total kecepatan Unduhan Turbo mengikuti `DL_LIMIT_BPS` secara langsung.
+fn pace_download(s: &Shared, win_start: &mut Instant, win_bytes: &mut u64, added: u64) {
+    let limit = DL_LIMIT_BPS.load(Ordering::Relaxed);
+    if limit == 0 {
+        *win_bytes = 0;
+        *win_start = Instant::now();
+        return;
+    }
+    *win_bytes = win_bytes.saturating_add(added);
+    let active = s.active.load(Ordering::Relaxed).max(1) as u64;
+    let per_worker = (limit / active).max(16 * 1024);
+    let want_ms = (*win_bytes * 1000) / per_worker;
+    let elapsed_ms = win_start.elapsed().as_millis() as u64;
+    if want_ms > elapsed_ms + 8 {
+        let mut rem = (want_ms - elapsed_ms).min(1000);
+        while rem > 0 {
+            if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) || DL_LIMIT_BPS.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            let step = rem.min(40);
+            std::thread::sleep(Duration::from_millis(step));
+            rem -= step;
+        }
+    }
+    if win_start.elapsed() >= Duration::from_millis(250) {
+        *win_start = Instant::now();
+        *win_bytes = 0;
+    }
+}
 
 /// Ukuran minimum berkas untuk dipecah menjadi multi-koneksi (256 KB).
 pub const MIN_MULTI_BYTES: u64 = 256 * 1024;
@@ -1005,6 +1042,7 @@ fn stream_range(s: &Shared, file: &File, url: &str, idx: usize, from: u64, to: u
         }
         let mut buf = vec![0u8; 65_536];
         let mut offset = from;
+        let (mut win_start, mut win_bytes) = (Instant::now(), 0u64);
         loop {
             if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
                 return Ok(());
@@ -1030,6 +1068,7 @@ fn stream_range(s: &Shared, file: &File, url: &str, idx: usize, from: u64, to: u
                 segs[idx].done += allowed as u64;
             }
             s.got.fetch_add(allowed as u64, Ordering::Relaxed);
+            pace_download(s, &mut win_start, &mut win_bytes, allowed as u64);
             if offset > cur_end {
                 return Ok(());
             }
@@ -1071,6 +1110,7 @@ fn download_single(s: &Shared, file: &File) -> Result<(), String> {
         }
         let mut buf = vec![0u8; 65_536];
         let mut offset = 0u64;
+        let (mut win_start, mut win_bytes) = (Instant::now(), 0u64);
         loop {
             if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
                 return Ok(());
@@ -1083,6 +1123,7 @@ fn download_single(s: &Shared, file: &File) -> Result<(), String> {
             write_all_at(file, &buf[..got as usize], offset)?;
             offset += got as u64;
             s.got.store(offset, Ordering::Relaxed);
+            pace_download(s, &mut win_start, &mut win_bytes, got as u64);
             let mut segs = s.segs.lock().unwrap();
             if let Some(first) = segs.first_mut() {
                 first.done = offset.min(first.len());

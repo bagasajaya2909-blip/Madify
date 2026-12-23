@@ -221,6 +221,11 @@ pub enum Ev {
     WsDelete(usize),
     WsMoveMenu(u64),
     WsMoveTab(u64, usize),
+    /// Kontrol izin situs (kamera, mikrofon, lokasi, notifikasi, papan klip).
+    PermReq(Box<engine::PendingPerm>),
+    PermDel(usize),
+    /// Mode gelap paksa per situs.
+    ToggleDarkSite(String),
 }
 
 pub enum Modal {
@@ -244,6 +249,7 @@ pub enum Modal {
     ExtOne(usize),
     AskExt(String, Box<crate::crx::Info>, bool),
     AskExtGone(String),
+    AskPerm(String, String),
     PickCrx,
     PickExtFolder,
     Meter,
@@ -264,8 +270,8 @@ enum Hit {
     Mark(usize), Wall, Row(usize), RowDel(usize), RowEdit(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8), Workspace,
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
-    FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize), AddDl, DlTurbo, Media,
+    FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize), Splitter, SplitSwap, SplitClose, Palette,
+    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, Media,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -401,6 +407,9 @@ pub struct App {
     marks: Vec<Bookmark>,
     history: Vec<Visit>,
     allowlist: Vec<String>,
+    perms: Vec<store::SitePerm>,
+    pending_perm: Option<engine::PendingPerm>,
+    dark_sites: Vec<String>,
     zooms: HashMap<String, f64>,
     history_dirty: bool,
     saved_session: String,
@@ -435,6 +444,9 @@ pub struct App {
     pub(super) dragging_tab: bool,
     pub(super) dragging_mark: bool,
     tab_w: i32,
+    tab_scroll: i32,
+    tab_scroll_max: i32,
+    tab_seen: u64,
     scroll: i32,
     typed: bool,
     shown_url: (u64, String),
@@ -456,8 +468,8 @@ pub struct App {
     pop: Option<ui::Pop>,
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
-    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup.
-    tog: [f32; 6],
+    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only.
+    tog: [f32; 7],
     side_scroll: i32,
     /// Lebar tombol "Pasang di Madify" di kotak alamat.
     offer_w: i32,
@@ -628,21 +640,28 @@ impl App {
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         engine::DL_CONNS.set(set.dl_conns);
+        crate::idm::set_speed_limit_kb(set.dl_limit_kb);
         let allowlist: Vec<String> = load(&dir, "allowlist.json").unwrap_or_default();
         engine::set_allowlist(&allowlist);
+        let perms: Vec<store::SitePerm> = load(&dir, "permissions.json").unwrap_or_default();
+        engine::set_site_perms(&perms);
+        let dark_sites: Vec<String> = load(&dir, "dark_sites.json").unwrap_or_default();
         let zooms: HashMap<String, f64> = load(&dir, "zoom.json").unwrap_or_default();
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into() })
                 .to_vec()
         });
-        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs].map(|b| b as u8 as f32);
+        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.https_only].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (dl_tx, dl_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, find_edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
             allowlist,
+            perms,
+            pending_perm: None,
+            dark_sites,
             zooms,
             dir,
             history_dirty: false,
@@ -676,6 +695,9 @@ impl App {
             dragging_tab: false,
             dragging_mark: false,
             tab_w: 1,
+            tab_scroll: 0,
+            tab_scroll_max: 0,
+            tab_seen: 0,
             scroll: 0,
             typed: false,
             shown_url: (0, "\0".into()),
@@ -1190,7 +1212,8 @@ impl App {
     }
 
     fn open_with(&mut self, url: &str, burn: Option<Instant>) {
-        let i = self.add_tab(url, "");
+        let upgraded = if self.set.https_only { store::upgrade_https(url) } else { url.to_string() };
+        let i = self.add_tab(&upgraded, "");
         self.tabs[i].burn = burn;
         // Letakkan di sebelah tab aktif, seperti browser lain.
         let t = self.tabs.remove(i);
@@ -1203,6 +1226,8 @@ impl App {
         self.typed = false;
         self.hide_suggest();
         self.scroll = 0;
+        let url_owned = if self.set.https_only { store::upgrade_https(url) } else { url.to_string() };
+        let url = url_owned.as_str();
         if url.to_ascii_lowercase().starts_with("madify://") {
             self.cur().page = Page::from_url(url);
             self.entered_page();
@@ -1302,6 +1327,50 @@ impl App {
         engine::set_allowlist(&self.allowlist);
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "allowlist.json", &self.allowlist);
+        }
+    }
+    fn save_perms(&mut self) {
+        engine::set_site_perms(&self.perms);
+        if !self.private {
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "permissions.json", &self.perms);
+        }
+    }
+    fn save_dark_sites(&mut self) {
+        if !self.private {
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "dark_sites.json", &self.dark_sites);
+        }
+    }
+    pub(super) fn answer_perm(&mut self, allow: bool) {
+        let Some(mut p) = self.pending_perm.take() else { return };
+        p.complete(Some(allow));
+        let host = p.host.to_ascii_lowercase();
+        let kind = p.kind.clone();
+        if let Some(ex) = self.perms.iter_mut().find(|x| x.host.eq_ignore_ascii_case(&host) && x.kind == kind) {
+            ex.allow = allow;
+        } else {
+            self.perms.push(store::SitePerm { host, kind, allow });
+        }
+        self.save_perms();
+    }
+    fn toggle_dark_site(&mut self, host: String) {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        let now_on = if let Some(pos) = self.dark_sites.iter().position(|h| h.eq_ignore_ascii_case(&host)) {
+            self.dark_sites.remove(pos);
+            false
+        } else {
+            self.dark_sites.push(host.clone());
+            true
+        };
+        self.save_dark_sites();
+        for t in &self.tabs {
+            if t.page == Page::Web && host_of(&t.url).eq_ignore_ascii_case(&host) {
+                if let Some(v) = &t.view {
+                    v.set_force_dark(now_on);
+                }
+            }
         }
     }
     fn set_find_edit(&self, s: &str) {
@@ -1680,7 +1749,12 @@ impl App {
                     self.tabs[i].err = if ok { None } else { engine::why_failed(code) };
                     if ok {
                         self.visit(i);
+                        let host = host_of(&self.tabs[i].url).to_ascii_lowercase();
+                        let dark_site = !host.is_empty() && store::is_allowed(&host, &self.dark_sites);
                         if let Some(v) = &self.tabs[i].view {
+                            if dark_site {
+                                v.set_force_dark(true);
+                            }
                             v.scan_media(id);
                         }
                     }
@@ -2072,6 +2146,22 @@ impl App {
             Ev::WsDelete(i) => self.delete_workspace(i),
             Ev::WsMoveMenu(id) => self.modals.push(Modal::WsMoveMenu(id)),
             Ev::WsMoveTab(id, ws) => self.move_tab_to_workspace(id, ws),
+            Ev::PermReq(p) => {
+                let host = p.host.clone();
+                let kind = p.kind.clone();
+                self.pending_perm = Some(*p);
+                self.modals.push(Modal::AskPerm(host, kind));
+            }
+            Ev::PermDel(i) => {
+                if i < self.perms.len() {
+                    self.perms.remove(i);
+                    self.save_perms();
+                }
+            }
+            Ev::ToggleDarkSite(host) => self.toggle_dark_site(host),
+            Ev::Wheel(d) if self.over_tab_bar() && self.tab_scroll_max > 0 => {
+                self.tab_scroll = (self.tab_scroll - d * self.s(84) / 120).clamp(0, self.tab_scroll_max);
+            }
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
@@ -2214,8 +2304,15 @@ impl App {
             }
             Ev::LoginDone => self.login_done(),
             Ev::Dom(id) => {
-                if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
-                    v.paper(0xffffff);
+                if let Some(i) = self.index(id) {
+                    let host = host_of(&self.tabs[i].url).to_ascii_lowercase();
+                    let dark_site = !host.is_empty() && store::is_allowed(&host, &self.dark_sites);
+                    if let Some(v) = &self.tabs[i].view {
+                        v.paper(if dark_site { 0x111111 } else { 0xffffff });
+                        if dark_site {
+                            v.set_force_dark(true);
+                        }
+                    }
                 }
                 paint = false;
             }
@@ -2814,6 +2911,19 @@ impl App {
         self.tabs.iter().any(|t| t.burn.is_some()) && !self.minimized
     }
 
+    /// Kursor sedang di atas bar tab horizontal bagian atas.
+    fn over_tab_bar(&self) -> bool {
+        if self.set.side_tabs || self.bar_hidden() {
+            return false;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(self.hwnd, &mut p);
+        }
+        p.y >= 0 && p.y < self.s(44)
+    }
+
     /// Kursor sedang di atas bar tab samping.
     fn over_side(&self) -> bool {
         let mut p = POINT::default();
@@ -3127,6 +3237,7 @@ impl App {
             Hit::FindCase => self.handle(Ev::FindCase),
             Hit::FindClose => self.close_find(),
             Hit::AllowDel(i) => self.handle(Ev::DelAllow(i)),
+            Hit::PermDel(i) => self.handle(Ev::PermDel(i)),
             Hit::Splitter => {}
             Hit::SplitSwap => self.handle(Ev::SwapSplit),
             Hit::SplitClose => self.handle(Ev::ExitSplit),
@@ -3135,6 +3246,7 @@ impl App {
             Hit::MemSleep(i) => self.handle(Ev::MemSleep(i)),
             Hit::AddDl => self.modals.push(Modal::AddDl),
             Hit::DlTurbo => self.cycle_dl_turbo(),
+            Hit::DlLimit => self.cycle_dl_limit(),
             Hit::Media => self.modals.push(Modal::MediaMenu),
             Hit::Workspace => self.modals.push(Modal::WsMenu),
             Hit::Nav(i) => {

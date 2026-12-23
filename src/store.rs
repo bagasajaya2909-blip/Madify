@@ -50,6 +50,10 @@ pub struct Settings {
     pub dev_ext: bool,
     /// Jumlah koneksi paralel unduhan Turbo ala IDM (0 = mati, 4 / 8 / 16).
     pub dl_conns: u8,
+    /// Batas kecepatan Unduhan Turbo dalam KB/detik (0 = tanpa batas, 1024 = 1 MB/s, dst.).
+    pub dl_limit_kb: u64,
+    /// Otomatis tingkatkan tautan `http://` ke `https://` (kecuali localhost/LAN).
+    pub https_only: bool,
 }
 
 impl Default for Settings {
@@ -75,8 +79,18 @@ impl Default for Settings {
             side_tabs: false,
             dev_ext: false,
             dl_conns: 8,
+            dl_limit_kb: 0,
+            https_only: false,
         }
     }
+}
+
+/// Keputusan izin situs (kamera, mikrofon, lokasi, notifikasi, papan klip) per host.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SitePerm {
+    pub host: String,
+    pub kind: String,
+    pub allow: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -392,38 +406,278 @@ pub fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or("", |x| x.1);
     let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = auth.rsplit_once('@').map_or(auth, |x| x.1);
-    host.split(':').next().unwrap_or("")
+    if host.starts_with('[') {
+        host.find(']').map_or(host, |e| &host[..=e])
+    } else {
+        host.split(':').next().unwrap_or("")
+    }
 }
 
-/// Domain iklan dan pelacak pihak ketiga. Memblokirnya menghemat memori dan kuota.
+/// Tingkatkan `http://` ke `https://` saat Mode HTTPS-Only aktif, kecuali alamat lokal/LAN.
+pub fn upgrade_https(url: &str) -> String {
+    if url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+        return url.to_string();
+    }
+    let host = host_of(url).to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host == "[::1]"
+        || host == "::1"
+    {
+        return url.to_string();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = ip.octets();
+        if a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) || a == 169 && b == 254 {
+            return url.to_string();
+        }
+    }
+    format!("https://{}", &url[7..])
+}
+
+/// Domain iklan, pelacak, dan popunder pihak ketiga (terurut alfabetis untuk pencarian biner O(log N)).
 pub const BLOCKED: &[&str] = &[
-    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com",
-    "adservice.google.com", "amazon-adsystem.com", "adnxs.com", "adsrvr.org", "criteo.com",
-    "criteo.net", "taboola.com", "outbrain.com", "rubiconproject.com", "pubmatic.com", "openx.net",
-    "casalemedia.com", "scorecardresearch.com", "quantserve.com", "moatads.com", "adform.net",
-    "smartadserver.com", "bidswitch.net", "yieldmo.com", "sharethrough.com", "3lift.com",
-    "teads.tv", "mgid.com", "revcontent.com", "propellerads.com", "popads.net", "popcash.net",
-    "adsterra.com", "exoclick.com", "hotjar.com", "mouseflow.com", "fullstory.com",
-    "crazyegg.com", "chartbeat.com", "adcolony.com", "serving-sys.com", "media.net",
-    "zedo.com", "adroll.com", "demdex.net", "bluekai.com", "innity.com", "innity.net",
-    "googletagservices.com", "googletagmanager.com", "app-measurement.com", "branch.io", "amplitude.com",
-    "mixpanel.com", "segment.io", "segment.com", "heapanalytics.com", "kissmetrics.com", "ads-twitter.com",
-    "static.ads-twitter.com", "analytics.tiktok.com", "ads.tiktok.com", "pixel.spotify.com",
-    "adeventtracker.spotify.com", "analytics.spotify.com", "ads.yahoo.com", "advertising.com",
-    // Bursa dan jaringan iklan tambahan (cakupan lebih luas, gaya Brave).
-    "2mdn.net", "indexww.com", "contextweb.com", "lijit.com", "sonobi.com", "spotxchange.com",
-    "spotx.tv", "adsafeprotected.com", "adsymptotic.com", "agkn.com", "rlcdn.com", "crwdcntrl.net",
-    "everesttech.net", "gumgum.com", "districtm.io", "yieldlab.net",
-    "improvedigital.com", "onetag.com", "richaudience.com", "adyoulike.com", "connatix.com",
-    "vidazoo.com", "aniview.com", "primis.tech", "smaato.net", "inmobi.com", "applovin.com",
-    "vungle.com", "chartboost.com", "mopub.com", "tapad.com", "liadm.com", "id5-sync.com",
-    "pubnative.net", "adkernel.com", "smartclip.net", "adtelligent.com",
-    // Pelacak / analitik tambahan.
-    "clarity.ms", "mc.yandex.ru", "matomo.cloud", "stats.wp.com", "quantcast.com",
-    "cxense.com", "permutive.com", "tynt.com", "parsely.com", "nr-data.net", "bugsnag.com",
-    // Popunder / iklan agresif.
-    "juicyads.com", "trafficjunky.com", "hilltopads.net", "clickadu.com", "a-mo.net",
-    "admaven.com", "mgid.net", "revcontent.net",
+    "2mdn.net",
+    "33across.com",
+    "3lift.com",
+    "a-mo.net",
+    "aaxads.com",
+    "ad-delivery.net",
+    "ad-score.com",
+    "adblade.com",
+    "adbrn.com",
+    "adcolony.com",
+    "addthis.com",
+    "adeventtracker.spotify.com",
+    "adform.net",
+    "adfox.ru",
+    "adgrx.com",
+    "adhigh.net",
+    "adition.com",
+    "adjust.com",
+    "adkernel.com",
+    "adlightning.com",
+    "admanmedia.com",
+    "admantx.com",
+    "admarvel.com",
+    "admaven.com",
+    "admedo.com",
+    "admixer.net",
+    "adnxs.com",
+    "adocean.pl",
+    "adpushup.com",
+    "adrecover.com",
+    "adriver.ru",
+    "adroll.com",
+    "ads-twitter.com",
+    "ads.linkedin.com",
+    "ads.pinterest.com",
+    "ads.pubmatic.com",
+    "ads.reddit.com",
+    "ads.tiktok.com",
+    "ads.yahoo.com",
+    "adsafeprotected.com",
+    "adscale.de",
+    "adservice.google.com",
+    "adsniper.ru",
+    "adsrvr.org",
+    "adsterra.com",
+    "adsymptotic.com",
+    "adtelligent.com",
+    "adthrive.com",
+    "adtrue.com",
+    "advertising.com",
+    "adyoulike.com",
+    "agkn.com",
+    "amazon-adsystem.com",
+    "amplitude.com",
+    "analytics.google.com",
+    "analytics.s3.amazonaws.com",
+    "analytics.spotify.com",
+    "analytics.tiktok.com",
+    "analytics.yahoo.com",
+    "aniview.com",
+    "app-measurement.com",
+    "appboycdn.com",
+    "applovin.com",
+    "appsflyer.com",
+    "atdmt.com",
+    "bannersnack.com",
+    "betrad.com",
+    "bidr.io",
+    "bidswitch.net",
+    "bidvertiser.com",
+    "bluekai.com",
+    "bounceexchange.com",
+    "branch.io",
+    "bttrack.com",
+    "bugsnag.com",
+    "buysellads.com",
+    "carbonads.com",
+    "casalemedia.com",
+    "chartbeat.com",
+    "chartboost.com",
+    "clarity.ms",
+    "clickadu.com",
+    "clicktale.net",
+    "clksite.com",
+    "comscore.com",
+    "connatix.com",
+    "contextweb.com",
+    "conversantmedia.com",
+    "crazyegg.com",
+    "criteo.com",
+    "criteo.net",
+    "crwdcntrl.net",
+    "cxense.com",
+    "demdex.net",
+    "districtm.io",
+    "dotomi.com",
+    "doubleclick.net",
+    "doubleverify.com",
+    "dynatrace.com",
+    "e-planning.net",
+    "emxdgt.com",
+    "everesttech.net",
+    "exdynsrv.com",
+    "exoclick.com",
+    "exosrv.com",
+    "eyeota.net",
+    "ezoic.net",
+    "flashtalking.com",
+    "footprintdns.com",
+    "fullstory.com",
+    "fyber.com",
+    "gemius.pl",
+    "go-mpulse.net",
+    "google-analytics.com",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "gumgum.com",
+    "heapanalytics.com",
+    "hilltopads.net",
+    "histats.com",
+    "hotjar.com",
+    "id5-sync.com",
+    "improvedigital.com",
+    "imrworldwide.com",
+    "indexww.com",
+    "infolinks.com",
+    "inmobi.com",
+    "innity.com",
+    "innity.net",
+    "inspectlet.com",
+    "intentiq.com",
+    "ironsrc.com",
+    "juicyads.com",
+    "kargo.com",
+    "kissmetrics.com",
+    "kochava.com",
+    "krxd.net",
+    "liadm.com",
+    "lijit.com",
+    "liveintent.com",
+    "liveramp.com",
+    "logrocket.io",
+    "lotame.com",
+    "luckyorange.com",
+    "mathtag.com",
+    "matomo.cloud",
+    "mc.yandex.ru",
+    "media.net",
+    "mediavine.com",
+    "mgid.com",
+    "mgid.net",
+    "mixpanel.com",
+    "moatads.com",
+    "mookie1.com",
+    "mopub.com",
+    "mouseflow.com",
+    "mparticle.com",
+    "nativo.com",
+    "newrelic.com",
+    "nr-data.net",
+    "omtrdc.net",
+    "onetag.com",
+    "onetrust.com",
+    "openx.net",
+    "optimizely.com",
+    "optinmonster.com",
+    "outbrain.com",
+    "parsely.com",
+    "pendo.io",
+    "permutive.com",
+    "pixel.advertising.com",
+    "pixel.facebook.com",
+    "pixel.spotify.com",
+    "popads.net",
+    "popcash.net",
+    "popunder.net",
+    "primis.tech",
+    "propellerads.com",
+    "pubmatic.com",
+    "pubnative.net",
+    "pushwoosh.com",
+    "quantcast.com",
+    "quantserve.com",
+    "revcontent.com",
+    "revcontent.net",
+    "rhythmone.com",
+    "richaudience.com",
+    "rlcdn.com",
+    "rubiconproject.com",
+    "s-onetag.com",
+    "scorecardresearch.com",
+    "seedtag.com",
+    "segment.com",
+    "segment.io",
+    "serving-sys.com",
+    "sharethis.com",
+    "sharethrough.com",
+    "simpli.fi",
+    "sitescout.com",
+    "skimresources.com",
+    "smaato.net",
+    "smartadserver.com",
+    "smartclip.net",
+    "sonobi.com",
+    "sovrn.com",
+    "spotx.tv",
+    "spotxchange.com",
+    "springserve.com",
+    "stackadapt.com",
+    "statcounter.com",
+    "static.ads-twitter.com",
+    "stats.wp.com",
+    "stickyadstv.com",
+    "taboola.com",
+    "tapad.com",
+    "teads.tv",
+    "thetradedesk.com",
+    "trafficfactory.biz",
+    "trafficjunky.com",
+    "trafficstars.com",
+    "tremorhub.com",
+    "tribalfusion.com",
+    "triplelift.com",
+    "trvdp.com",
+    "turn.com",
+    "tynt.com",
+    "undertone.com",
+    "unityads.unity3d.com",
+    "unrulymedia.com",
+    "vidazoo.com",
+    "viglink.com",
+    "vungle.com",
+    "yadro.ru",
+    "yieldlab.net",
+    "yieldmo.com",
+    "zedo.com",
+    "zemanta.com",
 ];
 
 /// Berkas logo situs yang disimpan (favicon), supaya bookmark tetap berlogo setelah dibuka ulang.
@@ -436,7 +690,19 @@ pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
 
 pub fn is_blocked(url: &str) -> bool {
     let host = host_of(url).to_ascii_lowercase();
-    BLOCKED.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+    if host.is_empty() {
+        return false;
+    }
+    let mut tail = host.as_str();
+    loop {
+        if BLOCKED.binary_search(&tail).is_ok() {
+            return true;
+        }
+        match tail.split_once('.') {
+            Some((_, next)) => tail = next,
+            None => return false,
+        }
+    }
 }
 
 /// Benar bila `host` (atau induk domainnya) termasuk daftar pengecualian adblock per situs.
@@ -534,10 +800,18 @@ mod tests {
 
     #[test]
     fn daftar_blokir_unik_dan_wallpaper_aman() {
-        let mut seen = std::collections::HashSet::new();
-        for d in BLOCKED {
-            assert!(seen.insert(*d), "domain ganda di BLOCKED: {d}");
+        for w in BLOCKED.windows(2) {
+            assert!(w[0] < w[1], "BLOCKED harus terurut ketat & unik: {} >= {}", w[0], w[1]);
         }
+        assert!(BLOCKED.len() >= 200);
+        assert_eq!(upgrade_https("http://example.com/a?b=1"), "https://example.com/a?b=1");
+        assert_eq!(upgrade_https("https://example.com/"), "https://example.com/");
+        assert_eq!(upgrade_https("http://localhost:3000/app"), "http://localhost:3000/app");
+        assert_eq!(upgrade_https("http://127.0.0.1:8080/"), "http://127.0.0.1:8080/");
+        assert_eq!(upgrade_https("http://192.168.1.1/"), "http://192.168.1.1/");
+        assert_eq!(upgrade_https("http://10.0.0.5/"), "http://10.0.0.5/");
+        assert_eq!(upgrade_https("http://172.16.0.1/"), "http://172.16.0.1/");
+        assert_eq!(upgrade_https("http://[::1]:8000/"), "http://[::1]:8000/");
         let d = Path::new("C:\\data");
         assert_eq!(wall_file(d, "wallpaper-1.jpg"), Some(d.join("wallpaper-1.jpg")));
         assert!(wall_file(d, "../rahasia.jpg").is_none());

@@ -32,6 +32,70 @@ thread_local! {
     static PROC_HOSTS: RefCell<HashMap<u32, Vec<String>>> = RefCell::new(HashMap::new());
     /// Daftar PID proses renderer yang sedang dipasang Windows Efficiency Mode (EcoQoS).
     static ECO_PIDS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    /// Keputusan izin situs tersimpan: (host, jenis) -> izinkan.
+    static SITE_PERMS: RefCell<HashMap<(String, String), bool>> = RefCell::new(HashMap::new());
+}
+
+/// Permintaan izin situs WebView2 yang sedang menunggu keputusan pengguna di dialog Madify.
+/// Menjamin `deferral.Complete()` selalu dipanggil (termasuk saat di-drop) agar WebView2 tidak menggantung.
+pub struct PendingPerm {
+    pub host: String,
+    pub kind: String,
+    args: Option<ICoreWebView2PermissionRequestedEventArgs>,
+    deferral: Option<ICoreWebView2Deferral>,
+}
+
+impl PendingPerm {
+    pub fn new(
+        host: String,
+        kind: String,
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    ) -> Self {
+        Self { host, kind, args: Some(args), deferral: Some(deferral) }
+    }
+
+    pub fn complete(&mut self, allow: Option<bool>) {
+        if let Some(args) = self.args.take() {
+            let state = match allow {
+                Some(true) => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                _ => COREWEBVIEW2_PERMISSION_STATE_DENY,
+            };
+            let _ = unsafe { args.SetState(state) };
+        }
+        if let Some(d) = self.deferral.take() {
+            let _ = unsafe { d.Complete() };
+        }
+    }
+}
+
+impl Drop for PendingPerm {
+    fn drop(&mut self) {
+        self.complete(None);
+    }
+}
+
+pub fn set_site_perms(list: &[crate::store::SitePerm]) {
+    SITE_PERMS.with(|p| {
+        let mut m = p.borrow_mut();
+        m.clear();
+        for item in list {
+            m.insert((item.host.to_ascii_lowercase(), item.kind.clone()), item.allow);
+        }
+    });
+}
+
+pub fn perm_label(kind: &str) -> &'static str {
+    match kind {
+        "camera" => "kamera",
+        "microphone" => "mikrofon",
+        "geolocation" => "lokasi",
+        "notifications" => "notifikasi",
+        "clipboard" => "papan klip",
+        "sensors" => "sensor perangkat",
+        "fonts" => "font lokal",
+        _ => "perangkat",
+    }
 }
 
 /// Satu baris laporan memori: label tampil, ukuran memori privat (byte), dan host terkait (bila renderer).
@@ -621,16 +685,56 @@ impl View {
                 t,
             )?;
             if let Ok(w2) = web.cast::<ICoreWebView2_2>() {
-                let first = Cell::new(true);
                 w2.add_DOMContentLoaded(
                     &DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
-                        if first.replace(false) {
-                            post(Ev::Dom(id));
-                        }
+                        post(Ev::Dom(id));
                         Ok(())
                     })),
                     t,
                 )?;
+            }
+            if id != POP_ID {
+                let _ = web.add_PermissionRequested(
+                    &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        if args.PermissionKind(&mut kind).is_err() {
+                            return Ok(());
+                        }
+                        let key = match kind {
+                            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => "microphone",
+                            COREWEBVIEW2_PERMISSION_KIND_CAMERA => "camera",
+                            COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => "geolocation",
+                            COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => "notifications",
+                            COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => "sensors",
+                            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => "clipboard",
+                            COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => "fonts",
+                            _ => return Ok(()),
+                        };
+                        let uri = read(|p| args.Uri(p));
+                        if uri.starts_with("chrome-extension://") || uri.starts_with("extension://") {
+                            return Ok(());
+                        }
+                        let host = host_of(&uri).to_ascii_lowercase();
+                        if host.is_empty() {
+                            return Ok(());
+                        }
+                        if let Some(allow) = SITE_PERMS.with(|p| p.borrow().get(&(host.clone(), key.to_string())).copied()) {
+                            let state = if allow {
+                                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                            } else {
+                                COREWEBVIEW2_PERMISSION_STATE_DENY
+                            };
+                            let _ = args.SetState(state);
+                            return Ok(());
+                        }
+                        if let Ok(deferral) = args.GetDeferral() {
+                            post(Ev::PermReq(Box::new(PendingPerm::new(host, key.to_string(), args, deferral))));
+                        }
+                        Ok(())
+                    })),
+                    t,
+                );
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                 w4.add_DownloadStarting(
@@ -1338,6 +1442,13 @@ impl View {
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
     }
+    /// Mode gelap paksa per situs: membalik warna halaman terang dengan tetap menjaga foto/video alami.
+    pub fn set_force_dark(&self, on: bool) {
+        let js = if on { FORCE_DARK_ON_JS } else { FORCE_DARK_OFF_JS };
+        let ask = serde_json::json!({ "expression": js });
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
+    }
     /// Cari teks di halaman: pakai API native `ICoreWebView2Find`, jatuh ke `window.find` bila runtime lama.
     pub fn find_start(&self, id: u64, term: &str, match_case: bool) {
         if term.is_empty() {
@@ -1537,6 +1648,10 @@ document.documentElement.style.overflow='hidden';document.body.appendChild(wrap)
 wrap.tabIndex=-1;wrap.focus();
 wrap.addEventListener('keydown',e=>{if(e.key==='Escape'){wrap.remove();document.documentElement.style.overflow='';}});
 return 'on';}catch(e){return String(e);}})()"#;
+
+const FORCE_DARK_ON_JS: &str = r#"(()=>{try{const ID='__madify_dark__';if(document.getElementById(ID))return;const s=document.createElement('style');s.id=ID;s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;color-scheme:dark!important}img,video,picture,canvas,iframe,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important}img img,video video{filter:none!important}';(document.head||document.documentElement).appendChild(s);}catch{}})()"#;
+
+const FORCE_DARK_OFF_JS: &str = r#"(()=>{try{const s=document.getElementById('__madify_dark__');if(s)s.remove();}catch{}})()"#;
 
 const MEDIA_SCAN_JS: &str = r#"(()=>{try{const out=new Set();const add=u=>{if(u&&/^https?:\/\//i.test(u)&&!/\/s\/search\/audio\//i.test(u))out.add(u);};const walk=d=>{for(const v of d.querySelectorAll('video,audio')){if(v.duration&&isFinite(v.duration)&&v.duration<8)continue;add(v.currentSrc);add(v.src);for(const s of v.querySelectorAll('source'))add(s.src);}for(const f of d.querySelectorAll('iframe')){try{if(f.contentDocument)walk(f.contentDocument);}catch{}}};walk(document);const sd=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.streamingData;if(sd){for(const f of (sd.formats||[]).concat(sd.adaptiveFormats||[])){if(f&&typeof f.url==='string')add(f.url);}}return [...out].slice(0,12);}catch{return [];}})()"#;
 

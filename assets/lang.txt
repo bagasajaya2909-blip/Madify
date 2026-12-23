@@ -454,3 +454,23 @@ Nama ruang kerja|Workspace name|Nombre del espacio de trabajo|工作区名称
 {} tab|{} tabs|{} pestañas|{} 个标签页
 Edit bookmark|Edit bookmark|Editar marcador|编辑书签
 Buat|Create|Crear|创建
+# Madify 1.8.0
+Selalu gunakan HTTPS|Always use HTTPS|Usar siempre HTTPS|始终使用 HTTPS
+Otomatis tingkatkan tautan http:// ke https:// kecuali alamat lokal|Automatically upgrade http:// links to https:// except local addresses|Actualiza automáticamente enlaces http:// a https:// salvo direcciones locales|自动将 http:// 链接升级为 https://（本地地址除外）
+Izin situs tersimpan|Saved site permissions|Permisos de sitios guardados|已保存的网站权限
+Diizinkan|Allowed|Permitido|已允许
+Ditolak|Blocked|Bloqueado|已拒绝
+Izinkan|Allow|Permitir|允许
+Tolak|Deny|Denegar|拒绝
+{} meminta izin mengakses {}.|{} wants to access your {}.|{} solicita permiso para acceder a {}.|{} 请求访问你的 {}。
+kamera|camera|la cámara|摄像头
+mikrofon|microphone|el micrófono|麦克风
+lokasi|location|tu ubicación|位置信息
+notifikasi|notifications|las notificaciones|通知
+papan klip|clipboard|el portapapeles|剪贴板
+sensor perangkat|device sensors|los sensores del dispositivo|设备传感器
+font lokal|local fonts|las fuentes locales|本地字体
+perangkat|device|el dispositivo|设备
+Mode gelap paksa|Force dark mode|Modo oscuro forzado|强制深色模式
+Batas: {} MB/s|Limit: {} MB/s|Límite: {} MB/s|限速: {} MB/s
+Batas: Mati|Limit: Off|Límite: No|限速: 关闭

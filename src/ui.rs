@@ -96,6 +96,8 @@ enum Kind {
     Menu(Vec<Item>),
     /// Teks, label tombol utama, aksi, dan apakah ada tombol Batal.
     Ask(String, &'static str, Option<Ev>, bool),
+    /// Dialog permintaan izin situs (kamera, mikrofon, lokasi, notifikasi, papan klip).
+    AskPerm(String),
     /// Dialog tambah atau edit bookmark manual, dengan dua kotak isian.
     AddMark { title: HWND, url: HWND, edit_idx: Option<usize> },
     /// Dialog ganti nama grup tab, dengan satu kotak isian.
@@ -148,8 +150,16 @@ impl App {
 
     // ---- animasi ----
 
-    fn toggles(&self) -> [bool; 6] {
-        [self.set.adblock, self.set.bookmark_bar, self.set.restore, self.set.live_wall, self.set.updates, self.set.side_tabs]
+    fn toggles(&self) -> [bool; 7] {
+        [
+            self.set.adblock,
+            self.set.bookmark_bar,
+            self.set.restore,
+            self.set.live_wall,
+            self.set.updates,
+            self.set.side_tabs,
+            self.set.https_only,
+        ]
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -524,7 +534,9 @@ impl App {
                 ws_w = bw + s(8);
                 x += ws_w;
             }
-            let avail = w - s(10 + 44 + 36 + 138 + 24) - ws_w;
+            let strip_left = x;
+            let avail = (w - s(10 + 44 + 36 + 138 + 24) - ws_w).max(s(60));
+            let strip_right = strip_left + avail;
             let pin_w = s(44);
             enum Slot { Head(u8), Tab(usize) }
             let mut slots: Vec<Slot> = Vec::new();
@@ -545,37 +557,89 @@ impl App {
                 slots.push(Slot::Tab(i));
             }
             let pins = slots.iter().filter(|sl| matches!(sl, Slot::Tab(i) if self.tabs[*i].pinned)).count() as i32;
-            self.tab_w = ((avail - pins * pin_w - headw) / vis.max(1)).clamp(1, s(224));
-            let drag_id = if self.dragging_tab { match self.pressed { Some(Hit::Tab(id)) => Some(id), _ => None } } else { None };
-            let mut dragged_slot: Option<(usize, RECT, i32)> = None;
-            for sl in &slots {
-                match *sl {
-                    Slot::Head(g) => {
-                        let hw = self.head_w(&c, g);
-                        self.paint_group_head(&c, g, rect(x, s(6), hw - s(4), s(33)), 0);
-                        x += hw;
-                    }
-                    Slot::Tab(i) => {
-                        let tw = if self.tabs[i].pinned { pin_w } else { self.tab_w };
-                        let r = rect(x, s(6), (tw - s(4)).max(1), s(33));
-                        if drag_id == Some(self.tabs[i].id) {
-                            self.hits.push((r, Hit::Tab(self.tabs[i].id)));
-                            dragged_slot = Some((i, r, tw));
-                        } else {
-                            self.paint_tab(&c, i, r, tw, 0);
+            let min_tab_w = s(92).min(avail);
+            self.tab_w = ((avail - pins * pin_w - headw) / vis.max(1)).clamp(min_tab_w, s(224));
+            let content_w = headw + pins * pin_w + vis * self.tab_w;
+            self.tab_scroll_max = (content_w - avail).max(0);
+            if self.tab_scroll_max == 0 {
+                self.tab_scroll = 0;
+            } else {
+                let active_id = self.tabs[self.active].id;
+                if self.tab_seen != active_id {
+                    self.tab_seen = active_id;
+                    let mut cur_x = 0;
+                    for sl in &slots {
+                        match *sl {
+                            Slot::Head(g) => cur_x += self.head_w(&c, g),
+                            Slot::Tab(i) => {
+                                let tw = if self.tabs[i].pinned { pin_w } else { self.tab_w };
+                                if i == self.active {
+                                    if cur_x < self.tab_scroll {
+                                        self.tab_scroll = cur_x;
+                                    } else if cur_x + tw > self.tab_scroll + avail {
+                                        self.tab_scroll = cur_x + tw - avail;
+                                    }
+                                    break;
+                                }
+                                cur_x += tw;
+                            }
                         }
-                        x += tw;
                     }
                 }
+                self.tab_scroll = self.tab_scroll.clamp(0, self.tab_scroll_max);
             }
-            self.button(&c, rect(x + s(2), s(7), s(32), s(31)), "\u{E710}", Hit::NewTab, true, None);
-            self.button(&c, rect(x + s(36), s(7), s(32), s(31)), "\u{E721}", Hit::Palette, true, Some(k.dim));
-            if let Some((i, r, tw)) = dragged_slot {
-                let shifted = RECT { left: r.left + self.drag_delta.0, right: r.right + self.drag_delta.0, ..r };
-                c.round(&inset(&shifted, -s(1)), s(12), 0x5500_0000);
-                self.paint_tab(&c, i, shifted, tw, 0);
-                c.ring(&shifted, s(11), s(1), op(ac), op(ac));
+            let drag_id = if self.dragging_tab { match self.pressed { Some(Hit::Tab(id)) => Some(id), _ => None } } else { None };
+            let mut dragged_slot: Option<(usize, RECT, i32)> = None;
+            let hits_before = self.hits.len();
+            let saved_dc = unsafe { SaveDC(buf.dc) };
+            unsafe {
+                let _ = IntersectClipRect(buf.dc, strip_left, 0, strip_right, s(44));
             }
+            {
+                let sc = Canvas::new(buf.dc);
+                let mut tx = strip_left - self.tab_scroll;
+                for sl in &slots {
+                    match *sl {
+                        Slot::Head(g) => {
+                            let hw = self.head_w(&sc, g);
+                            if tx + hw > strip_left && tx < strip_right {
+                                self.paint_group_head(&sc, g, rect(tx, s(6), hw - s(4), s(33)), 0);
+                            }
+                            tx += hw;
+                        }
+                        Slot::Tab(i) => {
+                            let tw = if self.tabs[i].pinned { pin_w } else { self.tab_w };
+                            let r = rect(tx, s(6), (tw - s(4)).max(1), s(33));
+                            if tx + tw > strip_left && tx < strip_right {
+                                if drag_id == Some(self.tabs[i].id) {
+                                    self.hits.push((r, Hit::Tab(self.tabs[i].id)));
+                                    dragged_slot = Some((i, r, tw));
+                                } else {
+                                    self.paint_tab(&sc, i, r, tw, 0);
+                                }
+                            }
+                            tx += tw;
+                        }
+                    }
+                }
+                if let Some((i, r, tw)) = dragged_slot {
+                    let shifted = RECT { left: r.left + self.drag_delta.0, right: r.right + self.drag_delta.0, ..r };
+                    sc.round(&inset(&shifted, -s(1)), s(12), 0x5500_0000);
+                    self.paint_tab(&sc, i, shifted, tw, 0);
+                    sc.ring(&shifted, s(11), s(1), op(ac), op(ac));
+                }
+            }
+            unsafe {
+                let _ = RestoreDC(buf.dc, saved_dc);
+            }
+            // Pangkas area klik tab agar ujung tab yang tergulir tidak menimpa tombol Workspace atau "+".
+            for (hr, _) in &mut self.hits[hits_before..] {
+                hr.left = hr.left.max(strip_left);
+                hr.right = hr.right.min(strip_right);
+            }
+            let btn_x = strip_left + content_w.min(avail);
+            self.button(&c, rect(btn_x + s(2), s(7), s(32), s(31)), "\u{E710}", Hit::NewTab, true, None);
+            self.button(&c, rect(btn_x + s(36), s(7), s(32), s(31)), "\u{E721}", Hit::Palette, true, Some(k.dim));
         }
 
         let t = &self.tabs[self.active];
@@ -1326,6 +1390,8 @@ impl App {
                 let n = engine::BLOCK_COUNT.get();
                 self.toggle_row(&c, row(y), "\u{EA18}", "Blokir iklan dan pelacak", &trf("{} permintaan diblokir sejak Madify dibuka", &[&n]), 0);
                 y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E72E}", "Selalu gunakan HTTPS", "Otomatis tingkatkan tautan http:// ke https:// kecuali alamat lokal", 6);
+                y += rh + gap;
                 if !self.allowlist.is_empty() {
                     let hosts = self.allowlist.clone();
                     let ch = s(48) + hosts.len() as i32 * s(36);
@@ -1336,6 +1402,23 @@ impl App {
                         let ry = y + s(42) + ai as i32 * s(36);
                         c.text(host, &rect(x + s(18), ry, w - s(76), s(30)), &self.fonts.ui, k.text, LEFT);
                         self.button(&c, rect(x + w - s(46), ry, s(30), s(30)), "\u{E711}", Hit::AllowDel(ai), true, Some(k.dim));
+                    }
+                    y = card.bottom + gap;
+                }
+                if !self.perms.is_empty() {
+                    let perms = self.perms.clone();
+                    let ch = s(48) + perms.len() as i32 * s(36);
+                    let card = rect(x, y, w, ch);
+                    self.card(&c, &card, 0.0);
+                    c.text(tr("Izin situs tersimpan"), &rect(x + s(18), y + s(12), w - s(36), s(24)), &self.fonts.bold, k.text, LEFT);
+                    for (pi, perm) in perms.iter().enumerate() {
+                        let ry = y + s(42) + pi as i32 * s(36);
+                        let lbl = format!("{}  ·  {}", perm.host, tr(engine::perm_label(&perm.kind)));
+                        let state = tr(if perm.allow { "Diizinkan" } else { "Ditolak" });
+                        let sw = c.text_width(state, &self.fonts.small) + s(18);
+                        c.text(&lbl, &rect(x + s(18), ry, w - s(76) - sw, s(30)), &self.fonts.ui, k.text, LEFT);
+                        c.text(state, &rect(x + w - s(54) - sw, ry, sw, s(30)), &self.fonts.small, if perm.allow { self.ac() } else { k.dim }, RIGHT);
+                        self.button(&c, rect(x + w - s(46), ry, s(30), s(30)), "\u{E711}", Hit::PermDel(pi), true, Some(k.dim));
                     }
                     y = card.bottom + gap;
                 }
@@ -1774,6 +1857,7 @@ impl App {
                 2 => self.set.restore = !self.set.restore,
                 3 => self.set.live_wall = !self.set.live_wall,
                 5 => self.set.side_tabs = !self.set.side_tabs,
+                6 => self.set.https_only = !self.set.https_only,
                 _ => self.set.updates = !self.set.updates,
             },
             _ => match i {
@@ -2193,8 +2277,17 @@ impl App {
                         v.push(sep());
                         if self.set.adblock {
                             let label = if allowed { "Aktifkan di situs ini" } else { "Matikan di situs ini" };
-                            v.push(item(if allowed { "\u{EA18}" } else { "\u{E711}" }, label, "", Some(Ev::ToggleAllow(host))));
+                            v.push(item(if allowed { "\u{EA18}" } else { "\u{E711}" }, label, "", Some(Ev::ToggleAllow(host.clone()))));
                         }
+                        let dark_on = store::is_allowed(&host, &self.dark_sites);
+                        v.push(Item {
+                            look: Look::Row,
+                            glyph: "\u{E708}",
+                            text: tr("Mode gelap paksa").to_string(),
+                            key: "",
+                            on: dark_on,
+                            ev: Some(Ev::ToggleDarkSite(host)),
+                        });
                     } else {
                         v.push(sep());
                     }
@@ -2273,6 +2366,7 @@ impl App {
                     let name = self.ext_items().into_iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or_default();
                     self.open_ask(trf("Hapus {}? Pengaturan ekstensi ini ikut terhapus.", &[&name]), "Hapus", Some(Ev::Ext(ExtEv::Remove(id))), true)
                 }
+                Modal::AskPerm(host, kind) => self.open_ask_perm(&host, &kind),
                 Modal::Msg(t) => self.open_ask(t, "Oke", None, false),
                 Modal::AddDl => self.open_add_dl(),
                 Modal::ConfirmClose(id) => {
@@ -2508,6 +2602,22 @@ impl App {
         self.show_pop(Pop { kind: Kind::Ask(text, ok, ev, cancel), sel, tag: 0, w, h }, p);
     }
 
+    fn open_ask_perm(&mut self, host: &str, kind: &str) {
+        let text = trf("{} meminta izin mengakses {}.", &[&host, &tr(engine::perm_label(kind))]);
+        let w = self.s(430);
+        let body = unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            let h = Canvas::new(dc).para_height(&text, w - self.s(108), &self.fonts.bold);
+            ReleaseDC(Some(self.hwnd), dc);
+            h
+        };
+        let h = self.s(112) + body.max(self.s(44));
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let p = POINT { x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2 };
+        self.show_pop(Pop { kind: Kind::AskPerm(text), sel: 0, tag: 0, w, h }, p);
+    }
+
     /// Dialog Command Palette & Quick Tab Switcher.
     pub(super) fn open_palette(&mut self) {
         if self.pop_closed.is_some_and(|(t, at)| t == 10 && at.elapsed() < Duration::from_millis(250)) {
@@ -2697,6 +2807,10 @@ impl App {
                 Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
+                Kind::AskPerm(_) => {
+                    // Jika ditutup lewat Esc / klik di luar tanpa memilih, selesaikan deferral sekali tolak tanpa menyimpan permanen.
+                    self.pending_perm = None;
+                }
                 _ => {}
             }
             self.pop_closed = Some((p.tag, Instant::now()));
@@ -2721,7 +2835,7 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
-            Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => {
+            Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
@@ -2842,6 +2956,12 @@ impl App {
             self.pop_closed = None;
             return;
         }
+        if matches!(self.pop.as_ref().map(|p| &p.kind), Some(Kind::AskPerm(_))) {
+            self.answer_perm(at == 1);
+            self.close_pop();
+            self.pop_closed = None;
+            return;
+        }
         let ev = match self.pop.as_mut().map(|p| &mut p.kind) {
             Some(Kind::Menu(v)) => v.get_mut(at as usize).and_then(|i| i.ev.take()),
             Some(Kind::Palette { items, .. }) => items.get_mut(at as usize).and_then(|i| i.ev.take()),
@@ -2880,7 +3000,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } => p.sel = 1 - p.sel.clamp(0, 1),
                 Kind::Palette { items, .. } => {
                     let n = items.len() as i32;
                     if n > 0 {
@@ -3063,6 +3183,24 @@ impl App {
                         c.round(rect_b, s(19), op(k.hover));
                     }
                     c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                }
+            }
+            Kind::AskPerm(text) => {
+                c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
+                self.chip(&c, s(22), s(24) + s(22), s(44), "\u{EA18}");
+                c.para(text, &RECT { left: s(84), top: s(30), right: p.w - s(24), bottom: p.h - s(66) }, &self.fonts.bold, k.text);
+                let b = self.ask_buttons(p);
+                for (i, rect_b) in b.iter().enumerate() {
+                    let on = p.sel == i as i32;
+                    if on {
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                    }
+                    if i == 1 {
+                        c.round2(rect_b, s(19), ga, gb);
+                    } else {
+                        c.round(rect_b, s(19), op(k.hover));
+                    }
+                    c.text(tr(if i == 1 { "Izinkan" } else { "Tolak" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::Ask(text, ok, ev, cancel) => {

@@ -410,6 +410,17 @@ impl App {
         self.save_settings();
     }
 
+    pub(super) fn cycle_dl_limit(&mut self) {
+        self.set.dl_limit_kb = match self.set.dl_limit_kb {
+            0 => 1024,
+            1..=1024 => 5120,
+            1025..=5120 => 10240,
+            _ => 0,
+        };
+        idm::set_speed_limit_kb(self.set.dl_limit_kb);
+        self.save_settings();
+    }
+
     pub(super) fn dl_running(&self) -> bool {
         self.dls.iter().any(|d| d.state == State::Run || d.probing)
     }
@@ -538,9 +549,9 @@ impl App {
         };
         let hero = rect(x, y0, w, s(104));
         self.hero(&c, hero, tr("Unduhan"), &sub, "\u{E896}");
-        // Tombol Tambah URL & toggle Turbo di sisi kanan pita judul.
-        let mut hx = hero.right - s(168);
-        let add_w = c.text_width(tr("Tambah URL"), &self.fonts.semi) + s(58);
+        // Tombol Tambah URL, toggle Turbo, dan batas kecepatan di sisi kanan pita judul.
+        let mut hx = hero.right - s(156);
+        let add_w = c.text_width(tr("Tambah URL"), &self.fonts.semi) + s(54);
         self.pill(&c, rect(hx - add_w, y0 + s(33), add_w, s(38)), "\u{E710}", "Tambah URL", Hit::AddDl, true);
         hx -= add_w + s(8);
         let t_lbl = if self.set.dl_conns > 1 {
@@ -548,13 +559,28 @@ impl App {
         } else {
             tr("Turbo: Mati").to_string()
         };
-        let tw = c.text_width(&t_lbl, &self.fonts.semi) + s(52);
+        let tw = c.text_width(&t_lbl, &self.fonts.semi) + s(46);
         let tr_rect = rect(hx - tw, y0 + s(33), tw, s(38));
         let tg = self.glow(Hit::DlTurbo);
         c.round(&tr_rect, s(19), op(lerp(k.hover, self.ac(), tg * 0.3)));
-        c.text("\u{E945}", &rect(tr_rect.left + s(12), tr_rect.top, s(20), tr_rect.bottom - tr_rect.top), &self.fonts.icon, if self.set.dl_conns > 1 { self.ac() } else { k.dim }, CENTER);
-        c.text(&t_lbl, &RECT { left: tr_rect.left + s(34), top: tr_rect.top, right: tr_rect.right - s(12), bottom: tr_rect.bottom }, &self.fonts.semi, k.text, LEFT);
+        c.text("\u{E945}", &rect(tr_rect.left + s(10), tr_rect.top, s(20), tr_rect.bottom - tr_rect.top), &self.fonts.icon, if self.set.dl_conns > 1 { self.ac() } else { k.dim }, CENTER);
+        c.text(&t_lbl, &RECT { left: tr_rect.left + s(32), top: tr_rect.top, right: tr_rect.right - s(10), bottom: tr_rect.bottom }, &self.fonts.semi, k.text, LEFT);
         self.hits.push((tr_rect, Hit::DlTurbo));
+        hx -= tw + s(8);
+        let l_lbl = if self.set.dl_limit_kb > 0 {
+            trf("Batas: {} MB/s", &[&(self.set.dl_limit_kb / 1024).max(1)])
+        } else {
+            tr("Batas: Mati").to_string()
+        };
+        let lw = c.text_width(&l_lbl, &self.fonts.semi) + s(44);
+        if hx - lw > hero.left + s(210) {
+            let lr = rect(hx - lw, y0 + s(33), lw, s(38));
+            let lg = self.glow(Hit::DlLimit);
+            c.round(&lr, s(19), op(lerp(k.hover, self.ac(), lg * 0.3)));
+            c.text("\u{EC4A}", &rect(lr.left + s(10), lr.top, s(20), lr.bottom - lr.top), &self.fonts.icon, if self.set.dl_limit_kb > 0 { self.ac() } else { k.dim }, CENTER);
+            c.text(&l_lbl, &RECT { left: lr.left + s(32), top: lr.top, right: lr.right - s(10), bottom: lr.bottom }, &self.fonts.semi, k.text, LEFT);
+            self.hits.push((lr, Hit::DlLimit));
+        }
 
         let y1 = y0 + s(120);
         if n == 0 {
