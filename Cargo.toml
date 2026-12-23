@@ -1,6 +1,6 @@
 [package]
 name = "madify"
-version = "1.10.0"
+version = "1.10.1"
 edition = "2021"
 description = "A light web browser for Windows, written in Rust"
 repository = "https://github.com/bagasajaya2909-blip/Madify"
@@ -46,7 +46,7 @@ winresource = "0.1"
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true

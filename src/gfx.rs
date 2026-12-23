@@ -1,6 +1,6 @@
 //! Pembungkus tipis GDI/GDI+ untuk menggambar antarmuka tanpa HTML.
 use std::ptr::null_mut;
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
@@ -183,7 +183,7 @@ impl Canvas {
         unsafe {
             GdipCreateFromHDC(dc, &mut g);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipSetInterpolationMode(g, InterpolationModeBilinear);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
         }
         Self { dc, g }
@@ -191,9 +191,8 @@ impl Canvas {
 
     pub fn fill(&self, r: &RECT, rgb: u32) {
         unsafe {
-            let b = CreateSolidBrush(cr(rgb));
-            FillRect(self.dc, r, b);
-            let _ = DeleteObject(b.into());
+            SetBkColor(self.dc, cr(rgb));
+            let _ = ExtTextOutW(self.dc, 0, 0, ETO_OPAQUE, Some(r), PCWSTR::null(), 0, None);
         }
     }
 
@@ -284,7 +283,11 @@ impl Canvas {
         ];
         let k = size as f32 / 100.0;
         for (pts, top, bottom, a, b) in [(L, 16.0, 96.0, 0xffff_7a2f, 0xffa3_125e), (R, 3.0, 96.0, 0xffff_d84a, 0xffff_4b2b)] {
-            let p: Vec<PointF> = pts.chunks(2).map(|c| PointF { X: x as f32 + c[0] * k, Y: y as f32 + c[1] * k }).collect();
+            let mut p = [PointF { X: 0.0, Y: 0.0 }; 19];
+            for (i, dst) in p.iter_mut().enumerate() {
+                dst.X = x as f32 + pts[i * 2] * k;
+                dst.Y = y as f32 + pts[i * 2 + 1] * k;
+            }
             let (p1, p2) = (PointF { X: 0.0, Y: y as f32 + top * k - 1.0 }, PointF { X: 0.0, Y: y as f32 + bottom * k + 1.0 });
             unsafe {
                 let (mut path, mut brush) = (null_mut(), null_mut());
@@ -323,20 +326,27 @@ impl Canvas {
         let (iw, ih) = img.size();
         let k = (w as f64 / iw as f64).max(h as f64 / ih as f64);
         let (dw, dh) = ((iw as f64 * k).ceil() as i32, (ih as f64 * k).ceil() as i32);
+        unsafe { GdipSetInterpolationMode(self.g, InterpolationModeHighQualityBicubic) };
         self.image(img, &rect((w - dw) / 2, (h - dh) / 2, dw, dh));
+        unsafe { GdipSetInterpolationMode(self.g, InterpolationModeBilinear) };
     }
 
     pub fn text(&self, s: &str, r: &RECT, font: &Font, rgb: u32, align: DRAW_TEXT_FORMAT) {
-        let mut buf: Vec<u16> = s.encode_utf16().take(400).collect();
-        if buf.is_empty() {
+        if s.is_empty() {
             return;
+        }
+        let mut stack = [0u16; 256];
+        let mut n = 0usize;
+        for u in s.encode_utf16().take(256) {
+            stack[n] = u;
+            n += 1;
         }
         let mut r = *r;
         unsafe {
             SelectObject(self.dc, font.0.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, cr(rgb));
-            DrawTextW(self.dc, &mut buf, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, &mut stack[..n], &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
     }
 
@@ -363,14 +373,19 @@ impl Canvas {
     }
 
     pub fn text_width(&self, s: &str, font: &Font) -> i32 {
-        let mut buf: Vec<u16> = s.encode_utf16().take(200).collect();
-        if buf.is_empty() {
+        if s.is_empty() {
             return 0;
+        }
+        let mut stack = [0u16; 200];
+        let mut n = 0usize;
+        for u in s.encode_utf16().take(200) {
+            stack[n] = u;
+            n += 1;
         }
         let mut r = RECT::default();
         unsafe {
             SelectObject(self.dc, font.0.into());
-            DrawTextW(self.dc, &mut buf, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(self.dc, &mut stack[..n], &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         }
         r.right
     }

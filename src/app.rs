@@ -442,6 +442,8 @@ pub struct App {
     dark_sites: Vec<String>,
     zooms: HashMap<String, f64>,
     history_dirty: bool,
+    session_dirty: bool,
+    mem_tick: u8,
     saved_session: String,
     saved_ws: String,
     workspaces: Vec<store::Workspace>,
@@ -704,6 +706,8 @@ impl App {
             zooms,
             dir,
             history_dirty: false,
+            session_dirty: true,
+            mem_tick: 0,
             saved_session: String::new(),
             saved_ws: String::new(),
             workspaces: store::default_workspaces(Session::default()).list,
@@ -1056,6 +1060,7 @@ impl App {
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0, zoom: 1.0,
             media: Vec::new(),
         });
+        self.session_dirty = true;
         self.tabs.len() - 1
     }
 
@@ -1063,6 +1068,7 @@ impl App {
         let i = i.min(self.tabs.len() - 1);
         self.cur().seen = Instant::now();
         self.active = i;
+        self.session_dirty = true;
         if let Some(g) = self.tabs[i].group.checked_sub(1).and_then(|idx| self.groups.get_mut(idx as usize)) {
             g.collapsed = false;
         }
@@ -1259,6 +1265,7 @@ impl App {
         self.tabs[i].burn = burn;
         // Letakkan di sebelah tab aktif, seperti browser lain.
         let t = self.tabs.remove(i);
+        self.session_dirty = true;
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, t);
         self.activate(at);
@@ -1268,6 +1275,7 @@ impl App {
         self.typed = false;
         self.hide_suggest();
         self.scroll = 0;
+        self.session_dirty = true;
         let mut url_owned = if self.set.strip_tracking { store::strip_tracking_url(url) } else { url.to_string() };
         if self.set.https_only {
             url_owned = store::upgrade_https(&url_owned);
@@ -1323,6 +1331,7 @@ impl App {
             self.split = None;
         }
         let t = self.tabs.remove(i);
+        self.session_dirty = true;
         if t.page == Page::Web && t.burn.is_none() {
             self.closed.push((t.url.clone(), t.title.clone()));
             if self.closed.len() > 25 {
@@ -1342,6 +1351,7 @@ impl App {
         if self.tabs.iter().any(|t| t.downloads > 0) {
             self.modals.push(Modal::ConfirmQuit);
         } else {
+            self.session_dirty = true;
             self.save_all();
             self.modals.push(Modal::Destroy);
         }
@@ -1464,6 +1474,7 @@ impl App {
         self.save_zooms();
         self.apply_mode();
         self.sync_privacy();
+        self.session_dirty = true;
         self.save_all();
         self.modals.push(Modal::Msg(tr("Profil berhasil dipulihkan.").into()));
     }
@@ -1673,6 +1684,7 @@ impl App {
         self.activate(self.active);
         engine::trim_process();
         self.trim_due = Some(Instant::now() + Duration::from_secs(1));
+        self.session_dirty = true;
         self.save_all();
     }
 
@@ -1694,6 +1706,7 @@ impl App {
         }
         if let Some(ws) = self.workspaces.get_mut(idx) {
             ws.name = name;
+            self.session_dirty = true;
             self.save_all();
         }
     }
@@ -1715,6 +1728,7 @@ impl App {
                 self.ws_active -= 1;
             }
         }
+        self.session_dirty = true;
         self.save_all();
     }
 
@@ -1732,6 +1746,7 @@ impl App {
         };
         self.workspaces[ws_idx].session.tabs.push(saved);
         self.close(i, true);
+        self.session_dirty = true;
         self.save_all();
     }
 
@@ -1744,6 +1759,10 @@ impl App {
             self.history_dirty =
                 !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
         }
+        if !self.session_dirty {
+            return;
+        }
+        self.session_dirty = false;
         let s = self.snapshot_session();
         if let Some(ws) = self.workspaces.get_mut(self.ws_active) {
             ws.session = s.clone();
@@ -1840,7 +1859,10 @@ impl App {
                         v.title = t.clone();
                         self.history_dirty = true;
                     }
-                    self.tabs[i].title = t;
+                    if self.tabs[i].title != t {
+                        self.tabs[i].title = t;
+                        self.session_dirty = true;
+                    }
                 }
             }
             Ev::Source(id, url, new_doc) => {
@@ -1852,6 +1874,9 @@ impl App {
                     }
                     if new_doc && url_changed {
                         self.tabs[i].media.clear();
+                    }
+                    if url_changed {
+                        self.session_dirty = true;
                     }
                     self.tabs[i].url = url;
                     if host_changed {
@@ -1878,11 +1903,14 @@ impl App {
                         self.visit(i);
                         let host = host_of(&self.tabs[i].url).to_ascii_lowercase();
                         let dark_site = !host.is_empty() && store::is_allowed(&host, &self.dark_sites);
+                        let is_yt = crate::idm::is_ytdlp_page(&self.tabs[i].url).is_some();
                         if let Some(v) = &self.tabs[i].view {
                             if dark_site {
                                 v.set_force_dark(true);
                             }
-                            v.scan_media(id);
+                            if !is_yt {
+                                v.scan_media(id);
+                            }
                         }
                     }
                 }
@@ -1972,6 +2000,7 @@ impl App {
                     if self.split.is_some_and(|(l, r, _)| self.index(l).is_none() || self.index(r).is_none()) {
                         self.split = None;
                     }
+                    self.session_dirty = true;
                 }
             }
             Ev::Duplicate(id) => {
@@ -2003,6 +2032,7 @@ impl App {
                         self.tabs[i].group = 0;
                     }
                     self.reorder();
+                    self.session_dirty = true;
                     self.save_all();
                 }
             }
@@ -2013,6 +2043,7 @@ impl App {
                         self.tabs[i].pinned = false;
                     }
                     self.reorder();
+                    self.session_dirty = true;
                     self.save_all();
                 }
             }
@@ -2024,12 +2055,14 @@ impl App {
                     self.tabs[i].group = self.groups.len() as u8;
                     self.tabs[i].pinned = false;
                     self.reorder();
+                    self.session_dirty = true;
                     self.save_all();
                 }
             }
             Ev::Recolor(g, c) => {
                 if let Some(info) = g.checked_sub(1).and_then(|idx| self.groups.get_mut(idx as usize)) {
                     info.color = c;
+                    self.session_dirty = true;
                     self.save_all();
                 }
             }
@@ -2044,6 +2077,7 @@ impl App {
                 }
                 if let Some(info) = self.groups.get_mut(idx) {
                     info.collapsed = collapsing;
+                    self.session_dirty = true;
                     self.save_all();
                 }
             }
@@ -2156,7 +2190,10 @@ impl App {
                 }
                 paint = false;
             }
-            Ev::Save => self.save_all(),
+            Ev::Save => {
+                self.session_dirty = true;
+                self.save_all();
+            }
             Ev::Tick => {
                 self.ask_update();
                 self.refresh_exts();
@@ -2584,6 +2621,7 @@ impl App {
             }
             Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::ForceQuit => {
+                self.session_dirty = true;
                 self.save_all();
                 self.modals.push(Modal::Destroy);
             }
@@ -3024,14 +3062,20 @@ impl App {
         self.save_all();
         let mut changed = self.burn_out();
         if !self.minimized {
-            if self.tabs[self.active].page == Page::Memory {
-                if let Some(env) = &self.env {
-                    engine::refresh_process_hosts(env);
+            self.mem_tick = self.mem_tick.wrapping_add(1);
+            let on_mem_page = self.tabs[self.active].page == Page::Memory;
+            let over_now = self.set.mem_limit > 0 && self.mem_total() > self.set.mem_limit;
+            // Saat browsing normal, pindai tabel proses tiap 10 detik (hemat CPU); saat di halaman Memori / sedang padam / lewat batas, tiap 5 detik.
+            if on_mem_page || self.doused.is_some() || over_now || self.mem.is_empty() || self.mem_tick.is_multiple_of(2) {
+                if on_mem_page {
+                    if let Some(env) = &self.env {
+                        engine::refresh_process_hosts(env);
+                    }
                 }
+                let before = self.mem_total();
+                self.mem = engine::memory_report(self.env.as_ref());
+                changed |= before != self.mem_total();
             }
-            let before = self.mem_total();
-            self.mem = engine::memory_report(self.env.as_ref());
-            changed |= before != self.mem_total();
         }
         // Lava berubah hanya bila bergeser jelas, supaya wallpaper tidak dilukis bolak-balik.
         let level = self.heat() * 4.0;
@@ -3218,6 +3262,10 @@ impl App {
             }
             if on != t.shown {
                 v.show(on);
+                if !on && !t.audio && !t.pip && t.downloads == 0 {
+                    // Segera beri sinyal target memori rendah saat tab pindah ke latar (tanpa suspend/reload).
+                    v.set_low_memory(true);
+                }
                 t.shown = on;
                 t.seen = Instant::now();
             }
@@ -3395,6 +3443,7 @@ impl App {
         self.drag_start = None;
         self.drag_delta = (0, 0);
         if dragged {
+            self.session_dirty = true;
             self.save_all();
             self.focus_content();
             return;

@@ -561,7 +561,59 @@ pub struct View {
     suspended: Rc<Cell<bool>>,
     want_suspend: Rc<Cell<bool>>,
     ad_script: Rc<RefCell<Option<String>>>,
+    ad_filters: Cell<bool>,
     host: Rc<RefCell<String>>,
+    is_ext: Rc<Cell<bool>>,
+    is_ytdlp: Rc<Cell<bool>>,
+}
+
+/// Tolak cepat URL non-media (gambar, skrip, font, CSS, potongan HLS/DASH) sebelum memanggil COM Header IPC.
+fn fast_skip_media_uri(uri: &str) -> bool {
+    if !uri.starts_with("http://") && !uri.starts_with("https://") {
+        return true;
+    }
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let last = path.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = last.rsplit_once('.') {
+        let e = ext.to_ascii_lowercase();
+        if matches!(
+            e.as_str(),
+            "js" | "mjs"
+                | "css"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "svg"
+                | "ico"
+                | "avif"
+                | "bmp"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+                | "eot"
+                | "json"
+                | "xml"
+                | "html"
+                | "htm"
+                | "txt"
+                | "map"
+                | "wasm"
+                | "m3u8"
+                | "mpd"
+                | "ts"
+                | "m4s"
+                | "cmfv"
+                | "cmfa"
+                | "vtt"
+                | "srt"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for View {
@@ -582,7 +634,10 @@ impl View {
             suspended: Rc::new(Cell::new(false)),
             want_suspend: Rc::new(Cell::new(false)),
             ad_script: Rc::new(RefCell::new(None)),
+            ad_filters: Cell::new(false),
             host: Rc::new(RefCell::new(String::new())),
+            is_ext: Rc::new(Cell::new(false)),
+            is_ytdlp: Rc::new(Cell::new(false)),
         };
         v.hook(env, id)?;
         if id != POP_ID {
@@ -613,11 +668,15 @@ impl View {
                 t,
             )?;
             let host_src = self.host.clone();
+            let is_ext_src = self.is_ext.clone();
+            let is_yt_src = self.is_ytdlp.clone();
             web.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |w, a| {
                     if let (Some(w), Some(a)) = (w, a) {
                         let url = read(|p| w.Source(p));
                         *host_src.borrow_mut() = host_of(&url).to_ascii_lowercase();
+                        is_ext_src.set(url.starts_with("chrome-extension://"));
+                        is_yt_src.set(crate::idm::is_ytdlp_page(&url).is_some());
                         post(Ev::Source(id, url, flag(|p| a.IsNewDocument(p))));
                     }
                     Ok(())
@@ -851,38 +910,28 @@ impl View {
                 )?;
             }
             // Filter per domain dicocokkan di proses mesin, jadi permintaan biasa tidak melambat.
-            // Jangan pasang pemblokir iklan pada jendela popup ekstensi agar API internal ekstensi tidak terganggu.
+            // Pasang filter hanya bila adblock menyala (atau nanti saat dinyalakan), dan tidak pada popup ekstensi.
             if id != POP_ID {
-                for d in BLOCKED {
-                    for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
-                        web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
-                    }
-                }
-                let custom: Vec<String> = CUSTOM_BLOCK.with(|c| c.borrow().clone());
-                for d in &custom {
-                    for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
-                        let _ = web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-                    }
+                if ADBLOCK.get() {
+                    self.ensure_ad_filters();
                 }
                 let env = env.clone();
                 let host_req = self.host.clone();
-                let web_req = web.clone();
+                let is_ext_req = self.is_ext.clone();
                 web.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
                         let Some(a) = a else { return Ok(()) };
-                        let doc_url = read(|p| web_req.Source(p));
-                        if doc_url.starts_with("chrome-extension://") {
+                        if !ADBLOCK.get() || is_ext_req.get() || is_host_allowed(&host_req.borrow()) {
                             return Ok(());
                         }
                         let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                         a.ResourceContext(&mut ctx)?;
+                        if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                            return Ok(());
+                        }
                         let req = a.Request()?;
                         let uri = read(|p| req.Uri(p));
-                        if ADBLOCK.get()
-                            && !is_host_allowed(&host_req.borrow())
-                            && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                            && (is_blocked(&uri) || is_custom_blocked(&uri))
-                        {
+                        if is_blocked(&uri) || is_custom_blocked(&uri) {
                             let r = env.CreateWebResourceResponse(
                                 None,
                                 403,
@@ -930,12 +979,17 @@ impl View {
                     );
                 }
                 if let Ok(w2) = web.cast::<ICoreWebView2_2>() {
+                    let is_yt_resp = self.is_ytdlp.clone();
                     let _ = w2.add_WebResourceResponseReceived(
                         &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+                            // Situs yang sudah ditangani yt-dlp (YouTube/TikTok/IG/X) tidak butuh sniffing IPC per chunk.
+                            if is_yt_resp.get() {
+                                return Ok(());
+                            }
                             let Some(args) = args else { return Ok(()) };
                             let Ok(req) = args.Request() else { return Ok(()) };
                             let uri = read(|p| req.Uri(p));
-                            if !uri.starts_with("http://") && !uri.starts_with("https://") {
+                            if fast_skip_media_uri(&uri) {
                                 return Ok(());
                             }
                             let Ok(resp) = args.Response() else { return Ok(()) };
@@ -1177,10 +1231,30 @@ impl View {
             self.web.CallDevToolsProtocolMethod(windows::core::w!("Emulation.setUserAgentOverride"), &HSTRING::from(meta.to_string()), None)
         }
     }
+    /// Pasang filter domain pemblokir iklan ke mesin WebView2 (sekali saja per tab).
+    fn ensure_ad_filters(&self) {
+        if self.ad_filters.replace(true) {
+            return;
+        }
+        unsafe {
+            for d in BLOCKED {
+                for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
+                    let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                }
+            }
+            let custom: Vec<String> = CUSTOM_BLOCK.with(|c| c.borrow().clone());
+            for d in &custom {
+                for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
+                    let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                }
+            }
+        }
+    }
     /// Pasang atau lepas skrip pembersih iklan untuk dokumen berikutnya dan halaman saat ini.
     pub fn set_adblock(&self, on: bool) {
         unsafe {
             if on {
+                self.ensure_ad_filters();
                 if self.ad_script.borrow().is_some() {
                     return;
                 }
@@ -1301,6 +1375,8 @@ impl View {
         let h = host_of(url).to_ascii_lowercase();
         *self.host.borrow_mut() = h.clone();
         let is_ext = url.starts_with("chrome-extension://");
+        self.is_ext.set(is_ext);
+        self.is_ytdlp.set(crate::idm::is_ytdlp_page(url).is_some());
         self.set_adblock(!is_ext && ADBLOCK.get() && !is_host_allowed(&h));
         unsafe { self.web.Navigate(&HSTRING::from(url)).is_ok() }
     }

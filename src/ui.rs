@@ -3209,6 +3209,7 @@ impl App {
                 if !name.trim().is_empty() {
                     if let Some(info) = self.groups.get_mut(g as usize - 1) {
                         info.name = name.trim().to_string();
+                        self.session_dirty = true;
                         self.save_all();
                     }
                 }
