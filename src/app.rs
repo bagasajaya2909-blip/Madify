@@ -1012,6 +1012,7 @@ impl App {
         self.hide_suggest();
         self.cur().seen = Instant::now();
         self.entered_page();
+        self.wake_visible_renderers();
         self.rebuild_list_rows();
     }
 
@@ -1905,17 +1906,19 @@ impl App {
                     self.wall = None;
                     self.thumbs.clear();
                     self.own_thumb = None;
+                    let mut any_av = false;
                     for t in &self.tabs {
-                        if !t.audio && !t.pip {
-                            if let Some(v) = &t.view {
-                                v.set_low_memory(true);
-                            }
+                        if t.audio || t.pip {
+                            any_av = true;
+                        } else if let Some(v) = &t.view {
+                            v.purge_memory(true);
+                            v.set_low_memory(true);
                         }
                     }
                     engine::trim_process();
-                    self.trim_background_renderers(true);
+                    self.trim_background_renderers(true, !any_av);
                     self.last_trim = Some(Instant::now());
-                    self.trim_due = None;
+                    self.trim_due = Some(Instant::now() + Duration::from_secs(2));
                 } else if !min && was_min {
                     if let Some(v) = &self.tabs[self.active].view {
                         v.set_low_memory(false);
@@ -1927,6 +1930,7 @@ impl App {
                             }
                         }
                     }
+                    self.wake_visible_renderers();
                 }
             }
             Ev::Moved => {
@@ -2244,12 +2248,14 @@ impl App {
                         }
                     } else if t.pinned && !t.shown && !t.audio && !t.pip && !t.loading && t.downloads == 0 {
                         if let Some(v) = &t.view {
+                            v.purge_memory(false);
                             v.set_low_memory(true);
                         }
                     }
                 }
                 engine::trim_process();
-                self.trim_background_renderers(false);
+                let any_av = self.tabs.iter().any(|t| t.audio || t.pip);
+                self.trim_background_renderers(false, !any_av);
                 self.trim_due = Some(Instant::now() + Duration::from_secs(2));
                 self.doused = Some((self.mem_total(), if n == 0 { Some(0) } else { None }, Instant::now()));
             }
@@ -2324,7 +2330,7 @@ impl App {
                         }
                     }
                     if slept {
-                        self.trim_background_renderers(false);
+                        self.trim_background_renderers(false, false);
                         self.trim_due = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
@@ -2654,8 +2660,26 @@ impl App {
         }
     }
 
-    /// Pangkas working set proses renderer WebView2 yang sedang menganggur tanpa melepas atau memuat ulang tab.
-    fn trim_background_renderers(&self, minimized: bool) {
+    /// Kembalikan prioritas penuh (keluar dari EcoQoS) bagi renderer milik tab aktif/Split View.
+    fn wake_visible_renderers(&self) {
+        let Some(env) = &self.env else { return };
+        let mut hosts = Vec::new();
+        let mut add = |u: &str| {
+            let h = host_of(u).to_ascii_lowercase();
+            if !h.is_empty() && !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        };
+        add(&self.tabs[self.active].url);
+        if let Some((li, ri, _)) = self.split_active() {
+            add(&self.tabs[li].url);
+            add(&self.tabs[ri].url);
+        }
+        engine::wake_active_renderers(env, hosts);
+    }
+
+    /// Pangkas working set & pasang EcoQoS pada proses renderer WebView2 yang menganggur tanpa memuat ulang tab.
+    fn trim_background_renderers(&self, minimized: bool, trim_aux: bool) {
         let Some(env) = &self.env else { return };
         let split_pair = self.split_active().map(|(l, r, _)| (l, r));
         let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
@@ -2673,7 +2697,7 @@ impl App {
                 }
             }
         }
-        engine::trim_idle_renderers(env, protected);
+        engine::trim_idle_renderers(env, protected, trim_aux);
     }
 
     /// Penghemat memori: tidurkan tab yang tidak dilihat dan tidak bersuara.
@@ -2719,8 +2743,11 @@ impl App {
             let idle = t.seen.elapsed();
             let Some(v) = &mut t.view else { continue };
             if t.pinned {
-                // Tab tersemat tidak ditidurkan/dilepas diam-diam, cukup diturunkan ke target memori rendah.
+                // Tab tersemat tidak ditidurkan/dilepas diam-diam, cukup kuras cache internal & target memori rendah.
                 if idle >= sleep {
+                    if over {
+                        v.purge_memory(false);
+                    }
                     v.set_low_memory(true);
                 }
                 continue;
@@ -2748,7 +2775,9 @@ impl App {
             if over {
                 engine::trim_process();
             }
-            self.trim_background_renderers(self.minimized);
+            let any_av = self.tabs.iter().any(|t| t.audio || t.pip);
+            let trim_aux = !any_av && (self.minimized || over);
+            self.trim_background_renderers(self.minimized, trim_aux);
             self.last_trim = Some(Instant::now());
         }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {

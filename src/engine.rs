@@ -5,7 +5,7 @@ use crate::gfx::Image;
 use crate::lang::tr;
 use crate::store::{host_of, is_allowed, is_blocked, BLOCKED};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,8 @@ thread_local! {
     pub static DL_CONNS: Cell<u8> = const { Cell::new(8) };
     /// Peta PID proses renderer -> daftar host yang terbuka di proses tersebut (untuk rincian RAM per situs).
     static PROC_HOSTS: RefCell<HashMap<u32, Vec<String>>> = RefCell::new(HashMap::new());
+    /// Daftar PID proses renderer yang sedang dipasang Windows Efficiency Mode (EcoQoS).
+    static ECO_PIDS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
 }
 
 /// Satu baris laporan memori: label tampil, ukuran memori privat (byte), dan host terkait (bila renderer).
@@ -62,6 +64,101 @@ fn trim_pid(pid: u32) {
             let _ = CloseHandle(h);
         }
     }
+}
+
+/// Pasang atau lepas Windows Efficiency Mode (EcoQoS) + prioritas rendah pada proses renderer WebView2.
+fn set_pid_eco(pid: u32, eco: bool) {
+    unsafe {
+        let access = PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION;
+        let Ok(h) = OpenProcess(access, false, pid) else { return };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if eco { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        };
+        let _ = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &state as *const _ as *const _,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = SetPriorityClass(h, if eco { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+        if eco {
+            let _ = EmptyWorkingSet(h);
+        }
+        let _ = CloseHandle(h);
+    }
+    ECO_PIDS.with(|s| {
+        let mut set = s.borrow_mut();
+        if eco {
+            set.insert(pid);
+        } else {
+            set.remove(&pid);
+        }
+    });
+}
+
+/// Kembalikan prioritas penuh pada proses renderer milik tab aktif/terlihat yang sebelumnya masuk EcoQoS.
+pub fn wake_active_renderers(env: &Env, active_hosts: Vec<String>) {
+    if active_hosts.is_empty() || ECO_PIDS.with(|s| s.borrow().is_empty()) {
+        return;
+    }
+    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+        return;
+    };
+    let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, list| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list else {
+            return Ok(());
+        };
+        unsafe {
+            let mut n = 0u32;
+            if list.Count(&mut n).is_err() {
+                return Ok(());
+            }
+            for i in 0..n {
+                let Ok(ext) = list.GetValueAtIndex(i) else { continue };
+                let Ok(info) = ext.ProcessInfo() else { continue };
+                let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
+                    continue;
+                }
+                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || pid <= 0 {
+                    continue;
+                }
+                let pid_u = pid as u32;
+                if !ECO_PIDS.with(|s| s.borrow().contains(&pid_u)) {
+                    continue;
+                }
+                let mut matches_active = false;
+                if let Ok(frames) = ext.AssociatedFrameInfos() {
+                    if let Ok(iter) = frames.GetIterator() {
+                        let mut has = BOOL(0);
+                        while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                            if let Ok(frame) = iter.GetCurrent() {
+                                let h = host_of(&read(|p| frame.Source(p))).to_ascii_lowercase();
+                                if active_hosts.iter().any(|ah| ah == &h) {
+                                    matches_active = true;
+                                    break;
+                                }
+                            }
+                            let mut moved = BOOL(0);
+                            if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if matches_active {
+                    set_pid_eco(pid_u, false);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
 }
 
 /// Tentukan apakah proses renderer dengan daftar host frame ini aman dipangkas working set-nya.
@@ -128,9 +225,10 @@ pub fn refresh_process_hosts(env: &Env) {
     let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
 }
 
-/// Pangkas working set proses renderer WebView2 yang sedang menganggur tanpa melepas atau memuat ulang tab.
-/// Proses yang memuat frame milik `protected_hosts` atau ekstensi (`chrome-extension://`) tidak disentuh.
-pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
+/// Pangkas working set & pasang EcoQoS pada proses renderer WebView2 yang sedang menganggur
+/// tanpa melepas/memuat ulang tab. Bila `trim_aux` benar (mis. saat minimize atau melewati batas RAM),
+/// working set proses GPU, Utility, dan Browser juga dipangkas tanpa mengubah QoS-nya.
+pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>, trim_aux: bool) {
     let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
         return;
     };
@@ -142,6 +240,7 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
             return Ok(());
         };
         let mut map = HashMap::new();
+        let mut alive = HashSet::new();
         unsafe {
             let mut n = 0u32;
             if list.Count(&mut n).is_err() {
@@ -154,9 +253,24 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
                 if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
                     continue;
                 }
-                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || pid <= 0 {
+                if pid <= 0 {
                     continue;
                 }
+                let pid_u = pid as u32;
+                if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                    if trim_aux
+                        && matches!(
+                            kind,
+                            COREWEBVIEW2_PROCESS_KIND_GPU
+                                | COREWEBVIEW2_PROCESS_KIND_UTILITY
+                                | COREWEBVIEW2_PROCESS_KIND_BROWSER
+                        )
+                    {
+                        trim_pid(pid_u);
+                    }
+                    continue;
+                }
+                alive.insert(pid_u);
                 let mut hosts = Vec::new();
                 let mut has_ext = false;
                 if let Ok(frames) = ext.AssociatedFrameInfos() {
@@ -182,13 +296,16 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>) {
                     }
                 }
                 if !has_ext && !hosts.is_empty() {
-                    map.insert(pid as u32, hosts.clone());
+                    map.insert(pid_u, hosts.clone());
                 }
                 if !has_ext && should_trim_renderer(&hosts, &protected_hosts) {
-                    trim_pid(pid as u32);
+                    set_pid_eco(pid_u, true);
+                } else if ECO_PIDS.with(|s| s.borrow().contains(&pid_u)) {
+                    set_pid_eco(pid_u, false);
                 }
             }
         }
+        ECO_PIDS.with(|s| s.borrow_mut().retain(|p| alive.contains(p)));
         PROC_HOSTS.with(|p| *p.borrow_mut() = map);
         Ok(())
     }));
@@ -317,9 +434,16 @@ pub fn create_env(dir: &Path, dns: &str) -> Res<()> {
     }
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
-        // Cache disk dibatasi 100 MB; tab dari situs yang sama berbagi satu proses.
-        let mut args = "--disk-cache-size=104857600 --process-per-site \
-                        --disable-features=msWebOOUI,msPdfOOUI".to_string();
+        // Tuning mesin Chromium untuk pemakaian RAM minimal tanpa mematikan fitur web modern:
+        // - Cache disk 100 MB, cache media 32 MB, berbagi proses per situs
+        // - V8 --optimize-for-size agar heap JS lebih ramping & GC lebih aktif
+        // - Matikan BFCache, Prerender2, SpareRenderer, dan layanan latar Edge yang tidak dipakai Madify
+        let mut args = "--disk-cache-size=104857600 --media-cache-size=33554432 --process-per-site \
+                        --js-flags=--optimize-for-size \
+                        --disable-background-networking --disable-component-update \
+                        --disable-domain-reliability --disable-sync --disable-breakpad \
+                        --no-first-run --metrics-recording-only \
+                        --disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,Translate,AutofillServerCommunication,OptimizationHints,MediaEngagementBypassAutoplayPolicies".to_string();
         if let Ok(extra) = std::env::var("MADIFY_ARGS") {
             args = extra; // untuk membandingkan setelan mesin
         }
@@ -358,6 +482,7 @@ pub struct View {
     web: ICoreWebView2,
     env: Env,
     suspended: Rc<Cell<bool>>,
+    want_suspend: Rc<Cell<bool>>,
     ad_script: Rc<RefCell<Option<String>>>,
     host: Rc<RefCell<String>>,
 }
@@ -378,6 +503,7 @@ impl View {
             web,
             env: env.clone(),
             suspended: Rc::new(Cell::new(false)),
+            want_suspend: Rc::new(Cell::new(false)),
             ad_script: Rc::new(RefCell::new(None)),
             host: Rc::new(RefCell::new(String::new())),
         };
@@ -970,6 +1096,7 @@ impl View {
     pub fn show(&mut self, on: bool) {
         unsafe {
             if on {
+                self.want_suspend.set(false);
                 if self.suspended.get() {
                     if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
                         let _ = w.Resume();
@@ -980,6 +1107,18 @@ impl View {
             }
             let _ = self.ctl.SetIsVisible(on);
         }
+    }
+    /// Minta Chromium membebaskan cache gambar/font/Skia & menjalankan GC V8 secara internal (tanpa reload).
+    pub fn purge_memory(&self, critical: bool) {
+        let param = if critical {
+            windows::core::w!(r#"{"level":"critical"}"#)
+        } else {
+            windows::core::w!(r#"{"level":"moderate"}"#)
+        };
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe {
+            self.web.CallDevToolsProtocolMethod(windows::core::w!("Memory.simulatePressureNotification"), param, &done)
+        };
     }
     pub fn set_low_memory(&self, low: bool) {
         unsafe {
@@ -995,18 +1134,42 @@ impl View {
             let _ = w.SetMemoryUsageTargetLevel(level);
         }
     }
-    /// Bekukan skrip dan timer halaman, lalu minta mesin melepas memori.
+    /// Minta Chromium membuang cache internal + GC V8 terlebih dulu, lalu bekukan skrip/timer (`TrySuspend`).
     pub fn suspend(&mut self) {
+        self.want_suspend.set(true);
         unsafe {
-            if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                let slot = self.suspended.clone();
-                let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
-                    slot.set(hr.is_ok() && ok);
-                    Ok(())
-                }));
-                let _ = w.TrySuspend(&h);
-            }
             self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            let web_cb = self.web.clone();
+            let slot = self.suspended.clone();
+            let want = self.want_suspend.clone();
+            let do_suspend = move |web: &ICoreWebView2, slot: Rc<Cell<bool>>| {
+                if let Ok(w) = web.cast::<ICoreWebView2_3>() {
+                    let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                        slot.set(hr.is_ok() && ok);
+                        Ok(())
+                    }));
+                    let _ = w.TrySuspend(&h);
+                }
+            };
+            let web_done = web_cb.clone();
+            let slot_done = slot.clone();
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+                if want.get() {
+                    do_suspend(&web_done, slot_done.clone());
+                }
+                Ok(())
+            }));
+            if self
+                .web
+                .CallDevToolsProtocolMethod(
+                    windows::core::w!("Memory.simulatePressureNotification"),
+                    windows::core::w!(r#"{"level":"critical"}"#),
+                    &done,
+                )
+                .is_err()
+            {
+                do_suspend(&web_cb, slot);
+            }
         }
     }
     pub fn mute(&self, on: bool) {
