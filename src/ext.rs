@@ -56,7 +56,7 @@ pub struct Ext {
 
 impl Ext {
     fn folder(&self, data_dir: &Path) -> PathBuf {
-        if let Some(slot) = self.slot.as_deref().filter(|s| store::wall_file(data_dir, s).is_some()) {
+        if let Some(slot) = self.slot.as_deref().filter(|s| crx::is_safe_slot(s) && store::wall_file(data_dir, s).is_some()) {
             crx::folder(data_dir, slot)
         } else {
             crx::folder(data_dir, &self.id)
@@ -116,7 +116,10 @@ impl App {
         }
         let list: Vec<Saved> = load(&self.dir, "ekstensi.json").unwrap_or_default();
         for s in list {
-            let slot_name = s.dir.as_deref().filter(|n| store::wall_file(&self.dir, n).is_some()).unwrap_or(&s.id);
+            if !crx::is_safe_slot(&s.id) {
+                continue;
+            }
+            let slot_name = s.dir.as_deref().filter(|n| crx::is_safe_slot(n) && store::wall_file(&self.dir, n).is_some()).unwrap_or(&s.id);
             let mut pending = None;
             // Pembaruan yang sudah diunduh dipasang di sini selagi mesin web belum menyala,
             // kecuali bila meminta izin baru (menunggu persetujuan pengguna).
@@ -184,12 +187,16 @@ impl App {
     }
 
     /// Samakan ekstensi di mesin web dengan daftar kita. Butuh satu tab situs yang menyala.
-    pub(super) fn sync_exts(&mut self) {
+    /// Mengembalikan `true` bila ada tab non-burn yang tersinkron ke WebView2.
+    pub(super) fn sync_exts(&mut self) -> bool {
         if self.exts.is_empty() || self.private {
-            return;
+            return false;
         }
-        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else { return };
+        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else {
+            return false;
+        };
         v.sync_exts(self.exts.iter().map(|e| (e.id.clone(), e.folder(&self.dir), e.on, e.gone)).collect());
+        true
     }
 
     fn ext_job(&mut self, f: impl FnOnce() -> Option<crx::Msg> + Send + 'static) {
@@ -290,7 +297,9 @@ impl App {
                     Err(e) => return self.modals.push(Modal::Msg(e)),
                 }
                 self.save_exts();
-                self.sync_exts();
+                if !self.sync_exts() {
+                    self.modals.push(Modal::Msg(tr("Ekstensi disimpan. Buka tab situs biasa agar aktif di mesin web.").into()));
+                }
             }
             ExtEv::InstallFromStore(maybe_id, tab_id) => {
                 if self.private {
@@ -343,15 +352,25 @@ impl App {
                     self.exts[pos].origin = Some(path);
                     self.save_exts();
                     let folder = self.exts[pos].folder(&self.dir);
-                    if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
+                    let synced = if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
                         v.reload_ext(old_id, folder, on);
-                    }
-                    self.modals.push(Modal::Msg(trf("{} sudah dimuat ulang.", &[&name])));
+                        true
+                    } else {
+                        false
+                    };
+                    let msg = if synced {
+                        trf("{} sudah dimuat ulang.", &[&name])
+                    } else {
+                        trf("{} disimpan. Buka tab situs biasa untuk memuat ulang di mesin web.", &[&name])
+                    };
+                    self.modals.push(Modal::Msg(msg));
                     return;
                 }
                 self.push_ext(slot.clone(), true, false, true, Source::Folder, Some(path), Some(slot), info, None);
                 self.save_exts();
-                self.sync_exts();
+                if !self.sync_exts() {
+                    self.modals.push(Modal::Msg(tr("Ekstensi disimpan. Buka tab situs biasa agar aktif di mesin web.").into()));
+                }
             }
             ExtEv::Reload(id) => {
                 let Some(pos) = self.exts.iter().position(|e| e.id == id && !e.gone && e.source == Source::Folder) else { return };
@@ -369,10 +388,18 @@ impl App {
                         self.exts[pos].icon = icon;
                         self.save_exts();
                         let folder = self.exts[pos].folder(&self.dir);
-                        if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
+                        let synced = if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
                             v.reload_ext(id, folder, on);
-                        }
-                        self.modals.push(Modal::Msg(trf("{} sudah dimuat ulang.", &[&name])));
+                            true
+                        } else {
+                            false
+                        };
+                        let msg = if synced {
+                            trf("{} sudah dimuat ulang.", &[&name])
+                        } else {
+                            trf("{} disimpan. Buka tab situs biasa untuk memuat ulang di mesin web.", &[&name])
+                        };
+                        self.modals.push(Modal::Msg(msg));
                     }
                     Err(e) => self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dipasang.")))),
                 }
@@ -442,8 +469,10 @@ impl App {
                 }
                 self.save_exts();
                 let key = old_slot.as_deref().unwrap_or(&id);
-                let _ = std::fs::remove_dir_all(crx::folder(&self.dir, key));
-                crx::discard(&self.dir, key);
+                if crx::is_safe_slot(key) {
+                    let _ = std::fs::remove_dir_all(crx::folder(&self.dir, key));
+                    crx::discard(&self.dir, key);
+                }
             }
             ExtEv::Remove(id) => {
                 if let Some(e) = self.exts.iter_mut().find(|e| e.id == id) {
@@ -455,7 +484,9 @@ impl App {
                     self.ext_detail = None;
                 }
                 self.save_exts();
-                self.sync_exts();
+                if !self.sync_exts() {
+                    self.modals.push(Modal::Msg(tr("Ekstensi ditandai terhapus. Buka tab situs biasa agar dilepas dari mesin web.").into()));
+                }
             }
             ExtEv::Open(id) => self.open_ext(&id),
             ExtEv::Pin(id) => {
@@ -469,7 +500,9 @@ impl App {
                     e.on = !e.on;
                 }
                 self.save_exts();
-                self.sync_exts();
+                if !self.sync_exts() {
+                    self.modals.push(Modal::Msg(tr("Perubahan ekstensi disimpan. Buka tab situs biasa agar diterapkan di mesin web.").into()));
+                }
             }
             ExtEv::Confirm(id) => self.modals.push(Modal::AskExtGone(id)),
             ExtEv::Blur(h) => {
@@ -529,7 +562,9 @@ impl App {
                     SWITCH => {
                         e.on = !e.on;
                         self.save_exts();
-                        self.sync_exts();
+                        if !self.sync_exts() {
+                            self.modals.push(Modal::Msg(tr("Perubahan ekstensi disimpan. Buka tab situs biasa agar diterapkan di mesin web.").into()));
+                        }
                     }
                     PIN => {
                         e.pin = !e.pin;
@@ -549,7 +584,11 @@ impl App {
                     }
                     SHOW_DIR => {
                         let p = e.origin.clone().unwrap_or_else(|| e.folder(&self.dir));
-                        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                        let root = std::env::var_os("SystemRoot")
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                        let _ = std::process::Command::new(root.join("explorer.exe")).arg(p).spawn();
                     }
                     _ => {}
                 }
@@ -678,7 +717,16 @@ impl App {
     fn paint_ext_pending(&mut self, c: &Canvas, i: usize, x: i32, y: i32, w: i32) -> i32 {
         let Some((new_ver, name, old_ver, added)) = self.exts.get(i).and_then(|e| {
             let (new, added) = e.pending.as_ref()?;
-            Some((new.version.clone(), e.info.name.clone(), e.info.version.clone(), added.clone()))
+            let display_added = if added.is_empty() {
+                new.wants()
+                    .iter()
+                    .filter(|w| !e.info.wants().contains(w))
+                    .cloned()
+                    .collect()
+            } else {
+                added.clone()
+            };
+            Some((new.version.clone(), e.info.name.clone(), e.info.version.clone(), display_added))
         }) else {
             return y;
         };

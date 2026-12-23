@@ -66,13 +66,15 @@ fn random() -> Result<String, String> {
 
 pub fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    let _ = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    let status = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    assert!(status.is_ok(), "BCryptGenRandom gagal: {status:?}");
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 pub fn sha256(s: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, s, &mut out) };
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, s, &mut out) };
+    assert!(status.is_ok(), "BCryptHash SHA-256 gagal: {status:?}");
     out
 }
 
@@ -192,7 +194,7 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
             return Err("sesi".into());
         }
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
-        let _ = WinHttpSetOption(Some(s.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy));
+        WinHttpSetOption(Some(s.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)).map_err(e)?;
         let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 30_000, 30_000);
         let c = H(WinHttpConnect(s.0, &HSTRING::from(u.host), u.port, 0));
         if c.0.is_null() {
@@ -206,9 +208,14 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
         if r.0.is_null() {
             return Err("koneksi".into());
         }
+        if headers.lines().any(|l| l.trim_start().to_ascii_lowercase().starts_with("authorization:")) {
+            let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).map_err(e)?;
+        }
         let h: Vec<u16> = headers.encode_utf16().collect();
         let data = (!body.is_empty()).then_some(body.as_ptr() as *const c_void);
-        WinHttpSendRequest(r.0, (!h.is_empty()).then_some(&h[..]), data, body.len() as u32, body.len() as u32, 0).map_err(e)?;
+        let body_len = u32::try_from(body.len()).map_err(|_| "terlalu besar".to_string())?;
+        WinHttpSendRequest(r.0, (!h.is_empty()).then_some(&h[..]), data, body_len, body_len, 0).map_err(e)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(e)?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(
@@ -216,6 +223,9 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
             Some(&mut code as *mut _ as *mut _), &mut n, std::ptr::null_mut(),
         )
         .map_err(e)?;
+        if code != 200 {
+            return Err(format!("HTTP {code}"));
+        }
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -228,9 +238,6 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
             if out.len() > max {
                 return Err("jawaban terlalu besar".into());
             }
-        }
-        if code != 200 {
-            return Err(format!("HTTP {code}"));
         }
         Ok(out)
     }

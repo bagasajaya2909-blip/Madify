@@ -67,6 +67,187 @@ pub fn has_media_tools() -> (bool, bool) {
     (has_tool("yt-dlp.exe"), has_tool("ffmpeg.exe"))
 }
 
+/// Pure-Rust SHA-256 (FIPS 180-4) untuk installer yang tidak mengaktifkan fitur kriptografi Win32.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h = [
+            h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d),
+            h[4].wrapping_add(e), h[5].wrapping_add(f), h[6].wrapping_add(g), h[7].wrapping_add(hh),
+        ];
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ct_eq_ascii_ci(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+fn parse_sha256_for(sums: &str, filename: &str) -> Option<String> {
+    for line in sums.lines() {
+        let mut it = line.split_whitespace();
+        let Some(hash) = it.next() else { continue };
+        let Some(name_raw) = it.next() else { continue };
+        let name = name_raw.trim_start_matches('*').trim_start_matches("./");
+        if is_sha256_hex(hash) && name.eq_ignore_ascii_case(filename) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_single_sha256(text: &str) -> Option<String> {
+    let hash = text.split_whitespace().next()?;
+    is_sha256_hex(hash).then(|| hash.to_ascii_lowercase())
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    if !is_sha256_hex(expected_hex) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let got = sha256_hex(&bytes);
+    ct_eq_ascii_ci(&got, expected_hex)
+}
+
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    for raw_line in listing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let first = line.chars().next().unwrap_or(' ');
+        if matches!(first, 'l' | 'h') {
+            return Err("Arsip mengandung symlink/hardlink".into());
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let rest_start = if parts.len() >= 9 {
+            8
+        } else if parts.len() >= 6 {
+            5
+        } else {
+            return Err("Format entri arsip tidak dikenali".into());
+        };
+        for tok in &parts[rest_start..] {
+            if tok.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err("Arsip mengandung path traversal (..)".into());
+            }
+            let tb = tok.as_bytes();
+            let has_drive = tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':';
+            if tok.starts_with('/') || tok.starts_with('\\') || has_drive {
+                return Err("Arsip mengandung path absolut".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_ffmpeg_zip(zip: &Path, ext_dir: &Path) -> Result<(), String> {
+    let tar = system32_exe("tar.exe");
+    let list_out = Command::new(&tar)
+        .args(["-tvf", &zip.to_string_lossy()])
+        .creation_flags(HIDDEN)
+        .output()
+        .map_err(|e| format!("Gagal memeriksa arsip ffmpeg: {e}"))?;
+    if !list_out.status.success() {
+        return Err("Arsip ffmpeg tidak dapat dibaca".into());
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    validate_tar_listing(&listing)?;
+    let _ = std::fs::create_dir_all(ext_dir);
+    let status = Command::new(&tar)
+        .args(["-xf", &zip.to_string_lossy(), "-C", &ext_dir.to_string_lossy()])
+        .creation_flags(HIDDEN)
+        .status()
+        .map_err(|e| format!("Gagal mengekstrak ffmpeg: {e}"))?;
+    if !status.success() {
+        return Err(format!("Ekstraksi ffmpeg gagal ({status})"));
+    }
+    Ok(())
+}
+
+fn curl_download(url: &str, out: &Path, timeout: &str) -> bool {
+    Command::new(system32_exe("curl.exe"))
+        .args(["-fsSL", "--connect-timeout", timeout, "-o", &out.to_string_lossy(), url])
+        .creation_flags(HIDDEN)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Pasang dependensi opsional Unduh Media (`yt-dlp.exe` dan `ffmpeg.exe`) per pengguna tanpa hak admin.
 /// Mengembalikan `(yt_ok, ff_ok)` dan tidak pernah menggagalkan pemasangan utama Madify.
 pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) -> (bool, bool) {
@@ -79,22 +260,19 @@ pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) 
         step(0.78);
         let target = tools.join("yt-dlp.exe");
         let tmp = tools.join("yt-dlp.exe.tmp");
-        let ok = Command::new("curl.exe")
-            .args([
-                "-fsSL",
-                "--connect-timeout",
-                "15",
-                "-o",
-                &tmp.to_string_lossy(),
-                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-            ])
-            .creation_flags(HIDDEN)
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok && std::fs::rename(&tmp, &target).is_ok() {
-            yt_ok = true;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+        let sums_tmp = tools.join("yt-dlp.sha256.tmp");
+        let expected = curl_download("https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS", &sums_tmp, "15")
+            .then(|| std::fs::read_to_string(&sums_tmp).ok())
+            .flatten()
+            .and_then(|txt| parse_sha256_for(&txt, "yt-dlp.exe"));
+        let _ = std::fs::remove_file(&sums_tmp);
+        if let Some(exp) = expected {
+            let ok = curl_download("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", &tmp, "15");
+            if ok && verify_file_sha256(&tmp, &exp) && std::fs::rename(&tmp, &target).is_ok() {
+                yt_ok = true;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -119,31 +297,23 @@ pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) 
         if wg_ok && has_tool("ffmpeg.exe") {
             ff_ok = true;
         } else {
-            // 2. Fallback: unduh paket esensial dan ekstrak hanya ffmpeg.exe ke folder tools Madify.
+            // 2. Fallback: unduh paket esensial, verifikasi SHA-256, lalu ekstrak hanya ffmpeg.exe ke folder tools Madify.
             let zip = tools.join("ffmpeg.zip");
+            let sha_tmp = tools.join("ffmpeg.zip.sha256.tmp");
             let ext_dir = tools.join("ff_tmp");
             let _ = std::fs::remove_dir_all(&ext_dir);
-            let dl_ok = Command::new("curl.exe")
-                .args([
-                    "-fsSL",
-                    "--connect-timeout",
-                    "20",
-                    "-o",
-                    &zip.to_string_lossy(),
-                    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-                ])
-                .creation_flags(HIDDEN)
-                .status()
-                .is_ok_and(|s| s.success());
-            if dl_ok {
-                let _ = std::fs::create_dir_all(&ext_dir);
-                let _ = Command::new("tar.exe")
-                    .args(["-xf", &zip.to_string_lossy(), "-C", &ext_dir.to_string_lossy()])
-                    .creation_flags(HIDDEN)
-                    .status();
-                if let Some(found) = find_ffmpeg_in(&ext_dir) {
-                    if std::fs::rename(&found, tools.join("ffmpeg.exe")).is_ok() {
-                        ff_ok = true;
+            let expected = curl_download("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256", &sha_tmp, "15")
+                .then(|| std::fs::read_to_string(&sha_tmp).ok())
+                .flatten()
+                .and_then(|txt| parse_single_sha256(&txt));
+            let _ = std::fs::remove_file(&sha_tmp);
+            if let Some(exp) = expected {
+                let dl_ok = curl_download("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip", &zip, "20");
+                if dl_ok && verify_file_sha256(&zip, &exp) && extract_ffmpeg_zip(&zip, &ext_dir).is_ok() {
+                    if let Some(found) = find_ffmpeg_in(&ext_dir) {
+                        if std::fs::rename(&found, tools.join("ffmpeg.exe")).is_ok() {
+                            ff_ok = true;
+                        }
                     }
                 }
             }
@@ -278,9 +448,22 @@ pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, statu
     Ok(exe)
 }
 
+fn is_valid_update_target(exe: &Path, install_home: &Path) -> bool {
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("madify.exe")) {
+        return false;
+    }
+    let (Ok(canon_exe), Ok(canon_home)) = (std::fs::canonicalize(exe), std::fs::canonicalize(install_home)) else {
+        return false;
+    };
+    canon_exe == canon_home.join("Madify.exe")
+        || (canon_exe.parent() == Some(canon_home.as_path())
+            && canon_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("madify.exe")))
+}
+
 /// Ganti exe yang memanggil pembaruan setelah ia tertutup. Pintasan dan data tidak disentuh.
 pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
-    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("madify.exe")) || !exe.exists() {
+    let dir = home();
+    if !exe.exists() || !is_valid_update_target(exe, &dir) {
         return Err(exe.display().to_string());
     }
     if !free(exe, Duration::from_secs(20)) {
@@ -289,8 +472,8 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
     step(0.4);
     put(exe)?;
     step(0.8);
-    if exe == home().join("Madify.exe") {
-        let _ = std::env::current_exe().and_then(|me| std::fs::copy(me, home().join("Uninstall.exe")));
+    if is_valid_update_target(exe, &dir) {
+        let _ = std::env::current_exe().and_then(|me| std::fs::copy(me, dir.join("Uninstall.exe")));
         set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
     }
     step(1.0);
@@ -313,9 +496,18 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
     let un = dir.join("Uninstall.exe");
     if std::env::current_exe().is_ok_and(|me| me == un) {
         // Mode diam-diam berjalan langsung dari sini. Exe yang berjalan tidak bisa dihapus, tapi bisa dipindah.
-        let aside = dir.with_file_name(format!("madify-uninstall-{}.exe", std::process::id()));
-        std::fs::rename(&un, &aside).map_err(|e| e.to_string())?;
-        delete_later(&aside);
+        let name = format!("madify-uninstall-{}.exe", std::process::id());
+        let aside = std::env::temp_dir().join(&name);
+        let moved = match std::fs::rename(&un, &aside) {
+            Ok(()) => aside,
+            Err(_) => {
+                // Fallback lintas-volume saat %TEMP% berada di drive berbeda dari folder instalasi.
+                let same_dir = dir.join(&name);
+                std::fs::rename(&un, &same_dir).map_err(|e| e.to_string())?;
+                same_dir
+            }
+        };
+        delete_later(&moved);
     } else {
         // Uninstall.exe yang asli baru saja menutup diri; beri waktu sebentar.
         free(&un, Duration::from_secs(5));
@@ -351,15 +543,18 @@ pub fn move_to_temp() -> bool {
     std::fs::copy(&me, &copy).is_ok() && Command::new(&copy).arg("--uninstall").spawn().is_ok()
 }
 
-fn delete_later(exe: &Path) {
-    let ok = exe.file_name().is_some_and(|n| {
+fn is_uninstall_temp_name(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| {
         let s = n.to_string_lossy();
         s.starts_with("madify-uninstall-") && s.ends_with(".exe")
-    });
-    if !ok {
+    })
+}
+
+fn delete_later(exe: &Path) {
+    if !is_uninstall_temp_name(exe) {
         return;
     }
-    let _ = Command::new("cmd")
+    let _ = Command::new(system32_exe("cmd.exe"))
         .env("MADIFY_DEL", exe)
         .raw_arg("/v:on /c \"ping -n 3 127.0.0.1 >nul & del \"!MADIFY_DEL!\"\"")
         .creation_flags(HIDDEN)
@@ -373,5 +568,113 @@ pub fn forget_self() {
         if ours && me.parent() == Some(std::env::temp_dir().as_path()) {
             delete_later(&me);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parse_checksums_positive_and_negative() {
+        let valid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.exe\n\
+             {}  *yt-dlp.exe\n",
+            valid.to_ascii_uppercase()
+        );
+        assert_eq!(parse_sha256_for(&sums, "yt-dlp.exe"), Some(valid.to_string()));
+        assert_eq!(parse_sha256_for(&sums, "missing.exe"), None);
+        assert_eq!(parse_sha256_for("short  yt-dlp.exe\n", "yt-dlp.exe"), None);
+        assert_eq!(parse_sha256_for("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  yt-dlp.exe\n", "yt-dlp.exe"), None);
+
+        assert_eq!(parse_single_sha256(&format!("{valid} *ffmpeg-release-essentials.zip\n")), Some(valid.to_string()));
+        assert_eq!(parse_single_sha256("not-a-hash"), None);
+        assert_eq!(parse_single_sha256(""), None);
+    }
+
+    #[test]
+    fn update_target_rejects_outside_home() {
+        let base = std::env::temp_dir().join(format!("madify-setup-test-{}", std::process::id()));
+        let fake_home = base.join("home");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_exe = fake_home.join("Madify.exe");
+        let bad_exe = outside.join("Madify.exe");
+        let wrong_name = fake_home.join("other.exe");
+        std::fs::write(&good_exe, b"ok").unwrap();
+        std::fs::write(&bad_exe, b"bad").unwrap();
+        std::fs::write(&wrong_name, b"no").unwrap();
+
+        assert!(is_valid_update_target(&good_exe, &fake_home));
+        assert!(!is_valid_update_target(&bad_exe, &fake_home));
+        assert!(!is_valid_update_target(&wrong_name, &fake_home));
+        assert!(!is_valid_update_target(&outside.join("..\\outside\\Madify.exe"), &fake_home));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_tar_listing_positif_dan_negatif() {
+        // Entri bsdtar normal (Windows tar.exe -tvf)
+        let ok_bsd = "\
+drwxrwxr-x  0 0      0           0 Jan  1  2026 ffmpeg-7.0/
+-rw-rw-r--  0 0      0       12345 Jan  1  2026 ffmpeg-7.0/bin/ffmpeg.exe
+";
+        assert!(validate_tar_listing(ok_bsd).is_ok());
+
+        // Entri GNU tar normal
+        let ok_gnu = "-rw-r--r-- root/root 1024 2026-01-01 12:00 ffmpeg/bin/ffmpeg.exe\n";
+        assert!(validate_tar_listing(ok_gnu).is_ok());
+
+        // Tolak symlink (l) dan hardlink (h)
+        assert!(validate_tar_listing("lrwxrwxrwx  0 0 0 0 Jan  1  2026 bad -> /etc/passwd\n").is_err());
+        assert!(validate_tar_listing("hrw-rw-r--  0 0 0 0 Jan  1  2026 bad -> target.exe\n").is_err());
+
+        // Tolak path traversal (..)
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 ../evil.exe\n").is_err());
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 a/..\\evil.exe\n").is_err());
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 dir/sub/../../evil.exe\n").is_err());
+
+        // Tolak path absolut Unix, Windows, dan drive letter
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 /etc/passwd\n").is_err());
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 \\Windows\\System32\\evil.dll\n").is_err());
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 C:\\Temp\\evil.exe\n").is_err());
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 C:/Temp/evil.exe\n").is_err());
+
+        // Tolak format tidak dikenali
+        assert!(validate_tar_listing("garbage\n").is_err());
+    }
+
+    #[test]
+    fn system32_exe_resolves_system32_path() {
+        let p = system32_exe("tar.exe");
+        assert!(p.ends_with(Path::new("System32").join("tar.exe")));
+    }
+
+    #[test]
+    fn uninstall_temp_name_positif_dan_negatif() {
+        assert!(is_uninstall_temp_name(Path::new("madify-uninstall-1234.exe")));
+        assert!(is_uninstall_temp_name(Path::new("C:\\Temp\\madify-uninstall-99.exe")));
+        assert!(!is_uninstall_temp_name(Path::new("Uninstall.exe")));
+        assert!(!is_uninstall_temp_name(Path::new("madify-uninstall-1234.bat")));
+        assert!(!is_uninstall_temp_name(Path::new("evil-madify-uninstall-1234.exe")));
+        assert!(!is_uninstall_temp_name(Path::new("madify-uninstall-1234.exe.bak")));
+        assert!(!is_uninstall_temp_name(Path::new("")));
     }
 }

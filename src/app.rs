@@ -16,11 +16,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller, ICoreWebView2DownloadOperation};
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -66,7 +67,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader,
+    Pip, SideTabs, Extensions, Reader, Translate,
     PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot, ShotCopy, ShotFull,
 }
 
@@ -248,6 +249,7 @@ pub enum Ev {
     ExportBookmarks(PathBuf),
     BackupProfile(PathBuf),
     RestoreProfile(PathBuf),
+    PickImportBookmarks,
 }
 
 pub enum Modal {
@@ -280,6 +282,7 @@ pub enum Modal {
     PickExportBookmarks,
     PickBackupSave,
     PickBackupOpen,
+    PickImportBookmarks,
     Meter,
     PickImage,
     AddDl,
@@ -444,6 +447,8 @@ pub struct App {
     history_dirty: bool,
     session_dirty: bool,
     mem_tick: u8,
+    save_tick: u8,
+    ram_cache_changed: bool,
     saved_session: String,
     saved_ws: String,
     workspaces: Vec<store::Workspace>,
@@ -492,6 +497,10 @@ pub struct App {
     backbuf: Option<Surface>,
     sidebuf: Option<Surface>,
     partbuf: Option<Surface>,
+    popbuf: std::cell::RefCell<Option<Surface>>,
+    suggbuf: std::cell::RefCell<Option<Surface>>,
+    google_ready: bool,
+    wall_custom_ok: bool,
     painting: Option<std::sync::mpsc::Receiver<Painted>>,
     mem: Vec<engine::MemRow>,
     minute: u16,
@@ -500,8 +509,8 @@ pub struct App {
     pop: Option<ui::Pop>,
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
-    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only, strip tracking, autofill, simpan sandi, pratinjau tautan.
-    tog: [f32; 11],
+    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only, strip tracking, autofill, simpan sandi, pratinjau tautan, cache di RAM.
+    tog: [f32; 12],
     side_scroll: i32,
     /// Lebar tombol "Pasang di Madify" di kotak alamat.
     offer_w: i32,
@@ -650,6 +659,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_HOME => Home,
             VK_D => FocusUrl,
             VK_P => Pip,
+            VK_T => Translate,
             _ => return None,
         },
         (false, false, false) => match v {
@@ -690,9 +700,11 @@ impl App {
         });
         let tog = [
             set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs,
-            set.https_only, set.strip_tracking, set.autofill, set.save_pass, set.status_bar,
+            set.https_only, set.strip_tracking, set.autofill, set.save_pass, set.status_bar, set.ram_cache,
         ]
         .map(|b| b as u8 as f32);
+        let google_ready = crate::google::config(&dir).is_some();
+        let wall_custom_ok = set.wallpaper.strip_prefix("file:").is_some_and(|n| store::wall_file(&dir, n).is_some());
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (dl_tx, dl_rx) = std::sync::mpsc::channel();
         let mut app = Self {
@@ -708,6 +720,8 @@ impl App {
             history_dirty: false,
             session_dirty: true,
             mem_tick: 0,
+            save_tick: 0,
+            ram_cache_changed: false,
             saved_session: String::new(),
             saved_ws: String::new(),
             workspaces: store::default_workspaces(Session::default()).list,
@@ -726,8 +740,8 @@ impl App {
             fav_order: VecDeque::new(),
             groups: Vec::new(),
             modals: vec![],
-            dpi: dpi as i32,
-            fonts: Fonts::new(dpi as i32),
+            dpi: dpi.max(96) as i32,
+            fonts: Fonts::new(dpi.max(96) as i32),
             dark: true,
             edit_brush: HBRUSH::default(),
             hits: vec![],
@@ -754,6 +768,10 @@ impl App {
             backbuf: None,
             sidebuf: None,
             partbuf: None,
+            popbuf: std::cell::RefCell::new(None),
+            suggbuf: std::cell::RefCell::new(None),
+            google_ready,
+            wall_custom_ok,
             painting: None,
             mem: vec![],
             minute: 99,
@@ -1138,13 +1156,13 @@ impl App {
             }
         } else if !self.env_creating {
             self.env_creating = true;
-            if let Err(e) = engine::create_env(&self.dir, &self.dns_url()) {
+            if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache) {
                 self.env_failed(&e);
             }
         }
     }
 
-    /// Tutup mesin web lalu nyalakan lagi, supaya pilihan DNS dipakai. Tab lain dimuat saat dibuka.
+    /// Tutup mesin web lalu nyalakan lagi, supaya pilihan DNS atau cache RAM dipakai. Tab lain dimuat saat dibuka.
     fn restart_engine(&mut self) {
         if self.dl_running() {
             self.modals.push(Modal::Msg(tr("Tunggu unduhan selesai dulu, lalu coba lagi.").into()));
@@ -1162,7 +1180,8 @@ impl App {
         self.page_full = false;
         self.env = None;
         self.env_creating = true;
-        if let Err(e) = engine::create_env(&self.dir, &self.dns_url()) {
+        self.ram_cache_changed = false;
+        if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache) {
             self.env_failed(&e);
         }
     }
@@ -1307,6 +1326,9 @@ impl App {
     }
 
     fn open_page(&mut self, p: Page) {
+        if p == Page::Settings {
+            self.google_ready = crate::google::config(&self.dir).is_some();
+        }
         let url = p.info().map_or("madify://home", |x| x.1);
         if let Some(i) = self.tabs.iter().position(|t| t.page == p) {
             self.activate(i);
@@ -1464,6 +1486,27 @@ impl App {
         if !b.workspaces.list.is_empty() {
             self.workspaces = b.workspaces.list;
             self.ws_active = b.workspaces.active.min(self.workspaces.len() - 1);
+            // Lepas seluruh WebView2 ruang kerja lama agar sesi hasil restore tidak tertimpa tab lama.
+            self.split = None;
+            self.close_find();
+            self.closed.clear();
+            self.tabs.clear();
+            self.groups.clear();
+            let next = self.workspaces[self.ws_active].session.clone();
+            for t in &next.tabs {
+                let i = self.add_tab(&t.url, &t.title);
+                self.tabs[i].pinned = t.pinned;
+                self.tabs[i].group = t.group;
+            }
+            self.groups = next.groups;
+            if self.tabs.is_empty() {
+                self.add_tab("madify://home", "");
+            }
+            self.active = next.active.min(self.tabs.len() - 1);
+            self.reorder();
+            self.activate(self.active);
+            engine::trim_process();
+            self.trim_due = Some(Instant::now() + Duration::from_secs(1));
         }
         self.save_settings();
         self.save_marks();
@@ -1623,15 +1666,20 @@ impl App {
     }
 
     fn reorder(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
         self.regroup();
-        let aid = self.tabs[self.active].id;
+        let Some(aid) = self.tabs.get(self.active).map(|t| t.id) else {
+            return;
+        };
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
         order.sort_by_key(|&i| (!self.tabs[i].pinned, self.tabs[i].group));
         if order.iter().enumerate().all(|(n, &i)| n == i) {
             return;
         }
         let mut old: Vec<Option<Tab>> = self.tabs.drain(..).map(Some).collect();
-        self.tabs = order.into_iter().map(|i| old[i].take().unwrap()).collect();
+        self.tabs = order.into_iter().filter_map(|i| old.get_mut(i).and_then(Option::take)).collect();
         self.active = self.index(aid).unwrap_or(0);
     }
 
@@ -1762,24 +1810,29 @@ impl App {
         if !self.session_dirty {
             return;
         }
-        self.session_dirty = false;
+        let mut ok = true;
         let s = self.snapshot_session();
         if let Some(ws) = self.workspaces.get_mut(self.ws_active) {
             ws.session = s.clone();
         }
         let raw = serde_json::to_string(&s).unwrap_or_default();
-        if raw != self.saved_session
-            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s)
-        {
-            self.saved_session = raw;
+        if raw != self.saved_session {
+            if Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s) {
+                self.saved_session = raw;
+            } else {
+                ok = false;
+            }
         }
         let ws_pack = store::Workspaces { active: self.ws_active, list: self.workspaces.clone() };
         let ws_raw = serde_json::to_string(&ws_pack).unwrap_or_default();
-        if ws_raw != self.saved_ws
-            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "workspaces.json", &ws_pack)
-        {
-            self.saved_ws = ws_raw;
+        if ws_raw != self.saved_ws {
+            if Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "workspaces.json", &ws_pack) {
+                self.saved_ws = ws_raw;
+            } else {
+                ok = false;
+            }
         }
+        self.session_dirty = !ok;
     }
 
     fn load_icons(&mut self) {
@@ -2105,6 +2158,7 @@ impl App {
             }
             Ev::Wallpaper(w) => {
                 self.set.wallpaper = w;
+                self.wall_custom_ok = self.set.wallpaper.strip_prefix("file:").is_some_and(|n| store::wall_file(&self.dir, n).is_some());
                 self.wall = None;
                 self.save_settings();
             }
@@ -2138,6 +2192,8 @@ impl App {
                     self.backbuf = None;
                     self.sidebuf = None;
                     self.partbuf = None;
+                    *self.popbuf.borrow_mut() = None;
+                    *self.suggbuf.borrow_mut() = None;
                     self.wall = None;
                     self.thumbs.clear();
                     self.own_thumb = None;
@@ -2176,7 +2232,7 @@ impl App {
                 paint = false;
             }
             Ev::Dpi(d) => {
-                self.dpi = d as i32;
+                self.dpi = (d as i32).max(96);
                 self.fonts = Fonts::new(self.dpi);
                 self.set_edit_font();
             }
@@ -2459,7 +2515,7 @@ impl App {
             }
             Ev::UrlBlur => self.hide_suggest(),
             Ev::SuggestClick(y) => {
-                let i = (y / self.s(40)).max(0) as usize;
+                let i = (y / self.s(40).max(1)).max(0) as usize;
                 if let Some(b) = self.sugg.get(i) {
                     let u = b.url.clone();
                     if let Some(ans) = u.strip_prefix("madify-copy:") {
@@ -2620,6 +2676,7 @@ impl App {
                 }
             }
             Ev::PickImage => self.modals.push(Modal::PickImage),
+            Ev::PickImportBookmarks => self.modals.push(Modal::PickImportBookmarks),
             Ev::ForceQuit => {
                 self.session_dirty = true;
                 self.save_all();
@@ -2943,7 +3000,7 @@ impl App {
                 }
             }
             Cmd::Palette => self.modals.push(Modal::Palette),
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot | Cmd::ShotCopy | Cmd::ShotFull => {
+            Cmd::Pip | Cmd::Reader | Cmd::Translate | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot | Cmd::ShotCopy | Cmd::ShotFull => {
                 let dark = self.dark;
                 let url = self.tabs[self.active].url.clone();
                 let mut new_zoom = None;
@@ -2952,6 +3009,10 @@ impl App {
                     (Page::Web, Some(v)) => match c {
                         Cmd::Pip => v.pip(t.id),
                         Cmd::Reader => v.reader(dark),
+                        Cmd::Translate => {
+                            let target = if lang::code() == "en" { "en" } else { "id" };
+                            v.translate(target);
+                        }
                         Cmd::Print => v.print(),
                         Cmd::DevTools => v.devtools(),
                         Cmd::Screenshot | Cmd::ShotFull => {
@@ -3061,7 +3122,10 @@ impl App {
 
     /// Penghemat memori: tidurkan tab yang tidak dilihat dan tidak bersuara.
     fn tick(&mut self) -> bool {
-        self.save_all();
+        if !self.set.ram_cache || self.save_tick.is_multiple_of(12) {
+            self.save_all();
+        }
+        self.save_tick = self.save_tick.wrapping_add(1);
         let mut changed = self.burn_out();
         if !self.minimized {
             self.mem_tick = self.mem_tick.wrapping_add(1);
@@ -3194,7 +3258,7 @@ impl App {
     }
 
     fn import(&mut self, file: &std::path::Path) {
-        let Some(new) = std::fs::read(file).ok().and_then(|b| crate::shell::read(&b)) else {
+        let Some(new) = crate::shell::read_any(file) else {
             self.modals.push(Modal::Msg(tr("Bookmark di browser itu tidak bisa dibaca.").into()));
             return;
         };
@@ -3217,6 +3281,7 @@ impl App {
             Ok(_) => {
                 let old = self.set.wallpaper.strip_prefix("file:").and_then(|n| store::wall_file(&self.dir, n));
                 self.set.wallpaper = format!("file:{name}");
+                self.wall_custom_ok = store::wall_file(&self.dir, &name).is_some();
                 self.wall = None;
                 self.save_settings();
                 if let (Some(old), false) = (old, self.private) {
@@ -3417,8 +3482,10 @@ impl App {
                 }
             }
             (1, Some(Hit::Mark(i))) => {
-                let u = self.marks[i].url.clone();
-                self.open_new(&u);
+                if let Some(b) = self.marks.get(i) {
+                    let u = b.url.clone();
+                    self.open_new(&u);
+                }
             }
             (2, Some(Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id))) => {
                 let m = self.index(id).is_some_and(|i| self.tabs[i].muted);
@@ -3694,15 +3761,32 @@ impl App {
 
     /// Judul, keterangan, teks kanan, bisa dihapus.
     fn row(&self, i: usize) -> (String, String, String, bool) {
-        let real = self.list_index(i).unwrap_or(i);
+        let Some(real) = self.list_index(i) else {
+            return (String::new(), String::new(), String::new(), false);
+        };
         match self.tabs[self.active].page {
             Page::History => {
-                let v = &self.history[self.history.len() - 1 - real];
+                let Some(v) = self
+                    .history
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|last| last.checked_sub(real))
+                    .and_then(|idx| self.history.get(idx))
+                else {
+                    return (String::new(), String::new(), String::new(), false);
+                };
                 (v.title.clone(), v.url.clone(), when(v.time), true)
             }
-            Page::Bookmarks => (self.marks[real].title.clone(), self.marks[real].url.clone(), String::new(), true),
+            Page::Bookmarks => {
+                let Some(b) = self.marks.get(real) else {
+                    return (String::new(), String::new(), String::new(), false);
+                };
+                (b.title.clone(), b.url.clone(), String::new(), true)
+            }
             _ => {
-                let m = &self.mem[i];
+                let Some(m) = self.mem.get(i) else {
+                    return (String::new(), String::new(), String::new(), false);
+                };
                 let title = if m.hosts.is_empty() { tr(&m.name).to_string() } else { m.name.clone() };
                 let sub = if m.hosts.is_empty() { String::new() } else { tr("Proses halaman web").to_string() };
                 (title, sub, format!("{:.1} MB", m.bytes as f64 / 1048576.0), false)
@@ -3814,6 +3898,11 @@ fn run_modal(m: Modal) {
                 dispatch(Ev::RestoreProfile(p));
             }
         }
+        Modal::PickImportBookmarks => {
+            if let Some(p) = pick_import_bookmarks(MAIN.get()) {
+                dispatch(Ev::Import(p));
+            }
+        }
         Modal::Msg(t) => unsafe {
             MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONINFORMATION);
         },
@@ -3830,6 +3919,30 @@ fn run_modal(m: Modal) {
     }
 }
 
+/// Dialog pilih berkas bookmark HTML (Netscape) atau JSON Chromium untuk diimpor.
+fn pick_import_bookmarks(owner: HWND) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let title = HSTRING::from(tr("Impor bookmark dari berkas"));
+    let filter: Vec<u16> = "HTML Bookmarks (*.html;*.htm)\0*.html;*.htm\0Chromium Bookmarks (*.json;*)\0*.json;*\0Semua berkas (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&buf[..n]).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3838,6 +3951,7 @@ mod tests {
     fn pintasan() {
         assert_eq!(map_key(VK_T.0, true, false, false), Some(Cmd::NewTab));
         assert_eq!(map_key(VK_T.0, true, true, false), Some(Cmd::Reopen));
+        assert_eq!(map_key(VK_T.0, false, false, true), Some(Cmd::Translate));
         assert_eq!(map_key(VK_E.0, true, true, false), Some(Cmd::Burn));
         assert_eq!(map_key(VK_F.0, true, false, false), Some(Cmd::Find));
         assert_eq!(map_key(VK_F3.0, false, false, false), Some(Cmd::FindNext));

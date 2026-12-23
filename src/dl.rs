@@ -43,6 +43,7 @@ pub struct Dl {
     yt_subs: bool,
     pending: Option<PendingStart>,
     probing: bool,
+    canceled: bool,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
     path: PathBuf,
@@ -264,7 +265,7 @@ impl App {
                 let conns = if d.conns == 0 { 8 } else { d.conns };
                 let job = idm::Job::from_saved(d.url.clone(), d.path.clone(), d.total.max(0) as u64, conns);
                 let mut dl = Dl {
-                    key: 0, op: None, turbo: Some(job), ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: Some(job), ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, canceled: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.total, state: State::Paused, why: "", err_msg: String::new(),
                     conns, active_conns: 0, segments: Vec::new(), can_resume: true,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -273,7 +274,7 @@ impl App {
                 self.dls.push(dl);
             } else {
                 self.dls.push(Dl {
-                    key: 0, op: None, turbo: None, ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, keep: true, path: d.path, host: d.host,
+                    key: 0, op: None, turbo: None, ytdlp: None, yt_note: String::new(), yt_tag: "", yt_subs: false, pending: None, probing: false, canceled: false, keep: true, path: d.path, host: d.host,
                     url: d.url, got: d.size, total: d.size, state: State::Done, why: "", err_msg: String::new(),
                     conns: d.conns, active_conns: 0, segments: Vec::new(), can_resume: false,
                     marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
@@ -319,6 +320,7 @@ impl App {
             yt_subs: false,
             pending: None,
             probing: false,
+            canceled: false,
             keep,
             path: PathBuf::new(),
             got: 0,
@@ -373,7 +375,7 @@ impl App {
                     if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
                         d.probing = false;
                         // Jika pengguna sudah membatalkan selama probe, jangan mulai Turbo.
-                        if d.state == State::Stopped {
+                        if d.canceled || d.state == State::Stopped {
                             continue;
                         }
                         if let Some(op) = d.op.take() {
@@ -410,6 +412,9 @@ impl App {
                 DlProbeResult::Fallback(key) => {
                     if let Some(d) = self.dls.iter_mut().find(|d| d.key == key) {
                         d.probing = false;
+                        if d.canceled || d.state == State::Stopped {
+                            continue;
+                        }
                         if let Some(op) = &d.op {
                             let _ = unsafe { op.Resume() };
                         }
@@ -456,6 +461,7 @@ impl App {
             yt_subs: false,
             pending,
             probing,
+            canceled: false,
             keep: !self.private,
             path: init_path,
             host: host_of(&u).into(),
@@ -511,6 +517,7 @@ impl App {
             yt_subs: subs,
             pending,
             probing,
+            canceled: false,
             keep: !self.private,
             path: init_path,
             host: host_of(&u).into(),
@@ -684,6 +691,7 @@ impl App {
                 }
             }
             2 => {
+                d.canceled = true;
                 if d.state == State::Queued {
                     d.pending = None;
                     d.state = State::Stopped;
@@ -697,8 +705,14 @@ impl App {
                 }
             }
             3 => {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", d.path.display())).spawn();
+                let p = HSTRING::from(d.path.as_path());
+                unsafe {
+                    let pidl = windows::Win32::UI::Shell::ILCreateFromPathW(&p);
+                    if !pidl.is_null() {
+                        let _ = windows::Win32::UI::Shell::SHOpenFolderAndSelectItems(pidl, None, 0);
+                        windows::Win32::UI::Shell::ILFree(Some(pidl));
+                    }
+                }
             }
             // Berkas yang ditahan pemeriksaan keamanan diputuskan di panel bawaan mesin.
             5 => {

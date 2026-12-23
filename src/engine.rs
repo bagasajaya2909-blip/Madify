@@ -463,7 +463,7 @@ fn write_dns(root: &Path, url: &str) -> bool {
     if now == Some(&want) || now.is_none() && url.is_empty() {
         return true;
     }
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(350);
     while root.join("lockfile").exists() {
         if std::time::Instant::now() > end {
             return false;
@@ -505,25 +505,44 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-pub fn create_env(dir: &Path, dns: &str) -> Res<()> {
+/// Susun argumen baris perintah Chromium. Bila `ram_cache` aktif, cache disk/media/shader
+/// dikecilkan untuk mengurangi penulisan SSD sambil tetap menjaga flag tuning RAM lainnya.
+pub(crate) fn chromium_args(ram_cache: bool) -> String {
+    let cache = if ram_cache {
+        "--disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache"
+    } else {
+        "--disk-cache-size=104857600 --media-cache-size=33554432"
+    };
+    format!(
+        "{cache} --process-per-site \
+         --js-flags=--optimize-for-size \
+         --disable-background-networking --disable-component-update \
+         --disable-domain-reliability --disable-sync --disable-breakpad \
+         --no-first-run --metrics-recording-only \
+         --disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,Translate,AutofillServerCommunication,OptimizationHints,MediaEngagementBypassAutoplayPolicies"
+    )
+}
+
+pub fn create_env(dir: &Path, dns: &str, ram_cache: bool) -> Res<()> {
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         // Tuning mesin Chromium untuk pemakaian RAM minimal tanpa mematikan fitur web modern:
-        // - Cache disk 100 MB, cache media 32 MB, berbagi proses per situs
+        // - Cache disk 100 MB (atau 1 byte di mode RAM cache), cache media 32 MB, berbagi proses per situs
         // - V8 --optimize-for-size agar heap JS lebih ramping & GC lebih aktif
         // - Matikan BFCache, Prerender2, SpareRenderer, dan layanan latar Edge yang tidak dipakai Madify
-        let mut args = "--disk-cache-size=104857600 --media-cache-size=33554432 --process-per-site \
-                        --js-flags=--optimize-for-size \
-                        --disable-background-networking --disable-component-update \
-                        --disable-domain-reliability --disable-sync --disable-breakpad \
-                        --no-first-run --metrics-recording-only \
-                        --disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,Translate,AutofillServerCommunication,OptimizationHints,MediaEngagementBypassAutoplayPolicies".to_string();
-        if let Ok(extra) = std::env::var("MADIFY_ARGS") {
-            args = extra; // untuk membandingkan setelan mesin
-        }
+        let args = {
+            #[cfg(debug_assertions)]
+            {
+                std::env::var("MADIFY_ARGS").unwrap_or_else(|_| chromium_args(ram_cache))
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                chromium_args(ram_cache)
+            }
+        };
         opts.set_additional_browser_arguments(args);
         opts.set_language(crate::lang::code().into());
         opts.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
@@ -561,18 +580,23 @@ pub struct View {
     suspended: Rc<Cell<bool>>,
     want_suspend: Rc<Cell<bool>>,
     ad_script: Rc<RefCell<Option<String>>>,
+    ad_pending: Rc<Cell<bool>>,
     ad_filters: Cell<bool>,
     host: Rc<RefCell<String>>,
     is_ext: Rc<Cell<bool>>,
     is_ytdlp: Rc<Cell<bool>>,
 }
 
-/// Tolak cepat URL non-media (gambar, skrip, font, CSS, potongan HLS/DASH) sebelum memanggil COM Header IPC.
+/// Tolak cepat URL non-media (gambar, skrip, font, CSS, API/GraphQL, potongan HLS/DASH) sebelum memanggil COM Header IPC.
 fn fast_skip_media_uri(uri: &str) -> bool {
     if !uri.starts_with("http://") && !uri.starts_with("https://") {
         return true;
     }
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let path_low = path.to_ascii_lowercase();
+    if path_low.contains("/api/") || path_low.contains("/graphql") {
+        return true;
+    }
     let last = path.rsplit('/').next().unwrap_or("");
     if let Some((_, ext)) = last.rsplit_once('.') {
         let e = ext.to_ascii_lowercase();
@@ -634,6 +658,7 @@ impl View {
             suspended: Rc::new(Cell::new(false)),
             want_suspend: Rc::new(Cell::new(false)),
             ad_script: Rc::new(RefCell::new(None)),
+            ad_pending: Rc::new(Cell::new(false)),
             ad_filters: Cell::new(false),
             host: Rc::new(RefCell::new(String::new())),
             is_ext: Rc::new(Cell::new(false)),
@@ -987,14 +1012,14 @@ impl View {
                                 return Ok(());
                             }
                             let Some(args) = args else { return Ok(()) };
-                            let Ok(req) = args.Request() else { return Ok(()) };
-                            let uri = read(|p| req.Uri(p));
-                            if fast_skip_media_uri(&uri) {
-                                return Ok(());
-                            }
                             let Ok(resp) = args.Response() else { return Ok(()) };
                             let mut code = 0i32;
                             if resp.StatusCode(&mut code).is_err() || (code != 200 && code != 206) {
+                                return Ok(());
+                            }
+                            let Ok(req) = args.Request() else { return Ok(()) };
+                            let uri = read(|p| req.Uri(p));
+                            if fast_skip_media_uri(&uri) {
                                 return Ok(());
                             }
                             let Ok(hdrs) = resp.Headers() else { return Ok(()) };
@@ -1255,12 +1280,15 @@ impl View {
         unsafe {
             if on {
                 self.ensure_ad_filters();
-                if self.ad_script.borrow().is_some() {
+                if self.ad_script.borrow().is_some() || self.ad_pending.get() {
                     return;
                 }
+                self.ad_pending.set(true);
                 let slot = self.ad_script.clone();
+                let pending = self.ad_pending.clone();
                 let web = self.web.clone();
                 let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id| {
+                    pending.set(false);
                     if hr.is_ok() && !id.is_empty() {
                         if ADBLOCK.get() {
                             *slot.borrow_mut() = Some(id);
@@ -1270,13 +1298,15 @@ impl View {
                     }
                     Ok(())
                 }));
-                let _ = self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &done);
+                if self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &done).is_err() {
+                    self.ad_pending.set(false);
+                }
             } else {
                 if let Some(id) = self.ad_script.borrow_mut().take() {
                     let _ = self.web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
                 }
                 let _ = self.web.ExecuteScript(
-                    windows::core::w!("document.getElementById('mad-ad-css')?.remove()"),
+                    windows::core::w!("try{window.__mad_ad_stop?.()}catch(e){}document.getElementById('mad-ad-css')?.remove()"),
                     None,
                 );
             }
@@ -1653,6 +1683,13 @@ impl View {
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
     }
+    /// Terjemahkan teks terlihat di halaman (Alt+T) atau kembalikan ke teks asli bila sudah aktif.
+    pub fn translate(&self, target_lang: &str) {
+        let js = translate_script(target_lang);
+        let ask = serde_json::json!({ "expression": js, "userGesture": true, "returnByValue": true });
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
+    }
     /// Cari teks di halaman: pakai API native `ICoreWebView2Find`, jatuh ke `window.find` bila runtime lama.
     pub fn find_start(&self, id: u64, term: &str, match_case: bool) {
         if term.is_empty() {
@@ -1819,7 +1856,9 @@ impl View {
     /// Tangkap tampilan halaman aktif lalu salin langsung sebagai gambar (`CF_BITMAP`) ke papan klip Windows.
     pub fn capture_clipboard(&self) {
         const MODE: u32 = 0x0000_1000 | 0x0000_0001 | 0x0000_0040;
-        let tmp = std::env::temp_dir().join(format!("madify-clip-{}.png", std::process::id()));
+        static NEXT_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("madify-clip-{}-{}.png", std::process::id(), seq));
         unsafe {
             let Ok(stream) = SHCreateStreamOnFileEx(&HSTRING::from(tmp.as_os_str()), MODE, 0, true, None) else {
                 post(Ev::ShotCopied(false));
@@ -1906,12 +1945,13 @@ if(!best||score(best)<400){let b=null,s=0;for(const e of document.querySelectorA
 if(!best||score(best)<200)return 'none';
 const title=(document.querySelector('h1')||{}).innerText||document.title||'';
 const art=best.cloneNode(true);
-art.querySelectorAll('script,style,noscript,iframe,object,embed,template,form,button,input,nav,aside,footer,header,[role=navigation],[aria-hidden=true]').forEach(x=>x.remove());
-const badUrl=v=>{const s=(v||'').trim().toLowerCase();return s.startsWith('javascript:')||s.startsWith('vbscript:')||(s.startsWith('data:')&&!s.startsWith('data:image/'));};
+art.querySelectorAll('script,style,noscript,iframe,object,embed,template,svg,math,base,meta,link,form,button,input,nav,aside,footer,header,[role=navigation],[aria-hidden=true]').forEach(x=>x.remove());
+const badUrl=v=>{const s=(v||'').replace(/[\u0000-\u0020]+/g,'').toLowerCase();return s.startsWith('javascript:')||s.startsWith('vbscript:')||(s.startsWith('data:')&&!s.startsWith('data:image/'));};
+const badSrcset=v=>String(v||'').split(',').some(p=>badUrl(p));
 art.querySelectorAll('*').forEach(e=>{
  for(const a of [...e.attributes]){
   const n=a.name.toLowerCase();
-  if(n.startsWith('on')||n==='srcdoc'||n==='class'||n==='width'||n==='height'||((n==='href'||n==='src'||n==='xlink:href'||n==='formaction')&&badUrl(a.value)))e.removeAttribute(a.name);
+  if(n.startsWith('on')||n==='srcdoc'||n==='style'||n==='class'||n==='width'||n==='height'||((n==='href'||n==='src'||n==='xlink:href'||n==='formaction'||n==='action'||n==='data'||n==='poster'||n==='background')&&badUrl(a.value))||(n==='srcset'&&badSrcset(a.value)))e.removeAttribute(a.name);
  }
  e.style.maxWidth='100%';
 });
@@ -1936,6 +1976,112 @@ const FORCE_DARK_ON_JS: &str = r#"(()=>{try{const ID='__madify_dark__';if(docume
 
 const FORCE_DARK_OFF_JS: &str = r#"(()=>{try{const s=document.getElementById('__madify_dark__');if(s)s.remove();}catch{}})()"#;
 
+/// Susun skrip penerjemah halaman dengan validasi & escaping `target_lang` yang aman.
+pub(crate) fn translate_script(target_lang: &str) -> String {
+    let t = target_lang.trim();
+    let safe = if !t.is_empty() && t.len() <= 16 && t.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+        t
+    } else {
+        "id"
+    };
+    let quoted = serde_json::to_string(safe).unwrap_or_else(|_| "\"id\"".into());
+    TRANSLATE_JS.replace("__TL__", &quoted)
+}
+
+const TRANSLATE_JS: &str = r#"(()=>{try{
+const PID='__madify_tr_pill__';
+const tl=__TL__;
+const restore=()=>{
+  const orig=window.__madify_tr_orig||[];
+  for(let i=0;i<orig.length;i++){try{orig[i][0].nodeValue=orig[i][1];}catch{}}
+  window.__madify_tr_orig=[];
+  window.__madify_tr_on=false;
+  const p=document.getElementById(PID);
+  if(p)p.remove();
+};
+if(window.__madify_tr_on){restore();return 'off';}
+window.__madify_tr_on=true;
+const SKIP={SCRIPT:1,STYLE:1,CODE:1,PRE:1,TEXTAREA:1,INPUT:1,NOSCRIPT:1,SVG:1,MATH:1,SELECT:1,OPTION:1};
+const nodes=[];
+const w=document.createTreeWalker(document.body||document.documentElement,NodeFilter.SHOW_TEXT,null);
+let n;
+while((n=w.nextNode())){
+  const el=n.parentElement;
+  if(!el||SKIP[el.tagName]||el.isContentEditable)continue;
+  if(el.closest&&el.closest('script,style,code,pre,textarea,input,noscript,svg,#'+PID))continue;
+  const raw=n.nodeValue||'';
+  const core=raw.trim();
+  if(!core||core.length<2)continue;
+  let cs;
+  try{cs=getComputedStyle(el);}catch{cs=null;}
+  if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.opacity==='0'))continue;
+  const lead=(raw.match(/^\s*/)||[''])[0];
+  const trail=(raw.match(/\s*$/)||[''])[0];
+  nodes.push({node:n,raw,core,lead,trail});
+}
+if(!nodes.length){window.__madify_tr_on=false;return 'empty';}
+const batches=[];
+let cur=[],len=0;
+for(const it of nodes){
+  const q=it.core.replace(/\r?\n+/g,' ');
+  if(cur.length&&len+q.length+1>1400){batches.push(cur);cur=[];len=0;}
+  cur.push({node:it.node,raw:it.raw,q,lead:it.lead,trail:it.trail});
+  len+=q.length+1;
+}
+if(cur.length)batches.push(cur);
+const showPill=()=>{
+  let p=document.getElementById(PID);
+  if(!p){
+    p=document.createElement('div');
+    p.id=PID;
+    p.setAttribute('style','position:fixed;right:14px;bottom:14px;z-index:2147483647;background:rgba(20,22,28,0.92);color:#f3f4f6;border:1px solid rgba(255,255,255,0.16);border-radius:999px;padding:7px 14px;font:500 12.5px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.35);cursor:pointer;backdrop-filter:blur(8px);user-select:none;');
+    p.addEventListener('click',restore);
+    (document.body||document.documentElement).appendChild(p);
+  }
+  p.textContent='Diterjemahkan ('+tl.toUpperCase()+') \u00b7 Alt+T untuk asli';
+};
+window.__madify_tr_orig=[];
+const run=async()=>{
+  let done=0;
+  for(let i=0;i<batches.length;i++){
+    if(!window.__madify_tr_on)return 'off';
+    const b=batches[i];
+    const joined=b.map(x=>x.q).join('\n');
+    try{
+      const url='https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl='+encodeURIComponent(tl)+'&dt=t&q='+encodeURIComponent(joined);
+      const r=await fetch(url);
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const d=await r.json();
+      const out=(d&&Array.isArray(d[0]))?d[0].map(x=>(x&&x[0])||'').join(''):'';
+      if(!out)throw new Error('empty');
+      const parts=out.split('\n');
+      if(parts.length===b.length){
+        for(let k=0;k<b.length;k++){
+          window.__madify_tr_orig.push([b[k].node,b[k].raw]);
+          b[k].node.nodeValue=b[k].lead+parts[k]+b[k].trail;
+          done++;
+        }
+      }else if(b.length===1){
+        window.__madify_tr_orig.push([b[0].node,b[0].raw]);
+        b[0].node.nodeValue=b[0].lead+out+b[0].trail;
+        done++;
+      }
+      if(i===0&&done>0)showPill();
+    }catch(err){
+      if(i===0){
+        window.__madify_tr_on=false;
+        location.href='https://translate.google.com/translate?sl=auto&tl='+encodeURIComponent(tl)+'&u='+encodeURIComponent(location.href);
+        return 'fallback';
+      }
+      break;
+    }
+  }
+  if(done>0&&window.__madify_tr_on)showPill();
+  return 'on';
+};
+return run();
+}catch(e){window.__madify_tr_on=false;return String(e);}})()"#;
+
 const MEDIA_SCAN_JS: &str = r#"(()=>{try{const out=new Set();const add=u=>{if(u&&/^https?:\/\//i.test(u)&&!/\/s\/search\/audio\//i.test(u))out.add(u);};const walk=d=>{for(const v of d.querySelectorAll('video,audio')){if(v.duration&&isFinite(v.duration)&&v.duration<8)continue;add(v.currentSrc);add(v.src);for(const s of v.querySelectorAll('source'))add(s.src);}for(const f of d.querySelectorAll('iframe')){try{if(f.contentDocument)walk(f.contentDocument);}catch{}}};walk(document);const sd=window.ytInitialPlayerResponse&&window.ytInitialPlayerResponse.streamingData;if(sd){for(const f of (sd.formats||[]).concat(sd.adaptiveFormats||[])){if(f&&typeof f.url==='string')add(f.url);}}return [...out].slice(0,12);}catch{return [];}})()"#;
 
 const PIP_JS: &str = r#"(async()=>{const all=[];const walk=d=>{all.push(...d.querySelectorAll('video'));
@@ -1952,6 +2098,9 @@ try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()
 /// pemutar membacanya, lalu lewati sisa iklan yang sempat muncul. Iklan audio Spotify tidak bisa
 /// dihapus dari sini karena bercampur dengan lagu di saluran yang sama; slot iklannya disembunyikan.
 const ADCLEAN: &str = r#"(()=>{try{
+if(window.__mad_ad_on)return;
+window.__mad_ad_on=1;
+var _iv=0,_ob=null,_dm=null,_mnt=null;
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
 if(yt){
  var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
@@ -1966,17 +2115,19 @@ if(sp){
 var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"]{display:none!important}';
 if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block{display:none!important}';
 if(sp)css+=' [data-testid="ad-slot-container"],[data-testid="hpto-container"],.ad-container,[aria-label="Advertisement"]{display:none!important}';
-var mount=function(){try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
+var mount=function(){try{if(!window.__mad_ad_on)return;var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
+_mnt=mount;
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
  var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
   if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
- setInterval(skip,250);
+ _iv=setInterval(skip,250);
 }else{
- var obs=function(){try{var q=false;new MutationObserver(function(){if(!q&&!document.getElementById("mad-ad-css")){q=true;setTimeout(function(){q=false;mount();},300);}}).observe(document.documentElement,{childList:true});}catch(e){}};
- if(document.documentElement)obs();else document.addEventListener("DOMContentLoaded",obs);
+ var obs=function(){try{if(!window.__mad_ad_on||!document.documentElement)return;var q=false;_ob=new MutationObserver(function(){if(!q&&!document.getElementById("mad-ad-css")){q=true;setTimeout(function(){q=false;mount();},300);}});_ob.observe(document.documentElement,{childList:true});}catch(e){}};
+ if(document.documentElement)obs();else{_dm=obs;document.addEventListener("DOMContentLoaded",obs);}
 }
+window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}window.__mad_ad_on=0;}catch(e){}};
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
@@ -2154,7 +2305,7 @@ pub fn memory_report(env: Option<&Env>) -> Vec<MemRow> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_renderer_hosts, should_trim_renderer};
+    use super::{chromium_args, format_renderer_hosts, should_trim_renderer, translate_script};
 
     #[test]
     fn pangkas_hanya_renderer_menganggur() {
@@ -2169,5 +2320,42 @@ mod tests {
         assert_eq!(format_renderer_hosts(&[]), "Mesin web: halaman");
         assert_eq!(format_renderer_hosts(&["youtube.com".into()]), "youtube.com");
         assert_eq!(format_renderer_hosts(&["a.com".into(), "b.com".into(), "c.com".into()]), "a.com, b.com (+1)");
+    }
+
+    #[test]
+    fn chromium_args_ram_cache() {
+        let normal = chromium_args(false);
+        assert!(normal.contains("--disk-cache-size=104857600"));
+        assert!(normal.contains("--media-cache-size=33554432"));
+        assert!(!normal.contains("--disable-gpu-shader-disk-cache"));
+        assert!(normal.contains("--process-per-site"));
+        assert!(normal.contains("--js-flags=--optimize-for-size"));
+        assert!(normal.contains("--disable-features="));
+
+        let ram = chromium_args(true);
+        assert!(ram.contains("--disk-cache-size=1"));
+        assert!(ram.contains("--media-cache-size=1"));
+        assert!(ram.contains("--disable-gpu-shader-disk-cache"));
+        assert!(!ram.contains("104857600"));
+        assert!(ram.contains("--process-per-site"));
+        assert!(ram.contains("--js-flags=--optimize-for-size"));
+        assert!(ram.contains("--disable-features="));
+    }
+
+    #[test]
+    fn translate_script_aman() {
+        let en = translate_script("en");
+        assert!(en.contains("const tl=\"en\";"));
+        assert!(!en.contains("__TL__"));
+        assert!(en.contains("translate.googleapis.com/translate_a/single"));
+        assert!(en.contains("translate.google.com/translate"));
+        // Karakter berbahaya atau di luar ASCII alpha/hyphen jatuh kembali ke "id".
+        let bad = translate_script("en\";alert(1);//");
+        assert!(bad.contains("const tl=\"id\";"));
+        assert!(!bad.contains("alert(1)"));
+        let empty = translate_script("   ");
+        assert!(empty.contains("const tl=\"id\";"));
+        let dash = translate_script("zh-CN");
+        assert!(dash.contains("const tl=\"zh-CN\";"));
     }
 }

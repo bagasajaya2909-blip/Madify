@@ -71,10 +71,15 @@ pub struct Surface {
 
 impl Surface {
     pub fn new(reference: HDC, w: i32, h: i32) -> Self {
+        let (w, h) = (w.max(1), h.max(1));
         unsafe {
             let dc = CreateCompatibleDC(Some(reference));
-            let bmp = CreateCompatibleBitmap(reference, w.max(1), h.max(1));
-            let old = SelectObject(dc, bmp.into());
+            let bmp = CreateCompatibleBitmap(reference, w, h);
+            let old = if !dc.is_invalid() && !bmp.is_invalid() {
+                SelectObject(dc, bmp.into())
+            } else {
+                HGDIOBJ::default()
+            };
             Self { dc, bmp, old, w, h }
         }
     }
@@ -91,7 +96,7 @@ impl Surface {
             },
             ..Default::default()
         };
-        if px.len() == (w * h) as usize {
+        if w > 0 && h > 0 && (w as usize).checked_mul(h as usize) == Some(px.len()) {
             unsafe {
                 SetDIBitsToDevice(s.dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, px.as_ptr() as *const _, &info, DIB_RGB_COLORS);
             }
@@ -115,9 +120,15 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bmp.into());
-            let _ = DeleteDC(self.dc);
+            if !self.dc.is_invalid() && !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
+            if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp.into());
+            }
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+            }
         }
     }
 }
@@ -127,12 +138,15 @@ pub struct Font(pub HFONT);
 impl Font {
     pub fn new(px: i32, weight: i32, icon: bool) -> Self {
         // Ikon Windows 11 bila ada; di Windows 10 pakai pendahulunya.
-        let has = |f: &str| {
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            std::path::Path::new(&root).join("Fonts").join(f).exists()
+        static HAS_FLUENT_ICONS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let has_fluent = || {
+            *HAS_FLUENT_ICONS.get_or_init(|| {
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                std::path::Path::new(&root).join("Fonts").join("SegoeIcons.ttf").exists()
+            })
         };
         let face = match icon {
-            true if has("SegoeIcons.ttf") => w!("Segoe Fluent Icons"),
+            true if has_fluent() => w!("Segoe Fluent Icons"),
             true => w!("Segoe MDL2 Assets"),
             _ => w!("Segoe UI"),
         };
@@ -221,7 +235,7 @@ impl Canvas {
         let inner = RECT { left: r.left + t, top: r.top + t, right: r.right - t, bottom: r.bottom - t };
         self.shape(r, argb, argb2, |p| {
             add_round(p, r, radius);
-            add_round(p, &inner, radius - t);
+            add_round(p, &inner, (radius - t).max(0));
         });
     }
 
@@ -258,6 +272,10 @@ impl Canvas {
 
     /// Busur setebal `t` di dalam `r`; sudut dalam derajat, 0 = kanan.
     pub fn arc(&self, r: &RECT, t: i32, argb: u32, start: f32, sweep: f32) {
+        let (w, h) = (r.right - r.left - t, r.bottom - r.top - t);
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let i = t / 2;
         unsafe {
             let mut pen = null_mut();
@@ -266,7 +284,7 @@ impl Canvas {
                 GdipSetPenStartCap(pen, LineCapRound);
                 GdipSetPenEndCap(pen, LineCapRound);
             }
-            GdipDrawArcI(self.g, pen, r.left + i, r.top + i, r.right - r.left - t, r.bottom - r.top - t, start, sweep);
+            GdipDrawArcI(self.g, pen, r.left + i, r.top + i, w, h, start, sweep);
             GdipDeletePen(pen);
         }
     }
@@ -330,23 +348,43 @@ impl Canvas {
         self.image(img, &rect((w - dw) / 2, (h - dh) / 2, dw, dh));
         unsafe { GdipSetInterpolationMode(self.g, InterpolationModeBilinear) };
     }
+}
 
+/// Encode `s` ke UTF-16 di dalam `buf` tanpa membelah surrogate pair; `None` bila melebihi kapasitas.
+fn encode_utf16_fit(s: &str, buf: &mut [u16]) -> Option<usize> {
+    let mut n = 0usize;
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if len > buf.len() - n {
+            return None;
+        }
+        let enc = ch.encode_utf16(&mut buf[n..n + len]);
+        n += enc.len();
+    }
+    Some(n)
+}
+
+impl Canvas {
     pub fn text(&self, s: &str, r: &RECT, font: &Font, rgb: u32, align: DRAW_TEXT_FORMAT) {
         if s.is_empty() {
             return;
         }
         let mut stack = [0u16; 256];
-        let mut n = 0usize;
-        for u in s.encode_utf16().take(256) {
-            stack[n] = u;
-            n += 1;
-        }
+        let mut heap: Vec<u16>;
+        let buf: &mut [u16] = match encode_utf16_fit(s, &mut stack) {
+            Some(n) => &mut stack[..n],
+            None => {
+                heap = s.encode_utf16().collect();
+                &mut heap[..]
+            }
+        };
         let mut r = *r;
         unsafe {
-            SelectObject(self.dc, font.0.into());
+            let old = SelectObject(self.dc, font.0.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, cr(rgb));
-            DrawTextW(self.dc, &mut stack[..n], &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, buf, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(self.dc, old);
         }
     }
 
@@ -355,10 +393,11 @@ impl Canvas {
         let mut buf: Vec<u16> = s.encode_utf16().take(1000).collect();
         let mut r = *r;
         unsafe {
-            SelectObject(self.dc, font.0.into());
+            let old = SelectObject(self.dc, font.0.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, cr(rgb));
             DrawTextW(self.dc, &mut buf, &mut r, DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(self.dc, old);
         }
     }
 
@@ -366,8 +405,9 @@ impl Canvas {
         let mut buf: Vec<u16> = s.encode_utf16().take(1000).collect();
         let mut r = rect(0, 0, w, 0);
         unsafe {
-            SelectObject(self.dc, font.0.into());
+            let old = SelectObject(self.dc, font.0.into());
             DrawTextW(self.dc, &mut buf, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(self.dc, old);
         }
         r.bottom
     }
@@ -376,16 +416,20 @@ impl Canvas {
         if s.is_empty() {
             return 0;
         }
-        let mut stack = [0u16; 200];
-        let mut n = 0usize;
-        for u in s.encode_utf16().take(200) {
-            stack[n] = u;
-            n += 1;
-        }
+        let mut stack = [0u16; 256];
+        let mut heap: Vec<u16>;
+        let buf: &mut [u16] = match encode_utf16_fit(s, &mut stack) {
+            Some(n) => &mut stack[..n],
+            None => {
+                heap = s.encode_utf16().collect();
+                &mut heap[..]
+            }
+        };
         let mut r = RECT::default();
         unsafe {
-            SelectObject(self.dc, font.0.into());
-            DrawTextW(self.dc, &mut stack[..n], &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            let old = SelectObject(self.dc, font.0.into());
+            DrawTextW(self.dc, buf, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(self.dc, old);
         }
         r.right
     }
@@ -394,5 +438,36 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe { GdipDeleteGraphics(self.g) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_utf16_fit_emoji_boundary() {
+        let mut buf = [0u16; 256];
+        // Tepat 256 ASCII code units -> muat.
+        let exact_ascii = "a".repeat(256);
+        assert_eq!(encode_utf16_fit(&exact_ascii, &mut buf), Some(256));
+
+        // 255 ASCII + 1 emoji (2 UTF-16 code units = 257 total) -> harus None, tidak membelah surrogate pair.
+        let mut split_emoji = "a".repeat(255);
+        split_emoji.push('\u{1F600}');
+        assert_eq!(encode_utf16_fit(&split_emoji, &mut buf), None);
+
+        // 254 ASCII + 1 emoji (2 UTF-16 code units = 256 total) -> muat utuh.
+        let mut exact_emoji = "a".repeat(254);
+        exact_emoji.push('\u{1F600}');
+        assert_eq!(encode_utf16_fit(&exact_emoji, &mut buf), Some(256));
+        let expected: Vec<u16> = exact_emoji.encode_utf16().collect();
+        assert_eq!(&buf[..256], expected.as_slice());
+
+        // 128 emoji (256 UTF-16 code units) -> muat; 129 emoji (258) -> None.
+        let emojis_128: String = std::iter::repeat('\u{1F525}').take(128).collect();
+        assert_eq!(encode_utf16_fit(&emojis_128, &mut buf), Some(256));
+        let emojis_129: String = std::iter::repeat('\u{1F525}').take(129).collect();
+        assert_eq!(encode_utf16_fit(&emojis_129, &mut buf), None);
     }
 }

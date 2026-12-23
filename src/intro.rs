@@ -53,11 +53,13 @@ impl App {
 
     pub(super) fn login(&mut self) {
         let Some(cfg) = google::config(&self.dir) else {
+            self.google_ready = false;
             self.modals.push(Modal::Msg(
                 tr("Login Google butuh berkas google.json dari Google Cloud di samping Madify.exe. Langkahnya ada di README.md.").into(),
             ));
             return;
         };
+        self.google_ready = true;
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.login = Some(Login { rx, stop: stop.clone() });
@@ -74,6 +76,7 @@ impl App {
     pub(super) fn login_done(&mut self) {
         let Some(r) = self.login.as_ref().and_then(|l| l.rx.try_recv().ok()) else { return };
         self.login = None;
+        self.google_ready = google::config(&self.dir).is_some();
         match r {
             Ok((a, photo)) => {
                 self.photo = None; // GDI+ mengunci berkas lama selama gambarnya dipakai
@@ -90,6 +93,7 @@ impl App {
     pub(super) fn logout(&mut self) {
         self.account = None;
         self.photo = None;
+        self.google_ready = google::config(&self.dir).is_some();
         for f in ["akun.json", "akun-foto"] {
             let _ = std::fs::remove_file(self.dir.join(f));
         }
@@ -119,7 +123,7 @@ impl App {
                 tr("Menunggu di browser…").to_string(), tr("Selesaikan login di browser yang baru terbuka").to_string(), "Batal", Hit::Logout, false,
             ),
             _ => {
-                let ready = google::config(&self.dir).is_some();
+                let ready = self.google_ready;
                 let sub = if ready { tr("Nama dan foto profilmu tampil di Madify") } else { tr("Login Google belum aktif: berkas google.json belum ada") };
                 (tr("Belum masuk").to_string(), sub.to_string(), "Masuk dengan Google", Hit::Login, ready)
             }

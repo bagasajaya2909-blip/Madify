@@ -264,12 +264,13 @@ fn nebula(x: f32, y: f32, ar: f32) -> Rgb {
 /// Lukis adegan ke piksel 0x00RRGGBB, dibagi ke beberapa thread.
 /// `heat` dan `phase` hanya dipakai Kawah.
 pub fn render(scene: usize, heat: f32, phase: usize, w: usize, h: usize) -> Vec<u32> {
+    let (w, h) = (w.max(1), h.max(1));
+    let Some(len) = w.checked_mul(h) else {
+        return Vec::new();
+    };
     let still = [bara, bara, aurora, batik, samudra, nebula][scene.min(NAMES.len() - 1)];
     let f = move |x: f32, y: f32, ar: f32| if scene == 0 { kawah(x, y, ar, heat, phase) } else { still(x, y, ar) };
-    let mut px = vec![0u32; w * h];
-    if px.is_empty() {
-        return px;
-    }
+    let mut px = vec![0u32; len];
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let rows = h.div_ceil(threads);
     let (k, ar) = (1.0 / h as f32, w as f32 / h as f32);
@@ -303,7 +304,8 @@ mod tests {
             let p = render(i, 0.5, 3, 160, 90);
             assert!(p.iter().any(|c| *c != p[0]), "{} polos", NAMES[i]);
         }
-        assert!(render(0, 0.5, 3, 0, 0).is_empty());
+        assert_eq!(render(0, 0.5, 3, 0, 0).len(), 1);
+        assert!(render(0, 0.5, 3, usize::MAX, 2).is_empty());
         // Kawah Hidup: panas dan jam benar-benar mengubah gambar.
         let k = render(0, 0.0, 3, 160, 90);
         assert!(k != render(0, 1.0, 3, 160, 90) && k != render(0, 0.0, phase(12), 160, 90));

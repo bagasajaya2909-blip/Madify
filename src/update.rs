@@ -1,6 +1,6 @@
 //! Pembaruan: baca rilis terbaru di GitHub, unduh installernya, dan cocokkan sidik SHA-256.
 //! Alamat repo diambil dari `repository` di Cargo.toml.
-use crate::google::{http, random_hex, sha256};
+use crate::google::{http, http_max, random_hex, sha256};
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,26 @@ pub enum Msg {
 }
 
 const SETUP: &str = "Madify-Setup.exe";
+const MAX_INSTALLER: usize = 200_000_000;
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+fn is_pe(raw: &[u8]) -> bool {
+    raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z'
+}
 
 /// (alamat API rilis, awalan alamat unduhan yang dipercaya)
 pub fn source() -> Option<(String, String)> {
@@ -55,15 +75,24 @@ pub fn check(api: &str, trusted: &str) -> Option<News> {
     let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(SETUP))?;
     let url = a.get("browser_download_url")?.as_str()?;
     let sha = a.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    if !valid_sha256(sha) {
+        return None;
+    }
     let ok = url.to_ascii_lowercase().starts_with(&trusted.to_ascii_lowercase());
     ok.then(|| News { version: tag.trim_start_matches(['v', 'V']).into(), url: url.into(), sha: sha.to_ascii_lowercase() })
 }
 
-/// Unduh installer ke `dir`. Berkas yang sidiknya tidak cocok tidak pernah ditulis.
+/// Unduh installer ke `dir`. Berkas yang sidiknya tidak cocok atau bukan PE tidak pernah ditulis.
 pub fn fetch(n: &News, dir: &Path) -> Result<(PathBuf, String), String> {
-    let raw = http("GET", &n.url, "", &[])?;
+    if !valid_sha256(&n.sha) {
+        return Err("SHA-256".into());
+    }
+    let raw = http_max("GET", &n.url, "", &[], MAX_INSTALLER)?;
+    if !is_pe(&raw) {
+        return Err("PE".into());
+    }
     let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
-    if got != n.sha {
+    if !ct_eq_hex(&got, &n.sha) {
         return Err("SHA-256".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -75,6 +104,9 @@ pub fn fetch(n: &News, dir: &Path) -> Result<(PathBuf, String), String> {
 
 /// Pastikan berkas installer di disk belum berubah sambil menguncinya dari penulisan, lalu jalankan.
 pub fn launch_verified(file: &Path, expected_sha: &str, current_exe: &Path) -> Result<(), String> {
+    if !valid_sha256(expected_sha) {
+        return Err("SHA-256".into());
+    }
     const FILE_SHARE_READ: u32 = 1;
     let mut locked = std::fs::OpenOptions::new()
         .read(true)
@@ -83,8 +115,11 @@ pub fn launch_verified(file: &Path, expected_sha: &str, current_exe: &Path) -> R
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     locked.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    if !is_pe(&raw) {
+        return Err("PE".into());
+    }
     let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
-    if got != expected_sha {
+    if !ct_eq_hex(&got, expected_sha) {
         return Err("SHA-256".into());
     }
     std::process::Command::new(file)

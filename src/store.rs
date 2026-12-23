@@ -70,6 +70,8 @@ pub struct Settings {
     pub save_pass: bool,
     /// Tampilkan pratinjau URL tujuan di pojok kiri bawah saat kursor mengarah ke tautan.
     pub status_bar: bool,
+    /// Simpan cache di RAM untuk mengurangi penulisan SSD (berlaku setelah mulai ulang).
+    pub ram_cache: bool,
 }
 
 impl Default for Settings {
@@ -105,6 +107,7 @@ impl Default for Settings {
             autofill: true,
             save_pass: true,
             status_bar: true,
+            ram_cache: false,
         }
     }
 }
@@ -240,7 +243,11 @@ pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
         Ok(v) => Some(v),
         Err(_) => {
             // Jangan sampai berkas rusak tertimpa diam-diam: simpan salinannya.
-            let _ = std::fs::rename(&path, dir.join(format!("{name}.rusak")));
+            let mut backup = dir.join(format!("{name}.rusak"));
+            if backup.exists() {
+                backup = dir.join(format!("{name}.{}.rusak", now()));
+            }
+            let _ = std::fs::rename(&path, backup);
             None
         }
     }
@@ -248,12 +255,34 @@ pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
 
 /// Tulis ke berkas sementara lalu ganti, supaya data lama aman bila gagal di tengah jalan.
 pub fn save<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
+    let raw = match serde_json::to_vec(value) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
     let tmp = dir.join(format!("{name}.tmp"));
-    serde_json::to_vec(value)
-        .ok()
-        .and_then(|raw| std::fs::write(&tmp, raw).ok())
-        .and_then(|_| std::fs::rename(&tmp, dir.join(name)).ok())
-        .is_some()
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&raw)?;
+        f.sync_all()?;
+        drop(f);
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let dst = dir.join(name);
+    for attempt in 0..3 {
+        if std::fs::rename(&tmp, &dst).is_ok() {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 pub fn now() -> u64 {
@@ -459,7 +488,7 @@ pub fn host_of(url: &str) -> &str {
 
 /// Tingkatkan `http://` ke `https://` saat Mode HTTPS-Only aktif, kecuali alamat lokal/LAN.
 pub fn upgrade_https(url: &str) -> String {
-    if url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+    if url.len() < 8 || url.get(..7).is_none_or(|p| !p.eq_ignore_ascii_case("http://")) {
         return url.to_string();
     }
     let host = host_of(url).to_ascii_lowercase();
@@ -478,12 +507,18 @@ pub fn upgrade_https(url: &str) -> String {
             return url.to_string();
         }
     }
-    format!("https://{}", &url[7..])
+    if let Some(rest) = url.get(7..) {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// Bersihkan parameter pelacak lintas situs (`utm_*`, `fbclid`, `gclid`, `si`, `igshid`, dll.) dari URL HTTP/HTTPS.
 pub fn strip_tracking_url(url: &str) -> String {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let has_http = url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let has_https = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !has_http && !has_https {
         return url.to_string();
     }
     let Some((base, after_q)) = url.split_once('?') else {
@@ -1072,5 +1107,39 @@ mod tests {
         assert!(loaded.list[0].session.tabs[0].pinned);
         assert_eq!(loaded.list[1].name, "Kerja");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn upgrade_https_utf8_dan_lokal() {
+        assert_eq!(upgrade_https("🔥🔥"), "🔥🔥");
+        assert_eq!(upgrade_https("🔥abcde"), "🔥abcde");
+        assert_eq!(upgrade_https("http://"), "http://");
+        assert_eq!(upgrade_https("http://contoh.id"), "https://contoh.id");
+        assert_eq!(upgrade_https("HTTP://CONTOH.ID/a"), "https://CONTOH.ID/a");
+        assert_eq!(upgrade_https("http://localhost:8080"), "http://localhost:8080");
+        assert_eq!(upgrade_https("http://192.168.1.1"), "http://192.168.1.1");
+    }
+
+    #[test]
+    fn ram_cache_default_dan_serde() {
+        let s = Settings::default();
+        assert!(!s.ram_cache);
+        let on = Settings { ram_cache: true, ..Default::default() };
+        let raw = serde_json::to_vec(&on).unwrap();
+        let back: Settings = serde_json::from_slice(&raw).unwrap();
+        assert!(back.ram_cache);
+        // Kompatibilitas mundur: JSON lama tanpa field `ram_cache` harus bernilai `false`.
+        let old: Settings = serde_json::from_slice(br#"{"engine":2,"adblock":false}"#).unwrap();
+        assert_eq!(old.engine, 2);
+        assert!(!old.adblock);
+        assert!(!old.ram_cache);
+    }
+
+    #[test]
+    fn strip_tracking_url_case_insensitive() {
+        assert_eq!(strip_tracking_url("HTTPS://example.com/?utm_source=x"), "HTTPS://example.com/");
+        assert_eq!(strip_tracking_url("HTTP://example.com/p?a=1&FBCLID=abc&b=2#sec"), "HTTP://example.com/p?a=1&b=2#sec");
+        assert_eq!(strip_tracking_url("HtTpS://example.com/?gclid=1"), "HtTpS://example.com/");
+        assert_eq!(strip_tracking_url("ftp://example.com/?utm_source=x"), "ftp://example.com/?utm_source=x");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "madify"
-version = "1.10.2"
+version = "1.11.0"
 edition = "2021"
 description = "A light web browser for Windows, written in Rust"
 repository = "https://github.com/bagasajaya2909-blip/Madify"
@@ -38,6 +38,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

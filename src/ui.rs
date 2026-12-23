@@ -153,7 +153,7 @@ impl App {
 
     // ---- animasi ----
 
-    fn toggles(&self) -> [bool; 11] {
+    fn toggles(&self) -> [bool; 12] {
         [
             self.set.adblock,
             self.set.bookmark_bar,
@@ -166,6 +166,7 @@ impl App {
             self.set.autofill,
             self.set.save_pass,
             self.set.status_bar,
+            self.set.ram_cache,
         ]
     }
 
@@ -378,10 +379,14 @@ impl App {
             return;
         }
         if self.intro.is_some() {
-            let buf = Surface::new(dc, r.right, r.bottom);
+            let buf = match self.backbuf.take() {
+                Some(b) if b.w == r.right && b.h == r.bottom => b,
+                _ => Surface::new(dc, r.right, r.bottom),
+            };
             self.hits.clear();
             self.paint_intro(&buf);
             buf.copy_to(dc, 0, 0);
+            self.backbuf = Some(buf);
             return;
         }
         let split_pair = self.split_active();
@@ -894,7 +899,7 @@ impl App {
     }
 
     fn group_label(&self, g: u8) -> String {
-        match self.groups.get(g as usize - 1) {
+        match g.checked_sub(1).and_then(|i| self.groups.get(i as usize)) {
             Some(info) if info.collapsed => {
                 let n = self.tabs.iter().filter(|t| t.group == g).count();
                 format!("{} {}", info.name, n)
@@ -913,7 +918,13 @@ impl App {
         let dpi = self.dpi;
         let s = move |v: i32| v * dpi / 96;
         let k = self.col();
-        let Some(col) = self.groups.get(g as usize - 1).map(|g| Self::GROUP_COLS[(g.color as usize - 1) % 6]) else { return };
+        let Some(col) = g
+            .checked_sub(1)
+            .and_then(|i| self.groups.get(i as usize))
+            .map(|g| Self::GROUP_COLS[g.color.saturating_sub(1) as usize % Self::GROUP_COLS.len()])
+        else {
+            return;
+        };
         let label = self.group_label(g);
         c.round(&r, s(9), 0x3300_0000 | (col & 0xff_ffff));
         c.round(&rect(r.left + s(9), r.top + s(12), s(9), s(9)), s(4), 0xff00_0000 | col);
@@ -1179,7 +1190,7 @@ impl App {
     fn paint_home(&mut self, buf: &Surface) {
         let (w, h) = (self.content.right.max(1), (self.content.bottom - self.content.top).max(1));
         let top = self.content.top;
-        self.prepare_wall(buf.dc, w, h);
+        self.prepare_wall(buf.dc, w.max(1), h.max(1));
         let c = Canvas::new(buf.dc);
         match &self.wall {
             Some((_, sf)) if sf.w == w && sf.h == h => sf.copy_to(buf.dc, 0, top),
@@ -1332,7 +1343,7 @@ impl App {
                 self.chip(&c, x + s(16), y + s(30), s(34), "\u{E790}");
                 c.text(tr("Wallpaper home page"), &rect(x + s(62), y + s(8), w - s(80), s(44)), &self.fonts.bold, k.text, LEFT);
                 self.make_thumbs(buf.dc, tw, th);
-                let own = self.set.wallpaper.strip_prefix("file:").filter(|n| store::wall_file(&self.dir, n).is_some()).map(str::to_string);
+                let own = self.set.wallpaper.strip_prefix("file:").filter(|_| self.wall_custom_ok).map(str::to_string);
                 if own.is_some() && self.own_thumb.as_ref().is_none_or(|(n, t)| Some(n) != own.as_ref() || t.w != tw) {
                     let sf = Surface::new(buf.dc, tw, th);
                     let name = own.clone().unwrap_or_default();
@@ -1411,6 +1422,12 @@ impl App {
                 let sel = DISCARDS.iter().position(|v| *v == self.set.discard_min).unwrap_or(0);
                 self.segments(&c, right, y + rh / 2, &labels, sel, DISCARD);
                 y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E950}", "Hemat tulis SSD (cache di RAM)", "Simpan cache di RAM untuk kurangi penulisan SSD (berlaku setelah mulai ulang)", 11);
+                y += rh + gap;
+                if self.env.is_some() && self.ram_cache_changed {
+                    self.button_row(&c, row(y), "\u{E72C}", "Mulai ulang mesin untuk menerapkan cache RAM", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
+                    y += rh + gap;
+                }
             }
             3 => {
                 let n = engine::BLOCK_COUNT.get();
@@ -1506,7 +1523,7 @@ impl App {
                     }
                     y += rh + gap;
                 }
-                self.button_row(&c, row(y), "\u{E8B5}", "Impor bookmark", "Dari Chrome, Edge, Brave, Vivaldi, atau Opera di komputer ini", "Impor", 9, false);
+                self.button_row(&c, row(y), "\u{E8B5}", "Impor dari Chrome & browser lain", "Bookmark & halaman awal dari Chrome, Edge, Brave, Vivaldi, Opera, atau berkas HTML", "Impor", 9, false);
                 y += rh + gap;
                 self.button_row(&c, row(y), "\u{EDE1}", "Ekspor bookmark (HTML)", "Simpan semua bookmark ke berkas standar browser lain", "Ekspor", 10, false);
                 y += rh + gap;
@@ -1519,11 +1536,12 @@ impl App {
                 y += rh + gap;
             }
             5 => {
-                const KEYS: [(&str, &str); 23] = [
+                const KEYS: [(&str, &str); 24] = [
                     ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"), ("Tutup tab", "Ctrl+W"),
                     ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"), ("Kotak alamat", "Ctrl+L"),
                     ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"), ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"),
                     ("Command Palette", "Ctrl+Shift+P"), ("Split View", "Ctrl+Shift+S"), ("Sematkan tab", "Alt+Shift+P"),
+                    ("Terjemahkan halaman", "Alt+T"),
                     ("Tangkapan layar", "Ctrl+Shift+X"), ("Salin tangkapan layar", "Ctrl+Shift+C"), ("Alat pengembang", "F12"),
                     ("Perbesar / perkecil", "Ctrl+±"), ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"),
                     ("Layar penuh", "F11"), ("Home page", "Alt+Home"), ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
@@ -1945,6 +1963,10 @@ impl App {
                     self.set.status_bar = !self.set.status_bar;
                     self.sync_privacy();
                 }
+                11 => {
+                    self.set.ram_cache = !self.set.ram_cache;
+                    self.ram_cache_changed = true;
+                }
                 _ => self.set.updates = !self.set.updates,
             },
             _ => match i {
@@ -1952,7 +1974,9 @@ impl App {
                 1 => self.modals.push(Modal::ConfirmClearData),
                 2 => self.open_page(Page::Memory),
                 3 => {
-                    let _ = std::process::Command::new("explorer.exe").arg(&self.dir).spawn();
+                    let root = std::env::var_os("SystemRoot").filter(|s| !s.is_empty()).unwrap_or_else(|| "C:\\Windows".into());
+                    let explorer = std::path::Path::new(&root).join("explorer.exe");
+                    let _ = std::process::Command::new(explorer).arg(&self.dir).spawn();
                 }
                 4 => self.command(Cmd::Burn),
                 6 => self.intro_start(),
@@ -2138,7 +2162,19 @@ impl App {
     pub fn paint_suggest(&self, dc: HDC) {
         let mut r = RECT::default();
         let _ = unsafe { GetClientRect(self.popup, &mut r) };
-        let buf = Surface::new(dc, r.right, r.bottom);
+        if r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        let mut slot = self.suggbuf.try_borrow_mut().ok();
+        let temp;
+        let buf = match slot.as_deref_mut() {
+            Some(Some(b)) if b.w == r.right && b.h == r.bottom => &*b,
+            Some(opt) => opt.insert(Surface::new(dc, r.right, r.bottom)),
+            None => {
+                temp = Surface::new(dc, r.right, r.bottom);
+                &temp
+            }
+        };
         let k = self.col();
         let c = Canvas::new(buf.dc);
         c.fill(&r, k.field);
@@ -2210,6 +2246,7 @@ impl App {
                     v.extend([
                         cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
+                        cmd("\u{E8C1}", "Terjemahkan halaman", "Alt+T", Cmd::Translate),
                         cmd("\u{E722}", "Tangkapan layar", "Ctrl+Shift+X", Cmd::Screenshot),
                         cmd("\u{E8C8}", "Salin tangkapan layar", "Ctrl+Shift+C", Cmd::ShotCopy),
                         cmd("\u{E9A6}", "Tangkapan layar penuh", "", Cmd::ShotFull),
@@ -2360,12 +2397,9 @@ impl App {
                     self.open_menu(v, 250, 5, Some(Hit::Wall));
                 }
                 Modal::ImportMenu => {
-                    let v: Vec<Item> = crate::shell::sources().into_iter().map(|(n, f)| item("\u{E734}", &n, "", Some(Ev::Import(f)))).collect();
-                    if v.is_empty() {
-                        self.open_ask("Tidak ada bookmark dari browser lain di komputer ini.".into(), "Oke", None, false);
-                    } else {
-                        self.open_menu(v, 260, 6, Some(Hit::Set(BUTTON, 9)));
-                    }
+                    let mut v: Vec<Item> = crate::shell::sources().into_iter().map(|(n, f)| item("\u{E734}", &n, "", Some(Ev::Import(f)))).collect();
+                    v.push(item("\u{E8B5}", "Pilih berkas bookmarks.html...", "", Some(Ev::PickImportBookmarks)));
+                    self.open_menu(v, 280, 16, Some(Hit::Set(BUTTON, 9)));
                 }
                 Modal::RowMenu(i) => {
                     let Some(real) = self.list_index(i) else { continue };
@@ -2698,12 +2732,20 @@ impl App {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0), w!("EDIT"), None,
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                    self.s(20), y, w - self.s(40), self.s(30),
+                    self.s(26), y, w - self.s(52), self.s(24),
                     Some(self.menu), None, Some(inst), None,
                 ).unwrap_or_default()
             }
         };
-        let (title, url) = (mk(self.s(50)), mk(self.s(120)));
+        let (title, url) = (mk(self.s(58)), mk(self.s(128)));
+        if title.0.is_null() || url.0.is_null() {
+            for e in [title, url] {
+                if !e.0.is_null() {
+                    let _ = unsafe { DestroyWindow(e) };
+                }
+            }
+            return;
+        }
         let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
         for e in [title, url] {
             unsafe {
@@ -2745,6 +2787,9 @@ impl App {
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
+        if edit.0.is_null() {
+            return;
+        }
         let hs = HSTRING::from(initial);
         let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
         SETTING_TEXT.set(true);
@@ -2771,13 +2816,18 @@ impl App {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                self.s(20), self.s(50), w - self.s(40), self.s(30),
+                self.s(26), self.s(58), w - self.s(52), self.s(24),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
+        if edit.0.is_null() {
+            return;
+        }
         let hs = HSTRING::from(name);
+        let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
         unsafe {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowTheme(edit, theme, None);
             let _ = SendMessageW(edit, WM_SETTEXT, None, Some(LPARAM(hs.as_ptr() as isize)));
             let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
@@ -2796,10 +2846,13 @@ impl App {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                self.s(20), self.s(54), w - self.s(40), self.s(30),
+                self.s(26), self.s(58), w - self.s(52), self.s(24),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
+        if edit.0.is_null() {
+            return;
+        }
         unsafe {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
             let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
@@ -2820,10 +2873,13 @@ impl App {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                self.s(20), self.s(54), w - self.s(40), self.s(30),
+                self.s(26), self.s(58), w - self.s(52), self.s(24),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
+        if edit.0.is_null() {
+            return;
+        }
         unsafe {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
             let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
@@ -2891,6 +2947,9 @@ impl App {
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
+        if edit.0.is_null() {
+            return;
+        }
         unsafe {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.bold.0 .0 as usize)), Some(LPARAM(1)));
             let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
@@ -2984,11 +3043,12 @@ impl App {
             }
         }
         // 2. Perintah cepat
-        let cmds: [(&str, &str, &str, Ev); 15] = [
+        let cmds: [(&str, &str, &str, Ev); 16] = [
             ("\u{F246}", "Split View", "Ctrl+Shift+S", Ev::Cmd(Cmd::Split)),
             ("\u{E718}", "Sematkan / lepas tab", "Alt+Shift+P", Ev::Cmd(Cmd::PinTab)),
             ("\u{E721}", "Cari di halaman", "Ctrl+F", Ev::Cmd(Cmd::Find)),
             ("\u{E736}", "Mode Baca", "", Ev::Cmd(Cmd::Reader)),
+            ("\u{E8C1}", "Terjemahkan halaman", "Alt+T", Ev::Cmd(Cmd::Translate)),
             ("\u{E8A7}", "Video di jendela kecil", "Alt+P", Ev::Cmd(Cmd::Pip)),
             ("\u{E8C8}", "Salin tangkapan layar", "Ctrl+Shift+C", Ev::Cmd(Cmd::ShotCopy)),
             ("\u{E9A6}", "Tangkapan layar penuh", "", Ev::Cmd(Cmd::ShotFull)),
@@ -3213,7 +3273,7 @@ impl App {
             if at == 1 {
                 let name = win_text(ed);
                 if !name.trim().is_empty() {
-                    if let Some(info) = self.groups.get_mut(g as usize - 1) {
+                    if let Some(info) = g.checked_sub(1).and_then(|i| self.groups.get_mut(i as usize)) {
                         info.name = name.trim().to_string();
                         self.session_dirty = true;
                         self.save_all();
@@ -3247,13 +3307,23 @@ impl App {
         let Some(p) = &mut self.pop else { return };
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => return self.close_pop(),
-            VK_RETURN | VK_SPACE => {
+            VK_RETURN => {
                 // Saat mengetik di dialog input, Enter selalu mengonfirmasi tombol utama (1) meski panah sempat tersentuh.
                 let sel = if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. }) {
                     1
                 } else {
                     p.sel
                 };
+                if sel >= 0 {
+                    self.pop_choose(sel);
+                }
+                return;
+            }
+            VK_SPACE => {
+                if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::Palette { .. }) {
+                    return;
+                }
+                let sel = p.sel;
                 if sel >= 0 {
                     self.pop_choose(sel);
                 }
@@ -3289,7 +3359,19 @@ impl App {
 
     pub fn paint_pop(&self, dc: HDC) {
         let Some(p) = &self.pop else { return };
-        let buf = Surface::new(dc, p.w, p.h);
+        if p.w <= 0 || p.h <= 0 {
+            return;
+        }
+        let mut slot = self.popbuf.try_borrow_mut().ok();
+        let temp;
+        let buf = match slot.as_deref_mut() {
+            Some(Some(b)) if b.w == p.w && b.h == p.h => &*b,
+            Some(opt) => opt.insert(Surface::new(dc, p.w, p.h)),
+            None => {
+                temp = Surface::new(dc, p.w, p.h);
+                &temp
+            }
+        };
         let c = Canvas::new(buf.dc);
         let k = self.col();
         let s = |v: i32| self.s(v);
@@ -3409,6 +3491,9 @@ impl App {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
                 c.text(tr("Tambah domain blokir"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Domain (contoh: ads.example.com)"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box_r = rect(s(20), s(52), p.w - s(40), s(36));
+                c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box_r, s(10), op(k.field));
                 let b = self.ask_buttons(p);
                 for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;
@@ -3427,6 +3512,9 @@ impl App {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
                 c.text(tr("Tambah unduhan Turbo"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Tautan berkas (HTTP/HTTPS)"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box_r = rect(s(20), s(52), p.w - s(40), s(36));
+                c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box_r, s(10), op(k.field));
                 let b = self.ask_buttons(p);
                 for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;
@@ -3445,6 +3533,9 @@ impl App {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
                 c.text(tr("Ganti nama grup"), &rect(s(20), s(16), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Nama grup"), &rect(s(22), s(34), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box_r = rect(s(20), s(52), p.w - s(40), s(36));
+                c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box_r, s(10), op(k.field));
                 let b = self.ask_buttons(p);
                 for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;
@@ -3464,7 +3555,13 @@ impl App {
                 let head = if edit_idx.is_some() { "Edit bookmark" } else { "Tambah bookmark" };
                 c.text(tr(head), &rect(s(20), s(16), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
                 c.text(tr("Nama"), &rect(s(22), s(34), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box1 = rect(s(20), s(52), p.w - s(40), s(36));
+                c.round(&inset(&box1, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box1, s(10), op(k.field));
                 c.text(tr("Alamat"), &rect(s(22), s(104), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box2 = rect(s(20), s(122), p.w - s(40), s(36));
+                c.round(&inset(&box2, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box2, s(10), op(k.field));
                 let b = self.ask_buttons(p);
                 for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;

@@ -121,12 +121,29 @@ pub fn id_from_crx_name(name: &str) -> Option<String> {
     valid(&cand).then_some(cand)
 }
 
+/// Pastikan nama slot/id ekstensi hanya satu komponen normal tanpa path traversal atau karakter kontrol.
+pub fn is_safe_slot(id: &str) -> bool {
+    if id.is_empty() || id.contains("..") || id.contains(['/', '\\', ':', '\0']) || id.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 pub fn folder(dir: &Path, id: &str) -> PathBuf {
-    dir.join("ekstensi").join(id)
+    if is_safe_slot(id) {
+        dir.join("ekstensi").join(id)
+    } else {
+        dir.join("ekstensi").join("__invalid__")
+    }
 }
 
 pub fn pending_folder(dir: &Path, id: &str) -> PathBuf {
-    dir.join("ekstensi").join(format!("{id}.baru"))
+    if is_safe_slot(id) {
+        dir.join("ekstensi").join(format!("{id}.baru"))
+    } else {
+        dir.join("ekstensi").join("__invalid__.baru")
+    }
 }
 
 /// Izin baru yang diminta `new` dibandingkan `old`, dalam bahasa pengguna.
@@ -233,7 +250,7 @@ fn der_ecdsa_to_p1363(mut der: &[u8], coord: usize) -> Option<Vec<u8>> {
     if *der.first()? != 0x30 {
         return None;
     }
-    der = &der[1..];
+    der = der.get(1..)?;
     let seq_len = asn1_len(&mut der)?;
     if seq_len != der.len() {
         return None;
@@ -243,21 +260,21 @@ fn der_ecdsa_to_p1363(mut der: &[u8], coord: usize) -> Option<Vec<u8>> {
         if *der.first()? != 0x02 {
             return None;
         }
-        der = &der[1..];
+        der = der.get(1..)?;
         let n = asn1_len(&mut der)?;
         let mut val = der.get(..n)?;
-        der = &der[n..];
+        der = der.get(n..)?;
         if val.is_empty() {
             return None;
         }
         if val.len() > 1 && val[0] == 0 {
-            val = &val[1..];
+            val = val.get(1..)?;
         }
         if val.len() > coord {
             return None;
         }
         let start = part * coord + (coord - val.len());
-        out[start..start + val.len()].copy_from_slice(val);
+        out.get_mut(start..start + val.len())?.copy_from_slice(val);
     }
     der.is_empty().then_some(out)
 }
@@ -475,7 +492,102 @@ pub fn fetch(dir: &Path, id: &str) -> Result<Info, String> {
     unpack(dir, id, key, zip)
 }
 
+/// Ambil path entri dari satu baris keluaran `tar -tvf` (mendukung format bsdtar Windows & GNU tar).
+fn tar_entry_path(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut skip_cols = 8;
+    let mut iter = trimmed.split_whitespace();
+    let _mode = iter.next()?;
+    let col1 = iter.next()?;
+    let _col2 = iter.next()?;
+    let col3 = iter.next()?;
+    // GNU tar: mode owner/group size YYYY-MM-DD HH:MM path (6 kolom).
+    if col1.contains('/') && col3.contains('-') && col3.len() == 10 {
+        skip_cols = 5;
+    }
+    let mut idx = 0usize;
+    let mut in_ws = false;
+    let mut seen = 0usize;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            in_ws = true;
+        } else if in_ws {
+            seen += 1;
+            in_ws = false;
+            if seen == skip_cols {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if seen < skip_cols {
+        return None;
+    }
+    Some(&trimmed[idx..])
+}
+
+/// Tolak arsip bila berisi path absolut, komponen `..`, atau symlink/hardlink.
+fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    for raw_line in listing.lines() {
+        let line = raw_line.trim_start();
+        if line.is_empty() {
+            continue;
+        }
+        let mode_ch = line.chars().next().unwrap_or('\0');
+        if matches!(mode_ch, 'l' | 'h' | 'L' | 'H') {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+        let Some(entry_path) = tar_entry_path(line) else {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        };
+        if entry_path.is_empty()
+            || entry_path.starts_with('/')
+            || entry_path.starts_with('\\')
+            || entry_path.contains(':')
+            || entry_path.contains('\0')
+        {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+        if entry_path.split(['/', '\\']).any(|c| c == "..") {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Pindai folder hasil ekstraksi secara rekursif dan tolak bila ada symlink/reparse point.
+fn check_no_reparse_points(dir: &Path, depth: u32) -> Result<(), String> {
+    if depth > 64 {
+        return Err(tr("Paket ekstensinya rusak.").to_string());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                return Err(tr("Paket ekstensinya rusak.").to_string());
+            }
+        }
+        if meta.is_dir() {
+            check_no_reparse_points(&path, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn unpack(dir: &Path, id: &str, key: &[u8], zip: &[u8]) -> Result<Info, String> {
+    if !is_safe_slot(id) {
+        return Err(tr("Paket ekstensinya rusak.").to_string());
+    }
     let e = |e: std::io::Error| e.to_string();
     let new = dir.join("ekstensi").join(format!("{id}.baru"));
     if new.exists() {
@@ -487,11 +599,27 @@ fn unpack(dir: &Path, id: &str, key: &[u8], zip: &[u8]) -> Result<Info, String> 
         std::fs::write(&file, zip).map_err(e)?;
         // tar bawaan Windows membaca ZIP dan menolak nama berkas yang keluar dari folder tujuan.
         let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\tar.exe");
-        let run = std::process::Command::new(tar).arg("-xf").arg(&file).arg("-C").arg(&new).creation_flags(0x0800_0000).output().map_err(e)?;
+        let list = std::process::Command::new(&tar)
+            .arg("-tvf")
+            .arg(&file)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(e)?;
+        if !list.status.success() {
+            let _ = std::fs::remove_file(&file);
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+        let listing = String::from_utf8_lossy(&list.stdout);
+        if validate_tar_listing(&listing).is_err() {
+            let _ = std::fs::remove_file(&file);
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
+        let run = std::process::Command::new(&tar).arg("-xf").arg(&file).arg("-C").arg(&new).creation_flags(0x0800_0000).output().map_err(e)?;
         std::fs::remove_file(&file).map_err(e)?;
         if !run.status.success() {
             return Err(tr("Paket ekstensinya rusak.").to_string());
         }
+        check_no_reparse_points(&new, 0)?;
         // Folder tanda tangan toko tidak diterima mesin untuk ekstensi yang dimuat dari folder.
         let _ = std::fs::remove_dir_all(new.join("_metadata"));
         let info = read(&new)?;
@@ -513,6 +641,9 @@ fn unpack(dir: &Path, id: &str, key: &[u8], zip: &[u8]) -> Result<Info, String> 
 
 /// Pasang folder yang sudah disiapkan. Folder lama baru dihapus setelah penggantinya di tempat.
 pub fn swap(dir: &Path, id: &str) -> std::io::Result<()> {
+    if !is_safe_slot(id) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "id ekstensi tidak aman"));
+    }
     let base = dir.join("ekstensi");
     let (now, new, old) = (base.join(id), base.join(format!("{id}.baru")), base.join(format!("{id}.lama")));
     if new.join("manifest.json").is_file() {
@@ -532,6 +663,9 @@ pub fn swap(dir: &Path, id: &str) -> std::io::Result<()> {
 }
 
 pub fn discard(dir: &Path, id: &str) {
+    if !is_safe_slot(id) {
+        return;
+    }
     let _ = std::fs::remove_dir_all(dir.join("ekstensi").join(format!("{id}.baru")));
 }
 
@@ -582,6 +716,9 @@ fn copy_tree(src: &Path, dst: &Path, depth: u32) -> std::io::Result<()> {
 
 /// Validasi folder ekstensi pengembang, salin ke `ekstensi/<slot>`, dan kembalikan infonya.
 pub fn stage_folder(dir: &Path, src: &Path, slot: &str) -> Result<Info, String> {
+    if !is_safe_slot(slot) {
+        return Err("id ekstensi tidak aman".into());
+    }
     let _ = read(src)?;
     let e = |e: std::io::Error| e.to_string();
     let new = dir.join("ekstensi").join(format!("{slot}.baru"));
@@ -599,13 +736,44 @@ pub fn stage_folder(dir: &Path, src: &Path, slot: &str) -> Result<Info, String> 
     res
 }
 
+fn parse_version_parts(v: &str) -> Option<Vec<u64>> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in v.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+/// Benar hanya jika versi `offered` secara numerik lebih tinggi daripada `current`.
+fn is_newer_version(offered: &str, current: &str) -> bool {
+    let (Some(o), Some(c)) = (parse_version_parts(offered), parse_version_parts(current)) else {
+        return false;
+    };
+    let max_len = o.len().max(c.len());
+    for i in 0..max_len {
+        let ov = o.get(i).copied().unwrap_or(0);
+        let cv = c.get(i).copied().unwrap_or(0);
+        if ov != cv {
+            return ov > cv;
+        }
+    }
+    false
+}
+
 /// Siapkan versi baru sebuah ekstensi; dipakai saat Madify dibuka berikutnya.
 /// Bila versi baru meminta izin tambahan, paket tetap disimpan di `.baru` untuk diminta persetujuan pengguna.
 pub fn refresh(dir: &Path, id: &str, now: &Info) -> Refresh {
     let ask = address(id, &format!("%26v%3D{}", now.version), "updatecheck");
     let Ok(raw) = http_max("GET", &ask, "", &[], 1_000_000) else { return Refresh::None };
     let xml = String::from_utf8_lossy(&raw);
-    if offered(&xml).is_none_or(|v| v == now.version) {
+    if offered(&xml).is_none_or(|v| !is_newer_version(v, &now.version)) {
         return Refresh::None;
     }
     match fetch(dir, id) {
@@ -773,5 +941,89 @@ mod tests {
         assert_eq!(offered("<app><updatecheck codebase=\"x\" version=\"1.2\" status=\"ok\"/></app>"), Some("1.2"));
         assert_eq!(offered("<app><updatecheck status=\"noupdate\"/></app>"), None);
         assert_eq!(page(&"../x.html".into()), "");
+    }
+
+    #[test]
+    fn slot_tidak_aman_ditolak() {
+        for bad in ["", ".", "..", "../../evil", "a/b", "a\\b", "C:foo", "foo\0bar", "foo\nbar", "a..b"] {
+            assert!(!is_safe_slot(bad), "seharusnya ditolak: {bad:?}");
+            let base = Path::new("/tmp/madify-test");
+            let ext_dir = base.join("ekstensi");
+            assert_eq!(folder(base, bad).parent(), Some(ext_dir.as_path()));
+            assert_eq!(pending_folder(base, bad).parent(), Some(ext_dir.as_path()));
+            assert!(swap(base, bad).is_err());
+            assert!(stage_folder(base, Path::new("."), bad).is_err());
+        }
+        for good in ["abcdefghijklmnopabcdefghijklmnop", "dev-1", "ext_local"] {
+            assert!(is_safe_slot(good), "seharusnya diterima: {good:?}");
+        }
+    }
+
+    #[test]
+    fn validasi_tar_listing_negatif() {
+        let valid_bsdtar = "\
+-rw-r--r--  0 0      0        1024 Jan 01 00:00 manifest.json\n\
+drwxr-xr-x  0 0      0           0 Jan 01 00:00 _locales/en/\n\
+-rw-r--r--  0 0      0         512 Jan 01 00:00 folder spasi/icon 48.png\n";
+        assert!(validate_tar_listing(valid_bsdtar).is_ok());
+
+        let valid_gnu = "-rw-r--r-- root/root 123 2026-01-01 00:00 manifest.json\n";
+        assert!(validate_tar_listing(valid_gnu).is_ok());
+
+        for bad in [
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 /etc/passwd",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 \\Windows\\System32\\evil.dll",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 C:\\evil.dll",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 C:evil.dll",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 ../evil.js",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 sub/../../evil.js",
+            "-rw-r--r--  0 0      0         10 Jan 01 00:00 sub\\..\\evil.js",
+            "lrwxrwxrwx  0 0      0          0 Jan 01 00:00 link -> /etc/passwd",
+            "hrw-r--r--  0 0      0          0 Jan 01 00:00 hard link to manifest.json",
+            "-rw-r--r-- root/root 10 2026-01-01 00:00 ../gnu-traversal.js",
+            "baris rusak tidak terformat",
+        ] {
+            assert!(validate_tar_listing(bad).is_err(), "seharusnya ditolak: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn perbandingan_versi_downgrade() {
+        assert!(is_newer_version("1.2", "1.1"));
+        assert!(is_newer_version("1.10", "1.2"));
+        assert!(is_newer_version("2.0.0.1", "2.0"));
+        assert!(!is_newer_version("1.2", "1.2"));
+        assert!(!is_newer_version("1.2.0", "1.2"));
+        assert!(!is_newer_version("1.2", "1.2.0"));
+        // Downgrade harus ditolak
+        assert!(!is_newer_version("1.1", "1.2"));
+        assert!(!is_newer_version("0.9.9", "1.0"));
+        assert!(!is_newer_version("1.2.3", "1.2.4"));
+        // Versi tidak valid harus ditolak
+        assert!(!is_newer_version("", "1.0"));
+        assert!(!is_newer_version("1.a", "1.0"));
+        assert!(!is_newer_version("1.0-beta", "1.0"));
+    }
+
+    #[test]
+    fn der_ecdsa_korup_ditolak() {
+        // Kosong & header bukan SEQUENCE
+        assert!(der_ecdsa_to_p1363(&[], 32).is_none());
+        assert!(der_ecdsa_to_p1363(&[0x31, 0x00], 32).is_none());
+        // Terpotong (panjang SEQUENCE melebihi data / INTEGER terpotong)
+        assert!(der_ecdsa_to_p1363(&[0x30], 32).is_none());
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x06, 0x02, 0x02, 0x01, 0x02], 32).is_none());
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x03, 0x02, 0x02, 0x01], 32).is_none());
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x04, 0x02, 0x01, 0x01, 0x02], 32).is_none());
+        // Panjang nol pada INTEGER r atau s
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01], 32).is_none());
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x05, 0x02, 0x01, 0x01, 0x02, 0x00], 32).is_none());
+        // Melebihi coord (misal coord = 2, r = 3 byte)
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x08, 0x02, 0x03, 0x01, 0x02, 0x03, 0x02, 0x01, 0x04], 2).is_none());
+        // Valid minimal DER (r = [0x00, 0x01], s = [0x02], coord = 2) -> P1363 [0x00, 0x01, 0x00, 0x02]
+        assert_eq!(
+            der_ecdsa_to_p1363(&[0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x02], 2),
+            Some(vec![0x00, 0x01, 0x00, 0x02])
+        );
     }
 }

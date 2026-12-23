@@ -210,6 +210,197 @@ pub fn read(raw: &[u8]) -> Option<Vec<Bookmark>> {
     Some(out)
 }
 
+fn unescape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(semi) = after.find(';').filter(|&p| p <= 8) {
+            let ent = &after[..semi];
+            let rep = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "#39" | "apos" | "#x27" | "#X27" => Some('\''),
+                _ => None,
+            };
+            if let Some(ch) = rep {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_href(attrs: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("href") {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
+        let after_idx = idx + 4;
+        if before_ok {
+            let mut val = attrs[after_idx..].trim_start();
+            if let Some(rest) = val.strip_prefix('=') {
+                val = rest.trim_start();
+                let raw = if let Some(q) = val.strip_prefix('"') {
+                    q.split_once('"').map(|(u, _)| u)
+                } else if let Some(q) = val.strip_prefix('\'') {
+                    q.split_once('\'').map(|(u, _)| u)
+                } else {
+                    val.split(|c: char| c.is_ascii_whitespace() || c == '>').next()
+                };
+                if let Some(u) = raw {
+                    return Some(unescape_html(u.trim()));
+                }
+            }
+        }
+        pos = after_idx;
+    }
+    None
+}
+
+fn push_unique(out: &mut Vec<Bookmark>, seen: &mut std::collections::HashSet<String>, b: Bookmark) {
+    if seen.insert(b.url.clone()) {
+        out.push(b);
+    }
+}
+
+/// Baca berkas bookmark format Netscape HTML (`bookmarks.html` ekspor Chrome/Edge/Firefox).
+/// Hanya menerima URL `http://` atau `https://` dan meng-unescape entitas HTML dasar.
+pub fn read_html(raw: &[u8]) -> Vec<Bookmark> {
+    let text = String::from_utf8_lossy(raw);
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let after_a = start + 2;
+        if after_a >= text.len() {
+            break;
+        }
+        let next = text.as_bytes()[after_a];
+        if !next.is_ascii_whitespace() && next != b'>' {
+            pos = after_a;
+            continue;
+        }
+        let Some(gt_rel) = text[after_a..].find('>') else {
+            break;
+        };
+        let attrs = &text[after_a..after_a + gt_rel];
+        let body_start = after_a + gt_rel + 1;
+        let Some(end_rel) = lower[body_start..].find("</a>") else {
+            break;
+        };
+        let raw_title = &text[body_start..body_start + end_rel];
+        pos = body_start + end_rel + 4;
+        if let Some(url) = extract_href(attrs) {
+            if is_http_url(&url) {
+                let clean = unescape_html(&strip_tags(raw_title));
+                let title = clean.trim();
+                let title = if title.is_empty() {
+                    crate::store::host_of(&url).to_string()
+                } else {
+                    title.to_string()
+                };
+                out.push(Bookmark { url, title });
+            }
+        }
+    }
+    out
+}
+
+/// Baca `session.startup_urls` dari berkas `Preferences` JSON di folder profil Chromium yang sama.
+pub fn read_chrome_startup(bookmarks_file: &Path) -> Vec<Bookmark> {
+    let Some(prefs_path) = bookmarks_file.parent().map(|p| p.join("Preferences")) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read(&prefs_path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Some(urls) = v.get("session").and_then(|s| s.get("startup_urls")).and_then(|u| u.as_array()) else {
+        return out;
+    };
+    for item in urls {
+        if let Some(u) = item.as_str().map(str::trim) {
+            if is_http_url(u) {
+                let host = crate::store::host_of(u);
+                out.push(Bookmark {
+                    url: u.to_string(),
+                    title: if host.is_empty() { u.to_string() } else { host.to_string() },
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Baca berkas bookmark secara otomatis: JSON Chromium (`Bookmarks`) + `startup_urls` dari `Preferences`,
+/// atau Netscape HTML (`bookmarks.html`). URL duplikat disaring.
+pub fn read_any(path: &Path) -> Option<Vec<Bookmark>> {
+    let raw = std::fs::read(path).ok()?;
+    let trimmed = raw
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&raw)
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if trimmed == Some(b'{') {
+        let marks = read(&raw)?;
+        for b in marks {
+            push_unique(&mut out, &mut seen, b);
+        }
+        for b in read_chrome_startup(path) {
+            push_unique(&mut out, &mut seen, b);
+        }
+        return Some(out);
+    }
+    let ext_html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(4096)]).to_ascii_lowercase();
+    if ext_html || head.contains("netscape-bookmark") || head.contains("<dl") || head.contains("<a ") {
+        for b in read_html(&raw) {
+            push_unique(&mut out, &mut seen, b);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -223,5 +414,72 @@ mod tests {
         let html = super::bookmarks_to_html(&b);
         assert!(html.contains("NETSCAPE-Bookmark-file-1"));
         assert!(html.contains("https://a.id/"));
+    }
+
+    #[test]
+    fn bookmark_html_valid_dan_negatif() {
+        let raw = br#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p>
+          <DT><A HREF="https://example.com/a?x=1&amp;y=2">Contoh &lt;Satu&gt; &amp; &quot;Dua&quot; &#39;3&#39;</A>
+          <DT><a href='http://sub.domain.id/path'></a>
+          <DT><A HREF="javascript:alert(1)">XSS</A>
+          <DT><A HREF="data:text/html,hi">Data</A>
+          <DT><A HREF="file:///C:/secret.txt">File</A>
+          <DT><A HREF="https://ok.id/1"><b>Tebal</b></A>
+        </DL><p>"#;
+        let b = super::read_html(raw);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].url, "https://example.com/a?x=1&y=2");
+        assert_eq!(b[0].title, "Contoh <Satu> & \"Dua\" '3'");
+        assert_eq!(b[1].url, "http://sub.domain.id/path");
+        assert_eq!(b[1].title, "sub.domain.id");
+        assert_eq!(b[2].url, "https://ok.id/1");
+        assert_eq!(b[2].title, "Tebal");
+        // HTML rusak tidak panik dan tidak meloloskan tautan tidak lengkap.
+        assert!(super::read_html(b"<A HREF=\"https://a.id\"").is_empty());
+        assert!(super::read_html(b"<A HREF=\"https://a.id\">tanpa tutup").is_empty());
+        assert!(super::read_html(b"bukan html sama sekali").is_empty());
+        assert_eq!(super::unescape_html("&amp;lt;"), "&lt;");
+    }
+
+    #[test]
+    fn chrome_startup_dan_read_any() {
+        let d = std::env::temp_dir().join(format!("madify-uji-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bm = d.join("Bookmarks");
+        std::fs::write(
+            &bm,
+            br#"{"roots":{"bookmark_bar":{"children":[{"name":"A","url":"https://a.id/"}]}}}"#,
+        )
+        .unwrap();
+        assert!(super::read_chrome_startup(&bm).is_empty());
+        std::fs::write(
+            d.join("Preferences"),
+            br#"{"session":{"startup_urls":["https://a.id/","https://start.id/home","javascript:alert(1)","http://lokal.id"]}}"#,
+        )
+        .unwrap();
+        let st = super::read_chrome_startup(&bm);
+        assert_eq!(st.len(), 3);
+        assert_eq!(st[1].url, "https://start.id/home");
+        let all = super::read_any(&bm).unwrap();
+        // https://a.id/ terdeduplikasi
+        assert_eq!(all.iter().map(|x| x.url.as_str()).collect::<Vec<_>>(), ["https://a.id/", "https://start.id/home", "http://lokal.id"]);
+
+        let html = d.join("bookmarks.html");
+        std::fs::write(&html, b"<DT><A HREF=\"https://x.id/\">X</A><DT><A HREF=\"https://x.id/\">X2</A>").unwrap();
+        let hs = super::read_any(&html).unwrap();
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].url, "https://x.id/");
+
+        let bad = d.join("bad.bin");
+        std::fs::write(&bad, b"random garbage").unwrap();
+        assert!(super::read_any(&bad).is_none());
+
+        // Preferences rusak
+        std::fs::write(d.join("Preferences"), b"{rusak").unwrap();
+        assert!(super::read_chrome_startup(&bm).is_empty());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

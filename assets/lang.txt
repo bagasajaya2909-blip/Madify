@@ -556,3 +556,16 @@ Rapikan folder: Mati|Auto-sort: Off|Ordenar carpeta: No|自动整理: 关闭
 Sertakan subtitle (ID/EN)|Include subtitles (ID/EN)|Incluir subtítulos (ID/EN)|包含字幕 (ID/EN)
 # Madify 1.10.2
 Ruang {}|Space {}|Espacio {}|空间 {}
+# Madify 1.11.0
+Impor bookmark dari berkas|Import bookmarks from file|Importar marcadores desde archivo|从文件导入书签
+{} disimpan. Buka tab situs biasa untuk memuat ulang di mesin web.|{} saved. Open a regular website tab to reload it in the web engine.|{} guardado. Abre una pestaña web normal para recargarlo en el motor.|已保存 {}。请打开普通网页标签页以在引擎中重新加载。
+Ekstensi disimpan. Buka tab situs biasa agar aktif di mesin web.|Extension saved. Open a regular website tab to activate it in the web engine.|Extensión guardada. Abre una pestaña web normal para activarla en el motor.|扩展已保存。请打开普通网页标签页以在引擎中启用。
+Ekstensi ditandai terhapus. Buka tab situs biasa agar dilepas dari mesin web.|Extension marked for removal. Open a regular website tab to unload it from the web engine.|Extensión marcada para eliminar. Abre una pestaña web normal para quitarla del motor.|扩展已标记删除。请打开普通网页标签页以从引擎中卸载。
+Perubahan ekstensi disimpan. Buka tab situs biasa agar diterapkan di mesin web.|Extension changes saved. Open a regular website tab to apply them in the web engine.|Cambios de extensión guardados. Abre una pestaña web normal para aplicarlos en el motor.|扩展更改已保存。请打开普通网页标签页以在引擎中生效。
+Terjemahkan halaman|Translate page|Traducir página|翻译页面
+Hemat tulis SSD (cache di RAM)|Reduce SSD writes (RAM cache)|Reducir escrituras SSD (caché en RAM)|减少 SSD 写入（内存缓存）
+Simpan cache di RAM untuk kurangi penulisan SSD (berlaku setelah mulai ulang)|Keep cache in RAM to reduce SSD writes (applies after restart)|Guarda la caché en RAM para reducir escrituras SSD (tras reiniciar)|将缓存保留在内存中以减少 SSD 写入（重启后生效）
+Mulai ulang mesin untuk menerapkan cache RAM|Restart engine to apply RAM cache|Reiniciar motor para aplicar caché RAM|重启引擎以应用内存缓存
+Impor dari Chrome & browser lain|Import from Chrome & other browsers|Importar desde Chrome y otros navegadores|从 Chrome 及其他浏览器导入
+Bookmark & halaman awal dari Chrome, Edge, Brave, Vivaldi, Opera, atau berkas HTML|Bookmarks & startup pages from Chrome, Edge, Brave, Vivaldi, Opera, or an HTML file|Marcadores y páginas de inicio de Chrome, Edge, Brave, Vivaldi, Opera o archivo HTML|导入来自 Chrome、Edge、Brave、Vivaldi、Opera 或 HTML 文件的书签和启动页
+Pilih berkas bookmarks.html...|Choose bookmarks.html file...|Elegir archivo bookmarks.html...|选择 bookmarks.html 文件...

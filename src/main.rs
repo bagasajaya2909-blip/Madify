@@ -142,7 +142,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
     RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
 
-    let dpi = GetDpiForSystem() as i32;
+    let dpi = (GetDpiForSystem() as i32).max(96);
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0), CLASS, w!("Madify"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
@@ -170,11 +170,15 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     for w in [popup, menu] {
         let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
     }
-    let app = App::new(hwnd, edit, find_edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
+    let app = App::new(hwnd, edit, find_edit, popup, menu, dir, private, GetDpiForWindow(hwnd).max(96));
     APP.set(Some(app));
     // Tab harus ada lebih dulu: ShowWindow langsung memicu WM_SIZE.
-    APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
-    let big = APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
+    APP.with_borrow_mut(|a| {
+        if let Some(a) = a.as_mut() {
+            a.start(url);
+        }
+    });
+    let big = APP.with_borrow_mut(|a| a.as_mut().and_then(|a| a.saved_place())).is_some_and(|p| {
         let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
         // Monitornya bisa saja sudah dicabut: bilah atas harus tetap terjangkau.
         let bar = RECT { bottom: r.top + 40, ..r };
@@ -408,21 +412,27 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(1);
         }
         WM_DPICHANGED => {
-            let r = *(lp.0 as *const RECT);
-            dispatch(Ev::Dpi(wp.0 as u32 & 0xffff));
-            let _ = SetWindowPos(
-                hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if lp.0 != 0 {
+                let r = *(lp.0 as *const RECT);
+                dispatch(Ev::Dpi(wp.0 as u32 & 0xffff));
+                let _ = SetWindowPos(
+                    hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
         WM_GETMINMAXINFO => {
-            let d = GetDpiForWindow(hwnd).max(96) as i32;
-            (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 480 * d / 96, y: 360 * d / 96 };
+            if lp.0 != 0 {
+                let d = GetDpiForWindow(hwnd).max(96) as i32;
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 480 * d / 96, y: 360 * d / 96 };
+            }
         }
         WM_COPYDATA => {
-            let c = &*(lp.0 as *const COPYDATASTRUCT);
-            if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
-                let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
-                app::post(Ev::Go(String::from_utf8_lossy(b).into_owned()));
+            if lp.0 != 0 {
+                let c = &*(lp.0 as *const COPYDATASTRUCT);
+                if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
+                    let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
+                    app::post(Ev::Go(String::from_utf8_lossy(b).into_owned()));
+                }
             }
             return LRESULT(1);
         }
