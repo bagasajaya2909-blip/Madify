@@ -474,3 +474,54 @@ perangkat|device|el dispositivo|设备
 Mode gelap paksa|Force dark mode|Modo oscuro forzado|强制深色模式
 Batas: {} MB/s|Limit: {} MB/s|Límite: {} MB/s|限速: {} MB/s
 Batas: Mati|Limit: Off|Límite: No|限速: 关闭
+# Madify 1.9.0
+Cari "{}"|Search "{}"|Buscar "{}"|搜索“{}”
+Salin tautan bersih|Copy clean link|Copiar enlace limpio|复制纯净链接
+Bersihkan pelacak URL|Strip URL trackers|Limpiar rastreadores de URL|清理网址跟踪参数
+Hapus parameter pelacak seperti utm_*, fbclid, gclid, dan si otomatis|Automatically remove tracking parameters like utm_*, fbclid, gclid, and si|Elimina automáticamente parámetros de rastreo como utm_*, fbclid, gclid y si|自动移除 utm_*、fbclid、gclid、si 等跟踪参数
+Pencegahan pelacakan mesin|Engine tracking prevention|Prevención de rastreo del motor|引擎防跟踪保护
+Perlindungan pelacak bawaan WebView2|Built-in WebView2 tracking protection|Protección contra rastreo integrada de WebView2|WebView2 内置防跟踪保护
+Dasar|Basic|Básico|基本
+Ketat|Strict|Estricto|严格
+Isi otomatis formulir|Form autofill|Autocompletar formularios|表单自动填充
+Izinkan mesin menyarankan isian formulir yang tersimpan|Allow the engine to suggest saved form entries|Permite sugerir datos guardados en formularios|允许引擎建议已保存的表单内容
+Simpan kata sandi bawaan|Built-in password saving|Guardar contraseñas integrado|内置密码保存
+Tawarkan penyimpanan kata sandi di mesin WebView2|Offer to save passwords in the WebView2 engine|Ofrece guardar contraseñas en el motor WebView2|在 WebView2 引擎中提示保存密码
+Pratinjau tautan aman|Safe link preview|Vista previa de enlaces|安全链接预览
+Tampilkan alamat tujuan di pojok kiri bawah saat kursor di atas tautan|Show destination URL at bottom-left when hovering links|Muestra la URL de destino abajo a la izquierda al pasar por enlaces|悬停链接时在左下角显示目标网址
+Filter blokir kustom|Custom blocklist|Lista de bloqueo personalizada|自定义拦截列表
+Tambah domain|Add domain|Añadir dominio|添加域名
+Belum ada domain kustom. Tambahkan domain iklan/pengganggu sendiri.|No custom domains yet. Add your own ad or unwanted domains.|Sin dominios personalizados aún. Añade tus propios dominios a bloquear.|暂无自定义域名。可添加你自己的广告或干扰域名。
+Tambah domain blokir|Add blocked domain|Añadir dominio bloqueado|添加拦截域名
+Domain (contoh: ads.example.com)|Domain (e.g. ads.example.com)|Dominio (ej. ads.example.com)|域名（例如 ads.example.com）
+Masukkan nama domain yang valid, contohnya ads.example.com|Enter a valid domain name, e.g. ads.example.com|Introduce un dominio válido, por ejemplo ads.example.com|请输入有效域名，例如 ads.example.com
+Hapus cookie situs ini|Clear site cookies|Borrar cookies de este sitio|清除此网站 Cookie
+Cookie & data untuk {} dihapus ({} cookie).|Cookies & data for {} cleared ({} cookies).|Cookies y datos de {} borrados ({} cookies).|已清除 {} 的 Cookie 和数据（{} 个 Cookie）。
+Ekspor bookmark (HTML)|Export bookmarks (HTML)|Exportar marcadores (HTML)|导出书签 (HTML)
+Simpan semua bookmark ke berkas standar browser lain|Save all bookmarks to a standard browser HTML file|Guarda todos los marcadores en un archivo HTML estándar|将所有书签导出为通用浏览器 HTML 文件
+Ekspor|Export|Exportar|导出
+Bookmark diekspor ke {}|Bookmarks exported to {}|Marcadores exportados a {}|书签已导出至 {}
+Gagal mengekspor bookmark.|Failed to export bookmarks.|No se pudieron exportar los marcadores.|导出书签失败。
+Backup profil Madify|Backup Madify profile|Respaldar perfil de Madify|备份 Madify 配置文件
+Simpan pengaturan, bookmark, ruang kerja, izin, dan filter ke satu berkas|Save settings, bookmarks, workspaces, permissions, and filters to one file|Guarda ajustes, marcadores, espacios, permisos y filtros en un archivo|将设置、书签、工作区、权限和规则保存到一个文件
+Backup|Backup|Respaldar|备份
+Profil dicadangkan ke {}|Profile backed up to {}|Perfil respaldado en {}|配置文件已备份至 {}
+Gagal mencadangkan profil.|Failed to back up profile.|No se pudo respaldar el perfil.|备份配置文件失败。
+Pulihkan profil Madify|Restore Madify profile|Restaurar perfil de Madify|恢复 Madify 配置文件
+Muat ulang data profil dari berkas cadangan (.json)|Reload profile data from a backup file (.json)|Restaura los datos del perfil desde un archivo de respaldo (.json)|从备份文件 (.json) 恢复配置文件数据
+Pulihkan|Restore|Restaurar|恢复
+Berkas cadangan tidak valid atau rusak.|Backup file is invalid or corrupted.|El archivo de respaldo no es válido o está dañado.|备份文件无效或已损坏。
+Profil berhasil dipulihkan.|Profile restored successfully.|Perfil restaurado correctamente.|配置文件恢复成功。
+Tab baru ditutup ({})|Recently closed ({})|Cerradas recientemente ({})|最近关闭 ({})
+Bisukan semua tab|Mute all tabs|Silenciar todas las pestañas|静音所有标签页
+Bunyikan semua tab|Unmute all tabs|Activar sonido de todas|取消所有静音
+Bisu|Muted|Silenciada|已静音
+Aktif|Playing|Activa|播放中
+Salin tangkapan layar|Copy screenshot|Copiar captura|复制截图
+Tangkapan layar penuh|Full-page screenshot|Captura de página completa|整页截图
+Tangkapan layar disalin ke papan klip.|Screenshot copied to clipboard.|Captura copiada al portapapeles.|截图已复制到剪贴板。
+Gagal menyalin tangkapan layar.|Failed to copy screenshot.|No se pudo copiar la captura.|复制截图失败。
+Hari ini|Today|Hoy|今天
+Kemarin|Yesterday|Ayer|昨天
+Minggu ini|This week|Esta semana|本周
+Lebih lama|Older|Anteriores|更早

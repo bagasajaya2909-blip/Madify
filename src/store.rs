@@ -54,6 +54,16 @@ pub struct Settings {
     pub dl_limit_kb: u64,
     /// Otomatis tingkatkan tautan `http://` ke `https://` (kecuali localhost/LAN).
     pub https_only: bool,
+    /// Otomatis bersihkan parameter pelacak (`utm_*`, `fbclid`, `gclid`, `si`, dll.) dari URL.
+    pub strip_tracking: bool,
+    /// Tingkat pencegahan pelacakan WebView2: 0 = Mati, 1 = Dasar, 2 = Seimbang, 3 = Ketat.
+    pub tracking_level: u8,
+    /// Isi otomatis formulir bawaan WebView2.
+    pub autofill: bool,
+    /// Simpan kata sandi bawaan WebView2.
+    pub save_pass: bool,
+    /// Tampilkan pratinjau URL tujuan di pojok kiri bawah saat kursor mengarah ke tautan.
+    pub status_bar: bool,
 }
 
 impl Default for Settings {
@@ -81,8 +91,33 @@ impl Default for Settings {
             dl_conns: 8,
             dl_limit_kb: 0,
             https_only: false,
+            strip_tracking: true,
+            tracking_level: 2,
+            autofill: true,
+            save_pass: true,
+            status_bar: true,
         }
     }
+}
+
+/// Paket cadangan (backup/restore) seluruh profil Madify dalam satu berkas JSON portabel.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProfileBackup {
+    pub version: u32,
+    pub settings: Settings,
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub workspaces: Workspaces,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub custom_block: Vec<String>,
+    #[serde(default)]
+    pub perms: Vec<SitePerm>,
+    #[serde(default)]
+    pub dark_sites: Vec<String>,
+    #[serde(default)]
+    pub zooms: std::collections::HashMap<String, f64>,
 }
 
 /// Keputusan izin situs (kamera, mikrofon, lokasi, notifikasi, papan klip) per host.
@@ -435,6 +470,99 @@ pub fn upgrade_https(url: &str) -> String {
         }
     }
     format!("https://{}", &url[7..])
+}
+
+/// Bersihkan parameter pelacak lintas situs (`utm_*`, `fbclid`, `gclid`, `si`, `igshid`, dll.) dari URL HTTP/HTTPS.
+pub fn strip_tracking_url(url: &str) -> String {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return url.to_string();
+    }
+    let Some((base, after_q)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, frag) = match after_q.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (after_q, None),
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k).to_ascii_lowercase();
+        let is_tracker = key.starts_with("utm_")
+            || matches!(
+                key.as_str(),
+                "fbclid"
+                    | "gclid"
+                    | "gbraid"
+                    | "wbraid"
+                    | "dclid"
+                    | "msclkid"
+                    | "yclid"
+                    | "twclid"
+                    | "ttclid"
+                    | "igshid"
+                    | "si"
+                    | "mc_cid"
+                    | "mc_eid"
+                    | "_hsenc"
+                    | "_hsmi"
+                    | "mkt_tok"
+                    | "oly_enc_id"
+                    | "oly_anon_id"
+                    | "vero_id"
+                    | "wickedid"
+                    | "spm"
+                    | "ref_src"
+                    | "ref_url"
+            );
+        if is_tracker {
+            removed = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !removed {
+        return url.to_string();
+    }
+    let mut out = String::from(base);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Rapikan ketikan domain kustom untuk pemblokir iklan (hapus protokol/path/spasi).
+pub fn clean_domain(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    let host = if t.contains("://") {
+        host_of(&t).to_string()
+    } else {
+        t.split(['/', '?', '#', ':']).next().unwrap_or("").trim_start_matches("*.").to_string()
+    };
+    if host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+/// Buat URL pencarian langsung menggunakan mesin pencari yang dipilih.
+pub fn search_url(query: &str, engine: usize) -> String {
+    let base = ENGINES.get(engine).unwrap_or(&ENGINES[0]).1;
+    format!("{base}{}", encode_query(query.trim()))
 }
 
 /// Domain iklan, pelacak, dan popunder pihak ketiga (terurut alfabetis untuk pencarian biner O(log N)).
@@ -812,6 +940,21 @@ mod tests {
         assert_eq!(upgrade_https("http://10.0.0.5/"), "http://10.0.0.5/");
         assert_eq!(upgrade_https("http://172.16.0.1/"), "http://172.16.0.1/");
         assert_eq!(upgrade_https("http://[::1]:8000/"), "http://[::1]:8000/");
+        assert_eq!(
+            strip_tracking_url("https://example.com/p?id=42&utm_source=ig&fbclid=abc#top"),
+            "https://example.com/p?id=42#top"
+        );
+        assert_eq!(
+            strip_tracking_url("https://youtu.be/abc?si=12345"),
+            "https://youtu.be/abc"
+        );
+        assert_eq!(
+            strip_tracking_url("https://example.com/search?q=rust"),
+            "https://example.com/search?q=rust"
+        );
+        assert_eq!(clean_domain("https://ads.example.com/x"), Some("ads.example.com".into()));
+        assert_eq!(clean_domain("*.tracker.net"), Some("tracker.net".into()));
+        assert_eq!(clean_domain("bukan domain"), None);
         let d = Path::new("C:\\data");
         assert_eq!(wall_file(d, "wallpaper-1.jpg"), Some(d.join("wallpaper-1.jpg")));
         assert!(wall_file(d, "../rahasia.jpg").is_none());

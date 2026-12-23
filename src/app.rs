@@ -67,7 +67,7 @@ pub enum Cmd {
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader,
-    PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot,
+    PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot, ShotCopy, ShotFull,
 }
 
 pub enum ExtEv {
@@ -226,6 +226,26 @@ pub enum Ev {
     PermDel(usize),
     /// Mode gelap paksa per situs.
     ToggleDarkSite(String),
+    /// Klik kanan teks -> cari langsung, dan salin tautan bersih tanpa parameter pelacak.
+    SearchText(String),
+    CopyCleanUrl(String),
+    /// Hapus cookie & penyimpanan hanya untuk situs aktif.
+    ClearSiteCookies,
+    SiteCookiesCleared(String, usize),
+    /// Filter adblock kustom buatan pengguna.
+    AddCustomBlock(String),
+    DelCustomBlock(usize),
+    /// Pulihkan satu tab dari daftar tab yang baru ditutup & buka submenunya.
+    ReopenClosed(usize),
+    ClosedMenu,
+    /// Bisukan semua tab yang sedang bersuara.
+    MuteAllAudio,
+    /// Hasil salin tangkapan layar ke papan klip.
+    ShotCopied(bool),
+    /// Ekspor bookmark HTML dan backup/restore profil Madify.
+    ExportBookmarks(PathBuf),
+    BackupProfile(PathBuf),
+    RestoreProfile(PathBuf),
 }
 
 pub enum Modal {
@@ -243,6 +263,9 @@ pub enum Modal {
     RowMenu(usize),
     ShieldMenu,
     MediaMenu,
+    ClosedMenu,
+    AudioMenu,
+    AddBlockDomain,
     Palette,
     ExtMenu,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
@@ -252,6 +275,9 @@ pub enum Modal {
     AskPerm(String, String),
     PickCrx,
     PickExtFolder,
+    PickExportBookmarks,
+    PickBackupSave,
+    PickBackupOpen,
     Meter,
     PickImage,
     AddDl,
@@ -270,7 +296,8 @@ enum Hit {
     Mark(usize), Wall, Row(usize), RowDel(usize), RowEdit(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8), Workspace,
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
-    FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize), Splitter, SplitSwap, SplitClose, Palette,
+    FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize),
+    CustomBlockDel(usize), AddCustomBlock, AudioCtl, Splitter, SplitSwap, SplitClose, Palette,
     ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, Media,
 }
 
@@ -407,6 +434,7 @@ pub struct App {
     marks: Vec<Bookmark>,
     history: Vec<Visit>,
     allowlist: Vec<String>,
+    custom_block: Vec<String>,
     perms: Vec<store::SitePerm>,
     pending_perm: Option<engine::PendingPerm>,
     dark_sites: Vec<String>,
@@ -468,8 +496,8 @@ pub struct App {
     pop: Option<ui::Pop>,
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
-    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only.
-    tog: [f32; 7],
+    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only, strip tracking, autofill, simpan sandi, pratinjau tautan.
+    tog: [f32; 11],
     side_scroll: i32,
     /// Lebar tombol "Pasang di Madify" di kotak alamat.
     offer_w: i32,
@@ -599,6 +627,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_S => Split,
             VK_I => DevTools,
             VK_X => Screenshot,
+            VK_C => ShotCopy,
             VK_OEM_COMMA => SideTabs,
             VK_TAB => PrevTab,
             _ => return None,
@@ -640,9 +669,12 @@ impl App {
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         engine::DL_CONNS.set(set.dl_conns);
+        engine::PRIVACY.set((set.tracking_level, set.autofill, set.save_pass, set.status_bar));
         crate::idm::set_speed_limit_kb(set.dl_limit_kb);
         let allowlist: Vec<String> = load(&dir, "allowlist.json").unwrap_or_default();
         engine::set_allowlist(&allowlist);
+        let custom_block: Vec<String> = load(&dir, "custom_block.json").unwrap_or_default();
+        engine::set_custom_block(&custom_block);
         let perms: Vec<store::SitePerm> = load(&dir, "permissions.json").unwrap_or_default();
         engine::set_site_perms(&perms);
         let dark_sites: Vec<String> = load(&dir, "dark_sites.json").unwrap_or_default();
@@ -652,13 +684,18 @@ impl App {
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into() })
                 .to_vec()
         });
-        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.https_only].map(|b| b as u8 as f32);
+        let tog = [
+            set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs,
+            set.https_only, set.strip_tracking, set.autofill, set.save_pass, set.status_bar,
+        ]
+        .map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (dl_tx, dl_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, find_edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
             allowlist,
+            custom_block,
             perms,
             pending_perm: None,
             dark_sites,
@@ -1212,8 +1249,11 @@ impl App {
     }
 
     fn open_with(&mut self, url: &str, burn: Option<Instant>) {
-        let upgraded = if self.set.https_only { store::upgrade_https(url) } else { url.to_string() };
-        let i = self.add_tab(&upgraded, "");
+        let mut clean = if self.set.strip_tracking { store::strip_tracking_url(url) } else { url.to_string() };
+        if self.set.https_only {
+            clean = store::upgrade_https(&clean);
+        }
+        let i = self.add_tab(&clean, "");
         self.tabs[i].burn = burn;
         // Letakkan di sebelah tab aktif, seperti browser lain.
         let t = self.tabs.remove(i);
@@ -1226,7 +1266,10 @@ impl App {
         self.typed = false;
         self.hide_suggest();
         self.scroll = 0;
-        let url_owned = if self.set.https_only { store::upgrade_https(url) } else { url.to_string() };
+        let mut url_owned = if self.set.strip_tracking { store::strip_tracking_url(url) } else { url.to_string() };
+        if self.set.https_only {
+            url_owned = store::upgrade_https(&url_owned);
+        }
         let url = url_owned.as_str();
         if url.to_ascii_lowercase().starts_with("madify://") {
             self.cur().page = Page::from_url(url);
@@ -1339,6 +1382,88 @@ impl App {
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "dark_sites.json", &self.dark_sites);
         }
+    }
+    fn save_custom_block(&mut self) {
+        engine::set_custom_block(&self.custom_block);
+        if !self.private {
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "custom_block.json", &self.custom_block);
+        }
+    }
+    pub(super) fn sync_privacy(&self) {
+        engine::PRIVACY.set((self.set.tracking_level, self.set.autofill, self.set.save_pass, self.set.status_bar));
+        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            v.apply_privacy();
+        }
+    }
+    fn export_bookmarks_file(&mut self, path: PathBuf) {
+        let html = crate::shell::bookmarks_to_html(&self.marks);
+        match std::fs::write(&path, html) {
+            Ok(()) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("bookmarks.html");
+                self.modals.push(Modal::Msg(trf("Bookmark diekspor ke {}", &[&name])));
+            }
+            Err(_) => self.modals.push(Modal::Msg(tr("Gagal mengekspor bookmark.").into())),
+        }
+    }
+    fn backup_profile_file(&mut self, path: PathBuf) {
+        let snap = self.snapshot_session();
+        let mut ws_list = self.workspaces.clone();
+        if let Some(cur) = ws_list.get_mut(self.ws_active) {
+            cur.session = snap;
+        }
+        let backup = store::ProfileBackup {
+            version: 1,
+            settings: self.set.clone(),
+            bookmarks: self.marks.clone(),
+            workspaces: store::Workspaces { active: self.ws_active, list: ws_list },
+            allowlist: self.allowlist.clone(),
+            custom_block: self.custom_block.clone(),
+            perms: self.perms.clone(),
+            dark_sites: self.dark_sites.clone(),
+            zooms: self.zooms.clone(),
+        };
+        let ok = serde_json::to_vec_pretty(&backup).ok().is_some_and(|raw| std::fs::write(&path, raw).is_ok());
+        if ok {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("madify-backup.json");
+            self.modals.push(Modal::Msg(trf("Profil dicadangkan ke {}", &[&name])));
+        } else {
+            self.modals.push(Modal::Msg(tr("Gagal mencadangkan profil.").into()));
+        }
+    }
+    fn restore_profile_file(&mut self, path: PathBuf) {
+        let Some(b) = std::fs::read(&path).ok().and_then(|raw| serde_json::from_slice::<store::ProfileBackup>(&raw).ok()) else {
+            self.modals.push(Modal::Msg(tr("Berkas cadangan tidak valid atau rusak.").into()));
+            return;
+        };
+        self.set = b.settings;
+        self.set.sleep_secs = self.set.sleep_secs.clamp(5, 3600);
+        self.set.burn_min = self.set.burn_min.clamp(1, 240);
+        self.set.engine = self.set.engine.min(ENGINES.len() - 1);
+        lang::set(self.set.lang);
+        engine::ADBLOCK.set(self.set.adblock);
+        engine::DL_CONNS.set(self.set.dl_conns);
+        crate::idm::set_speed_limit_kb(self.set.dl_limit_kb);
+        self.marks = b.bookmarks;
+        self.allowlist = b.allowlist;
+        self.custom_block = b.custom_block;
+        self.perms = b.perms;
+        self.dark_sites = b.dark_sites;
+        self.zooms = b.zooms;
+        if !b.workspaces.list.is_empty() {
+            self.workspaces = b.workspaces.list;
+            self.ws_active = b.workspaces.active.min(self.workspaces.len() - 1);
+        }
+        self.save_settings();
+        self.save_marks();
+        self.save_allowlist();
+        self.save_custom_block();
+        self.save_perms();
+        self.save_dark_sites();
+        self.save_zooms();
+        self.apply_mode();
+        self.sync_privacy();
+        self.save_all();
+        self.modals.push(Modal::Msg(tr("Profil berhasil dipulihkan.").into()));
     }
     pub(super) fn answer_perm(&mut self, allow: bool) {
         let Some(mut p) = self.pending_perm.take() else { return };
@@ -2159,6 +2284,74 @@ impl App {
                 }
             }
             Ev::ToggleDarkSite(host) => self.toggle_dark_site(host),
+            Ev::SearchText(q) => {
+                let u = store::search_url(&q, self.set.engine);
+                self.open_new(&u);
+            }
+            Ev::CopyCleanUrl(u) => {
+                let clean = store::strip_tracking_url(&u);
+                let _ = crate::shell::copy_text(self.hwnd, &clean);
+                paint = false;
+            }
+            Ev::ClearSiteCookies => {
+                let t = &self.tabs[self.active];
+                if t.page == Page::Web {
+                    if let Some(v) = &t.view {
+                        v.clear_site_cookies(t.url.clone());
+                    }
+                }
+            }
+            Ev::SiteCookiesCleared(host, count) => {
+                self.modals.push(Modal::Msg(trf("Cookie & data untuk {} dihapus ({} cookie).", &[&host, &count])));
+            }
+            Ev::AddCustomBlock(raw) => {
+                if let Some(d) = store::clean_domain(&raw) {
+                    if !self.custom_block.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
+                        self.custom_block.push(d.clone());
+                        self.save_custom_block();
+                        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                            v.add_block_domain(&d);
+                        }
+                    }
+                } else {
+                    self.modals.push(Modal::Msg(tr("Masukkan nama domain yang valid, contohnya ads.example.com").into()));
+                }
+            }
+            Ev::DelCustomBlock(i) => {
+                if i < self.custom_block.len() {
+                    self.custom_block.remove(i);
+                    self.save_custom_block();
+                }
+            }
+            Ev::ReopenClosed(rev_idx) => {
+                let n = self.closed.len();
+                if rev_idx < n {
+                    let (u, _) = self.closed.remove(n - 1 - rev_idx);
+                    self.open_new(&u);
+                }
+            }
+            Ev::ClosedMenu => self.modals.push(Modal::ClosedMenu),
+            Ev::MuteAllAudio => {
+                let any_unmuted = self.tabs.iter().any(|t| t.audio && !t.muted);
+                for t in &mut self.tabs {
+                    if t.audio {
+                        t.muted = any_unmuted;
+                        if let Some(v) = &t.view {
+                            v.mute(t.muted);
+                        }
+                    }
+                }
+            }
+            Ev::ShotCopied(ok) => {
+                self.modals.push(Modal::Msg(tr(if ok {
+                    "Tangkapan layar disalin ke papan klip."
+                } else {
+                    "Gagal menyalin tangkapan layar."
+                }).into()));
+            }
+            Ev::ExportBookmarks(p) => self.export_bookmarks_file(p),
+            Ev::BackupProfile(p) => self.backup_profile_file(p),
+            Ev::RestoreProfile(p) => self.restore_profile_file(p),
             Ev::Wheel(d) if self.over_tab_bar() && self.tab_scroll_max > 0 => {
                 self.tab_scroll = (self.tab_scroll - d * self.s(84) / 120).clamp(0, self.tab_scroll_max);
             }
@@ -2696,7 +2889,7 @@ impl App {
                 }
             }
             Cmd::Palette => self.modals.push(Modal::Palette),
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot => {
+            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot | Cmd::ShotCopy | Cmd::ShotFull => {
                 let dark = self.dark;
                 let url = self.tabs[self.active].url.clone();
                 let mut new_zoom = None;
@@ -2707,16 +2900,22 @@ impl App {
                         Cmd::Reader => v.reader(dark),
                         Cmd::Print => v.print(),
                         Cmd::DevTools => v.devtools(),
-                        Cmd::Screenshot => {
+                        Cmd::Screenshot | Cmd::ShotFull => {
                             let st = unsafe { GetLocalTime() };
                             let dir = crate::shell::downloads_dir();
                             let _ = std::fs::create_dir_all(&dir);
+                            let prefix = if c == Cmd::ShotFull { "madify-full" } else { "madify" };
                             let name = format!(
-                                "madify-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+                                "{prefix}-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
                                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
                             );
-                            v.capture_png(dir.join(name));
+                            if c == Cmd::ShotFull {
+                                v.capture_full_page(dir.join(name));
+                            } else {
+                                v.capture_png(dir.join(name));
+                            }
                         }
+                        Cmd::ShotCopy => v.capture_clipboard(),
                         Cmd::ZoomIn => new_zoom = Some(v.zoom(0.1)),
                         Cmd::ZoomOut => new_zoom = Some(v.zoom(-0.1)),
                         _ => new_zoom = Some(v.zoom(0.0)),
@@ -3238,6 +3437,9 @@ impl App {
             Hit::FindClose => self.close_find(),
             Hit::AllowDel(i) => self.handle(Ev::DelAllow(i)),
             Hit::PermDel(i) => self.handle(Ev::PermDel(i)),
+            Hit::CustomBlockDel(i) => self.handle(Ev::DelCustomBlock(i)),
+            Hit::AddCustomBlock => self.modals.push(Modal::AddBlockDomain),
+            Hit::AudioCtl => self.modals.push(Modal::AudioMenu),
             Hit::Splitter => {}
             Hit::SplitSwap => self.handle(Ev::SwapSplit),
             Hit::SplitClose => self.handle(Ev::ExitSplit),
@@ -3495,6 +3697,23 @@ fn when(unix: u64) -> String {
     format!("{} {:02}:{:02}", date(&loc, true), loc.wHour, loc.wMinute)
 }
 
+/// Kelompok hari untuk riwayat (`Hari ini`, `Kemarin`, `Minggu ini`, `Lebih lama`).
+fn history_bucket(unix: u64) -> &'static str {
+    let now_s = store::now();
+    let diff = now_s.saturating_sub(unix);
+    let today = unsafe { GetLocalTime() };
+    let secs_today = today.wHour as u64 * 3600 + today.wMinute as u64 * 60 + today.wSecond as u64;
+    if diff <= secs_today {
+        "Hari ini"
+    } else if diff <= secs_today + 86_400 {
+        "Kemarin"
+    } else if diff <= secs_today + 7 * 86_400 {
+        "Minggu ini"
+    } else {
+        "Lebih lama"
+    }
+}
+
 /// Hanya yang butuh dialog Windows atau menutup jendela; sisanya digambar sendiri di `ui`.
 fn run_modal(m: Modal) {
     match m {
@@ -3511,6 +3730,21 @@ fn run_modal(m: Modal) {
         Modal::PickExtFolder => {
             if let Some(p) = crate::pick_folder(MAIN.get()) {
                 dispatch(Ev::Ext(ExtEv::InstallFolder(p)));
+            }
+        }
+        Modal::PickExportBookmarks => {
+            if let Some(p) = crate::pick_export_bookmarks(MAIN.get()) {
+                dispatch(Ev::ExportBookmarks(p));
+            }
+        }
+        Modal::PickBackupSave => {
+            if let Some(p) = crate::pick_backup_save(MAIN.get()) {
+                dispatch(Ev::BackupProfile(p));
+            }
+        }
+        Modal::PickBackupOpen => {
+            if let Some(p) = crate::pick_backup_open(MAIN.get()) {
+                dispatch(Ev::RestoreProfile(p));
             }
         }
         Modal::Msg(t) => unsafe {

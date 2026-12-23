@@ -432,6 +432,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) {
                         app::post(Ev::Ext(app::ExtEv::InstallCrxFile(p)));
                         break;
+                    } else if p.is_file() {
+                        app::post(Ev::Go(p.to_string_lossy().into_owned()));
                     }
                 }
             }
@@ -549,6 +551,47 @@ pub fn pick_image(owner: HWND) -> Option<PathBuf> {
 /// Dialog pilih berkas ekstensi `.crx`.
 pub fn pick_crx(owner: HWND) -> Option<PathBuf> {
     pick_file(owner, "Pilih berkas ekstensi (.crx)", "Chrome Extension (*.crx)\0*.crx\0\0")
+}
+
+/// Dialog pilih berkas cadangan profil Madify (`.json`).
+pub fn pick_backup_open(owner: HWND) -> Option<PathBuf> {
+    pick_file(owner, "Pulihkan profil Madify", "Madify Backup (*.json)\0*.json\0\0")
+}
+
+/// Dialog simpan berkas ekspor bookmark HTML.
+pub fn pick_export_bookmarks(owner: HWND) -> Option<PathBuf> {
+    save_file(owner, "Ekspor bookmark (HTML)", "HTML Bookmarks (*.html)\0*.html\0\0", "madify-bookmarks.html", "html")
+}
+
+/// Dialog simpan berkas cadangan profil Madify (`.json`).
+pub fn pick_backup_save(owner: HWND) -> Option<PathBuf> {
+    save_file(owner, "Backup profil Madify", "Madify Backup (*.json)\0*.json\0\0", "madify-backup.json", "json")
+}
+
+fn save_file(owner: HWND, title_key: &str, filter_s: &str, default_name: &str, def_ext: &str) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().enumerate().take(buf.len() - 1) {
+        buf[i] = ch;
+    }
+    let title = HSTRING::from(lang::tr(title_key));
+    let ext = HSTRING::from(def_ext);
+    let filter: Vec<u16> = filter_s.encode_utf16().collect();
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut o) }.as_bool() {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&buf[..n]).into())
 }
 
 fn pick_file(owner: HWND, title_key: &str, filter_s: &str) -> Option<PathBuf> {

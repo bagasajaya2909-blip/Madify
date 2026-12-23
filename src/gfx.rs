@@ -38,6 +38,12 @@ impl Image {
         unsafe { GdipCreateBitmapFromFile(&HSTRING::from(path), &mut b) };
         (!b.is_null()).then_some(Self(b))
     }
+    /// Konversi gambar menjadi `HBITMAP` Win32 untuk disalin ke papan klip (`CF_BITMAP`).
+    pub fn to_hbitmap(&self) -> Option<HBITMAP> {
+        let mut h = HBITMAP::default();
+        let st = unsafe { GdipCreateHBITMAPFromBitmap(self.0, &mut h, 0xffff_ffff) };
+        (st == Ok && !h.is_invalid()).then_some(h)
+    }
     fn size(&self) -> (i32, i32) {
         let (mut w, mut h) = (0, 0);
         unsafe {

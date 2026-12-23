@@ -34,6 +34,19 @@ thread_local! {
     static ECO_PIDS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// Keputusan izin situs tersimpan: (host, jenis) -> izinkan.
     static SITE_PERMS: RefCell<HashMap<(String, String), bool>> = RefCell::new(HashMap::new());
+    /// Domain blokir iklan kustom buatan pengguna.
+    static CUSTOM_BLOCK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Pengaturan privasi mesin: (tracking_level 0..=3, autofill, save_pass, status_bar).
+    pub static PRIVACY: Cell<(u8, bool, bool, bool)> = const { Cell::new((2, true, true, true)) };
+}
+
+pub fn set_custom_block(hosts: &[String]) {
+    CUSTOM_BLOCK.with(|c| *c.borrow_mut() = hosts.to_vec());
+}
+
+fn is_custom_blocked(url: &str) -> bool {
+    let h = host_of(url);
+    CUSTOM_BLOCK.with(|c| is_allowed(h, &c.borrow()))
 }
 
 /// Permintaan izin situs WebView2 yang sedang menunggu keputusan pengguna di dialog Madify.
@@ -574,6 +587,7 @@ impl View {
         v.hook(env, id)?;
         if id != POP_ID {
             let _ = v.identity();
+            v.apply_privacy();
         }
         v.scheme();
         v.paper(LOOK.get().1);
@@ -844,6 +858,12 @@ impl View {
                         web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
                     }
                 }
+                let custom: Vec<String> = CUSTOM_BLOCK.with(|c| c.borrow().clone());
+                for d in &custom {
+                    for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
+                        let _ = web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                    }
+                }
                 let env = env.clone();
                 let host_req = self.host.clone();
                 let web_req = web.clone();
@@ -857,10 +877,11 @@ impl View {
                         let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                         a.ResourceContext(&mut ctx)?;
                         let req = a.Request()?;
+                        let uri = read(|p| req.Uri(p));
                         if ADBLOCK.get()
                             && !is_host_allowed(&host_req.borrow())
                             && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                            && is_blocked(&read(|p| req.Uri(p)))
+                            && (is_blocked(&uri) || is_custom_blocked(&uri))
                         {
                             let r = env.CreateWebResourceResponse(
                                 None,
@@ -990,6 +1011,35 @@ impl View {
                                     }
                                 }
                             }
+                            // 1b. Klik kanan teks yang diblok -> Cari langsung di mesin pencari pilihan
+                            if flag(|p| target.HasSelection(p)) {
+                                let sel = read(|p| target.SelectionText(p));
+                                let trimmed = sel.trim();
+                                if !trimmed.is_empty() {
+                                    let preview: String = if trimmed.chars().count() > 26 {
+                                        format!("{}…", trimmed.chars().take(26).collect::<String>())
+                                    } else {
+                                        trimmed.to_string()
+                                    };
+                                    let label = crate::lang::trf("Cari \"{}\"", &[&preview]);
+                                    if let Ok(mi) = env9.CreateContextMenuItem(
+                                        &HSTRING::from(label),
+                                        None,
+                                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                                    ) {
+                                        let q = trimmed.to_string();
+                                        let mut tok = 0i64;
+                                        let _ = mi.add_CustomItemSelected(
+                                            &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                                post(Ev::SearchText(q.clone()));
+                                                Ok(())
+                                            })),
+                                            &mut tok,
+                                        );
+                                        let _ = items.InsertValueAtIndex(0, &mi);
+                                    }
+                                }
+                            }
                             if !flag(|p| target.HasLinkUri(p)) {
                                 return Ok(());
                             }
@@ -998,7 +1048,12 @@ impl View {
                                 return Ok(());
                             }
                             let mut pos = count.min(1);
-                            for (label, kind) in [("Buka di Split View", 0u8), ("Buka di Tab Bara", 1u8), ("Unduh cepat (Turbo)", 2u8)] {
+                            for (label, kind) in [
+                                ("Buka di Split View", 0u8),
+                                ("Buka di Tab Bara", 1u8),
+                                ("Unduh cepat (Turbo)", 2u8),
+                                ("Salin tautan bersih", 3u8),
+                            ] {
                                 let Ok(mi) = env9.CreateContextMenuItem(
                                     &HSTRING::from(tr(label)),
                                     None,
@@ -1012,6 +1067,7 @@ impl View {
                                         match kind {
                                             0 => post(Ev::OpenSplitUrl(u.clone())),
                                             1 => post(Ev::OpenBurnUrl(u.clone())),
+                                            3 => post(Ev::CopyCleanUrl(u.clone())),
                                             _ => {
                                                 let referer = read(|p| w_ref.Source(p));
                                                 let u2 = u.clone();
@@ -1157,6 +1213,78 @@ impl View {
         let v = if LOOK.get().0 { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT };
         if let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }) {
             let _ = unsafe { p.SetPreferredColorScheme(v) };
+        }
+    }
+    /// Terapkan sakelar privasi WebView2 (tracking prevention, autofill, simpan kata sandi, dan pratinjau URL status bar).
+    pub fn apply_privacy(&self) {
+        let (track, autofill, save_pass, status_bar) = PRIVACY.get();
+        unsafe {
+            if let Ok(set) = self.web.Settings() {
+                let _ = set.SetIsStatusBarEnabled(status_bar);
+            }
+            if let Ok(prof) = self.web.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) {
+                if let Ok(p3) = prof.cast::<ICoreWebView2Profile3>() {
+                    let lv = match track {
+                        0 => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+                        1 => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BASIC,
+                        3 => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+                        _ => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+                    };
+                    let _ = p3.SetPreferredTrackingPreventionLevel(lv);
+                }
+                if let Ok(p6) = prof.cast::<ICoreWebView2Profile6>() {
+                    let _ = p6.SetIsGeneralAutofillEnabled(autofill);
+                    let _ = p6.SetIsPasswordAutosaveEnabled(save_pass);
+                }
+            }
+        }
+    }
+    /// Daftarkan domain blokir kustom baru secara langsung pada tab yang sudah terbuka.
+    pub fn add_block_domain(&self, domain: &str) {
+        unsafe {
+            for p in [format!("*://{domain}/*"), format!("*://*.{domain}/*")] {
+                let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            }
+        }
+    }
+    /// Hapus seluruh cookie & localStorage/sessionStorage hanya untuk situs yang sedang terbuka.
+    pub fn clear_site_cookies(&self, url: String) {
+        let host = host_of(&url).to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = self.web.ExecuteScript(
+                windows::core::w!("try{localStorage.clear();sessionStorage.clear();}catch{}"),
+                None,
+            );
+            if let Ok(cm) = self.web.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
+                let cm2 = cm.clone();
+                let h = host.clone();
+                let done = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                    let mut removed = 0usize;
+                    if hr.is_ok() {
+                        if let Some(list) = list {
+                            let mut n = 0u32;
+                            let _ = list.Count(&mut n);
+                            for i in 0..n {
+                                if let Ok(ck) = list.GetValueAtIndex(i) {
+                                    if cm2.DeleteCookie(&ck).is_ok() {
+                                        removed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    post(Ev::SiteCookiesCleared(h.clone(), removed));
+                    Ok(())
+                }));
+                if cm.GetCookies(&HSTRING::from(&url), &done).is_err() {
+                    post(Ev::SiteCookiesCleared(host, 0));
+                }
+            } else {
+                post(Ev::SiteCookiesCleared(host, 0));
+            }
         }
     }
     /// Warna di balik halaman yang belum tergambar.
@@ -1611,6 +1739,85 @@ impl View {
             }
         }
     }
+
+    /// Tangkap tampilan halaman aktif lalu salin langsung sebagai gambar (`CF_BITMAP`) ke papan klip Windows.
+    pub fn capture_clipboard(&self) {
+        const MODE: u32 = 0x0000_1000 | 0x0000_0001 | 0x0000_0040;
+        let tmp = std::env::temp_dir().join(format!("madify-clip-{}.png", std::process::id()));
+        unsafe {
+            let Ok(stream) = SHCreateStreamOnFileEx(&HSTRING::from(tmp.as_os_str()), MODE, 0, true, None) else {
+                post(Ev::ShotCopied(false));
+                return;
+            };
+            let s_done = stream.clone();
+            let t_done = tmp.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+                let _ = s_done.Commit(STGC_DEFAULT);
+                drop(s_done);
+                let ok = hr.is_ok()
+                    && Image::from_file(&t_done)
+                        .and_then(|img| img.to_hbitmap())
+                        .is_some_and(|hb| crate::shell::copy_bitmap(crate::app::MAIN.get(), hb));
+                let _ = std::fs::remove_file(&t_done);
+                post(Ev::ShotCopied(ok));
+                Ok(())
+            }));
+            if self.web.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                post(Ev::ShotCopied(false));
+            }
+        }
+    }
+
+    /// Tangkap tangkapan layar penuh (seluruh tinggi halaman) via CDP `Page.captureScreenshot`.
+    pub fn capture_full_page(&self, path: PathBuf) {
+        let ask = serde_json::json!({
+            "format": "png",
+            "captureBeyondViewport": true,
+            "fromSurface": true,
+        });
+        let p_done = path.clone();
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, r| {
+            let ok = hr.is_ok()
+                && serde_json::from_str::<serde_json::Value>(&r)
+                    .ok()
+                    .and_then(|v| v["data"].as_str().map(decode_b64))
+                    .is_some_and(|bytes| !bytes.is_empty() && std::fs::write(&p_done, bytes).is_ok());
+            post(Ev::ShotSaved(p_done.clone(), ok));
+            Ok(())
+        }));
+        let _ = unsafe {
+            self.web.CallDevToolsProtocolMethod(
+                windows::core::w!("Page.captureScreenshot"),
+                &HSTRING::from(ask.to_string()),
+                &done,
+            )
+        };
+    }
+}
+
+fn decode_b64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | val as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
 }
 
 /// Video yang sedang diputar didahulukan, lalu yang paling besar. Bingkai dari situs lain tidak terjangkau.

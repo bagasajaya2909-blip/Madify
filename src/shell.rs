@@ -3,6 +3,7 @@ use crate::store::Bookmark;
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -106,6 +107,60 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
     }
 }
 
+/// Salin `HBITMAP` (misalnya tangkapan layar) ke papan klip Windows sebagai `CF_BITMAP`.
+pub fn copy_bitmap(hwnd: HWND, hbmp: HBITMAP) -> bool {
+    const CF_BITMAP: u32 = 2;
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            let _ = DeleteObject(hbmp.into());
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_BITMAP, Some(HANDLE(hbmp.0))).is_ok();
+        let _ = CloseClipboard();
+        if !ok {
+            let _ = DeleteObject(hbmp.into());
+        }
+        ok
+    }
+}
+
+fn esc_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format bookmark standar Netscape HTML (`bookmarks.html`) yang bisa diimpor Chrome/Edge/Brave/Firefox.
+pub fn bookmarks_to_html(marks: &[Bookmark]) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+         <TITLE>Bookmarks</TITLE>\n\
+         <H1>Bookmarks</H1>\n\
+         <DL><p>\n\
+         \x20\x20<DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Madify</H3>\n\
+         \x20\x20<DL><p>\n",
+    );
+    for m in marks {
+        out.push_str(&format!(
+            "    <DT><A HREF=\"{}\">{}</A>\n",
+            esc_html(&m.url),
+            esc_html(if m.title.is_empty() { &m.url } else { &m.title })
+        ));
+    }
+    out.push_str("  </DL><p>\n</DL><p>\n");
+    out
+}
+
 /// Berkas bookmark dari browser Chromium di komputer ini: nama browser dan profilnya.
 pub fn sources() -> Vec<(String, PathBuf)> {
     let env = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_default());
@@ -165,5 +220,8 @@ mod tests {
         let b = super::read(raw).unwrap();
         assert_eq!(b.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["A", "b.id", "C"]);
         assert!(super::read(b"{}").is_none() && super::read(b"rusak").is_none());
+        let html = super::bookmarks_to_html(&b);
+        assert!(html.contains("NETSCAPE-Bookmark-file-1"));
+        assert!(html.contains("https://a.id/"));
     }
 }
