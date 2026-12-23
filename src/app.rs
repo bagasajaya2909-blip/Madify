@@ -2631,8 +2631,10 @@ impl App {
             }
             Ev::PopClick(x, y) => self.pop_click(x, y),
             Ev::PopKey(k) => {
+                let was_open = self.pop.is_some();
                 self.pop_key(k);
-                paint = false;
+                // Jika dialog/menu baru saja mengeksekusi aksi dan menutup (mis. Enter di Ruang Kerja / Palette), gambar ulang jendela utama!
+                paint = was_open && self.pop.is_none();
             }
             Ev::PopBlur => {
                 // Abaikan kabar basi bila menu lain sudah terbuka lagi atau fokus masih di dalam menu.

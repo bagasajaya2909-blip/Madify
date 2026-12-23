@@ -164,7 +164,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, POPUP, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
     )?;
     let menu = CreateWindowExW(
-        WS_EX_TOOLWINDOW, MENU, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
+        WS_EX_TOOLWINDOW, MENU, None, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
     )?;
     let round = DWMWCP_ROUND;
     for w in [popup, menu] {
@@ -205,7 +205,13 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
 unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND, find_edit: HWND, menu: HWND) -> bool {
     if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && (m.hwnd == menu || GetParent(m.hwnd) == Ok(menu)) {
         let vk = m.wParam.0 as u16;
-        if matches!(VIRTUAL_KEY(vk), VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) {
+        let in_edit = m.hwnd != menu;
+        let catch = if in_edit {
+            matches!(VIRTUAL_KEY(vk), VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN)
+        } else {
+            matches!(VIRTUAL_KEY(vk), VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_TAB | VK_SPACE)
+        };
+        if catch {
             dispatch(Ev::PopKey(vk));
             return true;
         }

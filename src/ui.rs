@@ -2623,7 +2623,9 @@ impl App {
         unsafe {
             match a {
                 Some(r) => {
-                    p = POINT { x: r.right - w, y: r.bottom + self.s(6) };
+                    // Tombol di sisi kiri (mis. pil Workspace) rata kiri dengan tombolnya; tombol di kanan rata kanan.
+                    let x = if r.left < self.s(260) { r.left } else { r.right - w };
+                    p = POINT { x, y: r.bottom + self.s(6) };
                     let _ = ClientToScreen(self.hwnd, &mut p);
                 }
                 None => {
@@ -2726,11 +2728,11 @@ impl App {
 
     /// Dialog buat atau ganti nama ruang kerja (Workspace).
     pub(super) fn open_ws_edit(&mut self, target: Option<usize>) {
-        let initial = target
-            .and_then(|i| self.workspaces.get(i))
-            .map(|w| tr(&w.name).to_string())
-            .unwrap_or_default();
-        let (w, h) = (self.s(430), self.s(156));
+        let initial = match target {
+            Some(i) => self.workspaces.get(i).map(|w| tr(&w.name).to_string()).unwrap_or_default(),
+            None => trf("Ruang {}", &[&(self.workspaces.len() + 1)]),
+        };
+        let (w, h) = (self.s(430), self.s(164));
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
         let p = POINT { x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2 };
@@ -2739,18 +2741,20 @@ impl App {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                self.s(20), self.s(54), w - self.s(40), self.s(30),
+                self.s(26), self.s(62), w - self.s(52), self.s(24),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
         };
         let hs = HSTRING::from(initial);
         let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+        SETTING_TEXT.set(true);
         unsafe {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
             let _ = SetWindowTheme(edit, theme, None);
             let _ = SendMessageW(edit, WM_SETTEXT, None, Some(LPARAM(hs.as_ptr() as isize)));
             let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
+        SETTING_TEXT.set(false);
         self.show_pop(Pop { kind: Kind::WsEdit { edit, target }, sel: 1, tag: 0, w, h }, p);
         let _ = unsafe { SetFocus(Some(edit)) };
     }
@@ -3167,12 +3171,14 @@ impl App {
             if at == 1 {
                 let name = win_text(ed);
                 self.close_pop();
+                self.pop_closed = None;
                 match tgt {
                     Some(idx) => self.rename_workspace(idx, name),
                     None => self.add_workspace(name),
                 }
             } else {
                 self.close_pop();
+                self.pop_closed = None;
             }
             return;
         }
@@ -3242,7 +3248,12 @@ impl App {
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => return self.close_pop(),
             VK_RETURN | VK_SPACE => {
-                let sel = p.sel;
+                // Saat mengetik di dialog input, Enter selalu mengonfirmasi tombol utama (1) meski panah sempat tersentuh.
+                let sel = if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. }) {
+                    1
+                } else {
+                    p.sel
+                };
                 if sel >= 0 {
                     self.pop_choose(sel);
                 }
@@ -3376,7 +3387,10 @@ impl App {
                 let head = if target.is_some() { "Ganti nama ruang kerja" } else { "Ruang kerja baru" };
                 let ok_lbl = if target.is_some() { "Simpan" } else { "Buat" };
                 c.text(tr(head), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
-                c.text(tr("Nama ruang kerja"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                c.text(tr("Nama ruang kerja"), &rect(s(22), s(38), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box_r = rect(s(20), s(56), p.w - s(40), s(36));
+                c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box_r, s(10), op(k.field));
                 let b = self.ask_buttons(p);
                 for (i, rect_b) in b.iter().enumerate() {
                     let on = p.sel == i as i32;

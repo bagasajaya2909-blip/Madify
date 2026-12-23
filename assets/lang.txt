@@ -554,3 +554,5 @@ Antrean: Tanpa batas|Queue: Unlimited|Cola: Sin límite|队列: 无限制
 Rapikan folder: Aktif|Auto-sort: On|Ordenar carpeta: Sí|自动整理: 开启
 Rapikan folder: Mati|Auto-sort: Off|Ordenar carpeta: No|自动整理: 关闭
 Sertakan subtitle (ID/EN)|Include subtitles (ID/EN)|Incluir subtítulos (ID/EN)|包含字幕 (ID/EN)
+# Madify 1.10.2
+Ruang {}|Space {}|Espacio {}|空间 {}
