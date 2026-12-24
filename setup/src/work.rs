@@ -402,6 +402,38 @@ fn put(exe: &Path) -> Result<(), String> {
     r.map_err(|e| e.to_string())
 }
 
+/// Daftarkan Velora sebagai kandidat Web Browser di Windows Default Apps (HKCU, tanpa hak admin).
+fn register_browser(exe: &Path) {
+    let exe = exe.display();
+    let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" \"%1\""));
+    let prog = "Software\\Classes\\VeloraHTML";
+    let client = "Software\\Clients\\StartMenuInternet\\Velora";
+    let caps = format!("{client}\\Capabilities");
+    let mut all: Vec<(String, &str, String)> = vec![
+        (prog.into(), "", "Velora Document".into()),
+        (format!("{prog}\\DefaultIcon"), "", icon.clone()),
+        (format!("{prog}\\shell\\open\\command"), "", open),
+        (format!("{prog}\\Application"), "ApplicationName", "Velora Browser".into()),
+        (format!("{prog}\\Application"), "ApplicationDescription", "Fast, lightweight web browser written in Rust (based on Madify)".into()),
+        (format!("{prog}\\Application"), "ApplicationIcon", icon.clone()),
+        (client.into(), "", "Velora Browser".into()),
+        (format!("{client}\\DefaultIcon"), "", icon.clone()),
+        (format!("{client}\\shell\\open\\command"), "", format!("\"{exe}\"")),
+        (caps.clone(), "ApplicationName", "Velora Browser".into()),
+        (caps.clone(), "ApplicationDescription", "Fast, lightweight web browser written in Rust (based on Madify)".into()),
+        (caps.clone(), "ApplicationIcon", icon),
+        (format!("{caps}\\StartMenu"), "StartMenuInternet", "Velora".into()),
+        ("Software\\RegisteredApplications".into(), "Velora", caps.clone()),
+    ];
+    all.extend(["http", "https"].map(|p| (format!("{caps}\\URLAssociations"), p, "VeloraHTML".into())));
+    all.extend([".htm", ".html", ".xhtml", ".shtml", ".webp", ".svg"].map(|p| (format!("{caps}\\FileAssociations"), p, "VeloraHTML".into())));
+    for (key, name, value) in all {
+        let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2) };
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
 pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, status: impl Fn(&'static str), step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
     let exe = dir.join("Velora.exe");
@@ -436,6 +468,7 @@ pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, statu
     set_num(w!("NoModify"), 1);
     set_num(w!("NoRepair"), 1);
     set_num(w!("EstimatedSize"), ((APP.len() + std::fs::metadata(&un).map_or(0, |m| m.len() as usize)) / 1024) as u32);
+    register_browser(&exe);
     // Bahasa yang dipilih di installer dipakai Madify saat pertama dibuka.
     let cfg = data().join("pengaturan.json");
     if !cfg.exists() {
@@ -475,6 +508,7 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
     if is_valid_update_target(exe, &dir) {
         let _ = std::env::current_exe().and_then(|me| std::fs::copy(me, dir.join("Uninstall.exe")));
         set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
+        register_browser(exe);
     }
     step(1.0);
     Ok(exe.into())

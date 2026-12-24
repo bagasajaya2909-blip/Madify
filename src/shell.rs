@@ -49,7 +49,7 @@ fn register(exe: &Path) -> windows::core::Result<()> {
         ("Software\\RegisteredApplications".into(), "Velora", caps.clone()),
     ];
     all.extend(["http", "https"].map(|p| (format!("{caps}\\URLAssociations"), p, PROG.into())));
-    all.extend([".htm", ".html", ".xhtml"].map(|p| (format!("{caps}\\FileAssociations"), p, PROG.into())));
+    all.extend([".htm", ".html", ".xhtml", ".shtml", ".webp", ".svg"].map(|p| (format!("{caps}\\FileAssociations"), p, PROG.into())));
     for (key, name, value) in all {
         let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2) }.ok()?;
