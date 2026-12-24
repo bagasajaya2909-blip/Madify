@@ -8,21 +8,21 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 
-static APP: &[u8] = include_bytes!("../../dist/Madify.exe");
-const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Madify");
+static APP: &[u8] = include_bytes!("../../dist/Velora.exe");
+const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Velora");
 const HIDDEN: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 
 /// Aplikasinya sedang terbuka, jadi berkasnya tidak bisa diganti.
-pub const BUSY: &str = "Tutup Madify dulu, lalu coba lagi";
+pub const BUSY: &str = "Tutup Velora dulu, lalu coba lagi";
 
 fn env(name: &str) -> PathBuf {
     std::env::var_os(name).unwrap_or_default().into()
 }
 pub fn home() -> PathBuf {
-    env("LOCALAPPDATA").join("Programs").join("Madify")
+    env("LOCALAPPDATA").join("Programs").join("Velora")
 }
 pub fn data() -> PathBuf {
-    env("LOCALAPPDATA").join("Madify")
+    env("LOCALAPPDATA").join("Velora")
 }
 fn links() -> [PathBuf; 2] {
     let desk = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
@@ -33,7 +33,7 @@ fn links() -> [PathBuf; 2] {
             PathBuf::from(s)
         })
         .unwrap_or_default();
-    [desk.join("Madify.lnk"), env("APPDATA").join("Microsoft\\Windows\\Start Menu\\Programs\\Madify.lnk")]
+    [desk.join("Velora Browser.lnk"), env("APPDATA").join("Microsoft\\Windows\\Start Menu\\Programs\\Velora Browser.lnk")]
 }
 
 /// WebView2 Runtime terpasang untuk semua pengguna atau pengguna ini.
@@ -339,9 +339,9 @@ fn find_ffmpeg_in(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Madify yang sudah terpasang: exe dan versinya. Exe harus benar-benar ada, bukan hanya catatannya.
+/// Velora yang sudah terpasang: exe dan versinya. Exe harus benar-benar ada, bukan hanya catatannya.
 pub fn installed() -> Option<(PathBuf, String)> {
-    let exe = home().join("Madify.exe");
+    let exe = home().join("Velora.exe");
     if !exe.exists() {
         return None;
     }
@@ -365,7 +365,7 @@ fn link(at: &Path, exe: &Path) -> Win<()> {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         l.SetPath(&HSTRING::from(exe))?;
         l.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap_or(exe)))?;
-        l.SetDescription(w!("Madify Browser"))?;
+        l.SetDescription(w!("Velora Browser"))?;
         l.cast::<IPersistFile>()?.Save(&HSTRING::from(at), true)
     }
 }
@@ -404,7 +404,7 @@ fn put(exe: &Path) -> Result<(), String> {
 
 pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, status: impl Fn(&'static str), step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
-    let exe = dir.join("Madify.exe");
+    let exe = dir.join("Velora.exe");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !free(&exe, Duration::from_millis(1500)) {
         return Err(BUSY.into());
@@ -426,9 +426,9 @@ pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, statu
     }
     step(0.65);
     let q = |p: &Path| format!("\"{}\"", p.display());
-    set(w!("DisplayName"), "Madify");
+    set(w!("DisplayName"), "Velora Browser");
     set(w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
-    set(w!("Publisher"), "Madify");
+    set(w!("Publisher"), "Velora Browser (based on Madify)");
     set(w!("DisplayIcon"), &q(&exe));
     set(w!("InstallLocation"), &dir.display().to_string());
     set(w!("UninstallString"), &format!("{} --uninstall", q(&un)));
@@ -449,15 +449,15 @@ pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, statu
 }
 
 fn is_valid_update_target(exe: &Path, install_home: &Path) -> bool {
-    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("madify.exe")) {
+    if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("velora.exe")) {
         return false;
     }
     let (Ok(canon_exe), Ok(canon_home)) = (std::fs::canonicalize(exe), std::fs::canonicalize(install_home)) else {
         return false;
     };
-    canon_exe == canon_home.join("Madify.exe")
+    canon_exe == canon_home.join("Velora.exe")
         || (canon_exe.parent() == Some(canon_home.as_path())
-            && canon_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("madify.exe")))
+            && canon_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("velora.exe")))
 }
 
 /// Ganti exe yang memanggil pembaruan setelah ia tertutup. Pintasan dan data tidak disentuh.
@@ -480,10 +480,10 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
     Ok(exe.into())
 }
 
-/// Hanya berkas milik Madify yang dihapus; folder pemasangan dibuang bila sudah kosong.
+/// Hanya berkas milik Velora yang dihapus; folder pemasangan dibuang bila sudah kosong.
 pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
-    let exe = dir.join("Madify.exe");
+    let exe = dir.join("Velora.exe");
     if !free(&exe, Duration::from_millis(1500)) {
         return Err(BUSY.into());
     }
@@ -496,7 +496,7 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
     let un = dir.join("Uninstall.exe");
     if std::env::current_exe().is_ok_and(|me| me == un) {
         // Mode diam-diam berjalan langsung dari sini. Exe yang berjalan tidak bisa dihapus, tapi bisa dipindah.
-        let name = format!("madify-uninstall-{}.exe", std::process::id());
+        let name = format!("velora-uninstall-{}.exe", std::process::id());
         let aside = std::env::temp_dir().join(&name);
         let moved = match std::fs::rename(&un, &aside) {
             Ok(()) => aside,
@@ -519,11 +519,11 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
         gone(&l)?;
     }
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, KEY) };
-    // Pendaftaran sebagai browser, yang dibuat Madify saat pengguna menjadikannya default.
+    // Pendaftaran sebagai browser, yang dibuat Velora saat pengguna menjadikannya default.
     unsafe {
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!("Software\\Classes\\MadifyHTML"));
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!("Software\\Clients\\StartMenuInternet\\Madify"));
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), w!("Madify"));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!("Software\\Classes\\VeloraHTML"));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!("Software\\Clients\\StartMenuInternet\\Velora"));
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), w!("Velora"));
     }
     step(0.7);
     if with_data && data().exists() {
@@ -539,14 +539,14 @@ pub fn move_to_temp() -> bool {
     if me.parent() != Some(home().as_path()) {
         return false;
     }
-    let copy = std::env::temp_dir().join(format!("madify-uninstall-{}.exe", std::process::id()));
+    let copy = std::env::temp_dir().join(format!("velora-uninstall-{}.exe", std::process::id()));
     std::fs::copy(&me, &copy).is_ok() && Command::new(&copy).arg("--uninstall").spawn().is_ok()
 }
 
 fn is_uninstall_temp_name(exe: &Path) -> bool {
     exe.file_name().is_some_and(|n| {
         let s = n.to_string_lossy();
-        s.starts_with("madify-uninstall-") && s.ends_with(".exe")
+        s.starts_with("velora-uninstall-") && s.ends_with(".exe")
     })
 }
 
@@ -555,8 +555,8 @@ fn delete_later(exe: &Path) {
         return;
     }
     let _ = Command::new(system32_exe("cmd.exe"))
-        .env("MADIFY_DEL", exe)
-        .raw_arg("/v:on /c \"ping -n 3 127.0.0.1 >nul & del \"!MADIFY_DEL!\"\"")
+        .env("VELORA_DEL", exe)
+        .raw_arg("/v:on /c \"ping -n 3 127.0.0.1 >nul & del \"!VELORA_DEL!\"\"")
         .creation_flags(HIDDEN)
         .spawn();
 }
@@ -564,7 +564,7 @@ fn delete_later(exe: &Path) {
 /// Hapus salinan sementara sesaat setelah jendela ditutup.
 pub fn forget_self() {
     if let Ok(me) = std::env::current_exe() {
-        let ours = me.file_name().is_some_and(|n| n.to_string_lossy().starts_with("madify-uninstall-"));
+        let ours = me.file_name().is_some_and(|n| n.to_string_lossy().starts_with("velora-uninstall-"));
         if ours && me.parent() == Some(std::env::temp_dir().as_path()) {
             delete_later(&me);
         }
@@ -607,15 +607,15 @@ mod tests {
 
     #[test]
     fn update_target_rejects_outside_home() {
-        let base = std::env::temp_dir().join(format!("madify-setup-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("velora-setup-test-{}", std::process::id()));
         let fake_home = base.join("home");
         let outside = base.join("outside");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&fake_home).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        let good_exe = fake_home.join("Madify.exe");
-        let bad_exe = outside.join("Madify.exe");
+        let good_exe = fake_home.join("Velora.exe");
+        let bad_exe = outside.join("Velora.exe");
         let wrong_name = fake_home.join("other.exe");
         std::fs::write(&good_exe, b"ok").unwrap();
         std::fs::write(&bad_exe, b"bad").unwrap();
@@ -624,7 +624,7 @@ mod tests {
         assert!(is_valid_update_target(&good_exe, &fake_home));
         assert!(!is_valid_update_target(&bad_exe, &fake_home));
         assert!(!is_valid_update_target(&wrong_name, &fake_home));
-        assert!(!is_valid_update_target(&outside.join("..\\outside\\Madify.exe"), &fake_home));
+        assert!(!is_valid_update_target(&outside.join("..\\outside\\Velora.exe"), &fake_home));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -669,12 +669,12 @@ drwxrwxr-x  0 0      0           0 Jan  1  2026 ffmpeg-7.0/
 
     #[test]
     fn uninstall_temp_name_positif_dan_negatif() {
-        assert!(is_uninstall_temp_name(Path::new("madify-uninstall-1234.exe")));
-        assert!(is_uninstall_temp_name(Path::new("C:\\Temp\\madify-uninstall-99.exe")));
+        assert!(is_uninstall_temp_name(Path::new("velora-uninstall-1234.exe")));
+        assert!(is_uninstall_temp_name(Path::new("C:\\Temp\\velora-uninstall-99.exe")));
         assert!(!is_uninstall_temp_name(Path::new("Uninstall.exe")));
-        assert!(!is_uninstall_temp_name(Path::new("madify-uninstall-1234.bat")));
-        assert!(!is_uninstall_temp_name(Path::new("evil-madify-uninstall-1234.exe")));
-        assert!(!is_uninstall_temp_name(Path::new("madify-uninstall-1234.exe.bak")));
+        assert!(!is_uninstall_temp_name(Path::new("velora-uninstall-1234.bat")));
+        assert!(!is_uninstall_temp_name(Path::new("evil-velora-uninstall-1234.exe")));
+        assert!(!is_uninstall_temp_name(Path::new("velora-uninstall-1234.exe.bak")));
         assert!(!is_uninstall_temp_name(Path::new("")));
     }
 }

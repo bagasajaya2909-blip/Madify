@@ -1,4 +1,4 @@
-# Builds dist\Madify-<version>.msix for the Microsoft Store.  Usage: .\build-msix.ps1 [-SkipBuild] [-Test]
+# Builds dist\Velora-<version>.msix for the Microsoft Store.  Usage: .\build-msix.ps1 [-SkipBuild] [-Test]
 # Name, Publisher and PublisherDisplayName in store\identity.json must match Partner Center > Product identity.
 # -Test makes an unsigned package that can be installed locally with Add-AppxPackage -AllowUnsigned.
 param([switch]$SkipBuild, [switch]$Test)
@@ -14,7 +14,7 @@ if ($Test) { $id.Publisher += ', OID.2.25.31172936891398431765440773059495699772
 $work = 'dist\msix'
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory "$work\Assets" | Out-Null
-Copy-Item dist\Madify.exe $work
+Copy-Item dist\Velora.exe $work
 
 Add-Type -AssemblyName System.Drawing
 $icon = [Drawing.Image]::FromFile("$PSScriptRoot\assets\icon.png")
@@ -52,7 +52,7 @@ $pri = 'dist\priconfig.xml'
 Invoke-Kit makepri.exe createconfig /cf $pri /dq en-US /o
 Invoke-Kit makepri.exe new /pr $work /cf $pri /mn "$work\AppxManifest.xml" /of "$work\resources.pri" /o
 Remove-Item $pri
-$out = if ($Test) { "dist\Madify-$version-test.msix" } else { "dist\Madify-$version.msix" }
+$out = if ($Test) { "dist\Velora-$version-test.msix" } else { "dist\Velora-$version.msix" }
 Invoke-Kit makeappx.exe pack /d $work /p $out /o
 Remove-Item -Recurse -Force $work
 if ($id.Publisher -like 'CN=00000000-*') { Write-Warning 'store\identity.json still holds placeholder values: the Store will reject this package.' }

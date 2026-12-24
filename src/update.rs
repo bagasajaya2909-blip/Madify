@@ -18,7 +18,7 @@ pub enum Msg {
     Failed(String),
 }
 
-const SETUP: &str = "Madify-Setup.exe";
+const SETUP: &str = "Velora-Setup.exe";
 const MAX_INSTALLER: usize = 200_000_000;
 
 fn valid_sha256(s: &str) -> bool {
@@ -42,7 +42,7 @@ fn is_pe(raw: &[u8]) -> bool {
 
 /// (alamat API rilis, awalan alamat unduhan yang dipercaya)
 pub fn source() -> Option<(String, String)> {
-    if let Some(t) = option_env!("MADIFY_UJI_UPDATE") {
+    if let Some(t) = option_env!("VELORA_UJI_UPDATE") {
         return Some((format!("{t}latest"), t.into())); // hanya untuk build uji
     }
     let repo = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
@@ -97,7 +97,7 @@ pub fn fetch(n: &News, dir: &Path) -> Result<(PathBuf, String), String> {
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let ver: String = n.version.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    let file = dir.join(format!("Madify-Setup-{ver}-{}.exe", random_hex(4)));
+    let file = dir.join(format!("Velora-Setup-{ver}-{}.exe", random_hex(4)));
     std::fs::write(&file, raw).map_err(|e| e.to_string())?;
     Ok((file, n.sha.clone()))
 }

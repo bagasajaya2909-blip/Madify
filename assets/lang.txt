@@ -7,8 +7,8 @@ Pemakaian memori|Memory usage|Uso de memoria|内存占用
 Unduhan|Downloads|Descargas|下载
 Tampilan|Appearance|Apariencia|外观
 Wallpaper, warna, dan tema|Themes, wallpaper, and colors|Temas, fondo y colores|主题、壁纸与颜色
-Khas Madify|Only in Madify|Propio de Madify|Madify 特色
-Fitur yang lahir di Madify|Features born in Madify|Funciones nacidas en Madify|源自 Madify 的功能
+Khas Velora|Only in Velora|Propio de Velora|Velora 特色
+Fitur unggulan di Velora|Signature features in Velora|Funciones destacadas de Velora|Velora 特色功能
 Performa|Performance|Rendimiento|性能
 Memori dan tab yang tidur|Memory and sleeping tabs|Memoria y pestañas dormidas|内存与休眠标签页
 Privasi|Privacy|Privacidad|隐私
@@ -18,7 +18,7 @@ Bahasa, pencarian, dan penyimpanan|Language, search, and storage|Idioma, búsque
 Pintasan|Shortcuts|Atajos|快捷键
 Semua tombol cepat|Every keyboard shortcut|Todos los atajos de teclado|所有键盘快捷键
 Akun|Account|Cuenta|账户
-Profil kamu di Madify|Your Madify profile|Tu perfil de Madify|你的 Madify 个人资料
+Profil kamu di Velora|Your Velora profile|Tu perfil de Velora|你的 Velora 个人资料
 Tentang|About|Acerca de|关于
 Versi dan mesin|Version and engine|Versión y motor|版本与引擎
 Api|Fire|Fuego|火焰
@@ -53,8 +53,8 @@ Mode warna|Color mode|Modo de color|颜色模式
 Otomatis mengikuti Windows|Automatic follows Windows|Automático sigue a Windows|自动跟随 Windows
 Bar bookmark|Bookmarks bar|Barra de marcadores|书签栏
 Deretan bookmark di bawah kotak alamat|Your bookmarks below the address bar|Tus marcadores bajo la barra de direcciones|在地址栏下方显示书签
-Kawah Hidup|Living Crater|Cráter vivo|活火山
-Lava di wallpaper Kawah membesar saat memori naik, langitnya ikut jam|Lava grows as memory rises, and the sky follows the clock|La lava crece con la memoria y el cielo sigue la hora|内存越高熔岩越旺，天空随时间变化
+Aurora Hidup|Living Aurora|Aurora viva|灵动极光
+Aurora di wallpaper Velora menyala mengikuti memori dan waktu|Aurora in the Velora wallpaper glows with memory and time|La aurora del fondo Velora brilla según la memoria y la hora|Velora 壁纸中的极光会随内存与时间动态变化
 5 menit|5 min|5 min|5 分钟
 10 menit|10 min|10 min|10 分钟
 30 menit|30 min|30 min|30 分钟
@@ -66,7 +66,7 @@ Riwayat dan cookie-nya ikut hangus. Ctrl+Shift+E|History and cookies burn with i
 Nyalakan|Light it|Encender|点燃
 Padamkan|Douse|Apagar|休眠
 Tidurkan semua tab lain sekarang, tanpa menutupnya|Put every other tab to sleep now, without closing it|Duerme ahora las demás pestañas sin cerrarlas|立即休眠其他标签页而不关闭
-Aplikasi Madify {} MB, sisanya mesin web|Madify app {} MB, the rest is the web engine|App Madify {} MB, el resto es el motor web|Madify 应用 {} MB，其余为网页引擎
+Aplikasi Velora {} MB, sisanya mesin web|Velora app {} MB, the rest is the web engine|App Velora {} MB, el resto es el motor web|Velora 应用 {} MB，其余为网页引擎
 {} tab tidur  ·  {} tab belum dimuat|{} tabs asleep  ·  {} tabs not loaded|{} pestañas dormidas  ·  {} sin cargar|{} 个休眠  ·  {} 个未加载
 Rincian|Details|Detalles|详情
 Mati|Off|No|关闭
@@ -84,17 +84,17 @@ Kecuali yang bersuara atau mengunduh|Except tabs with sound or downloads|Salvo l
 Lepas dari memori|Unload from memory|Descargar de la memoria|从内存中卸载
 Paling hemat, tapi isian formulir hilang|Saves the most, but form input is lost|Ahorra más, pero se pierden los formularios|最省内存，但会丢失表单内容
 Blokir iklan dan pelacak|Block ads and trackers|Bloquear anuncios y rastreadores|拦截广告和跟踪器
-{} permintaan diblokir sejak Madify dibuka|{} requests blocked since Madify opened|{} solicitudes bloqueadas desde que se abrió Madify|自启动以来已拦截 {} 个请求
+{} permintaan diblokir sejak Velora dibuka|{} requests blocked since Velora opened|{} solicitudes bloqueadas desde que se abrió Velora|自启动以来已拦截 {} 个请求
 {} halaman tersimpan di komputer ini|{} pages saved on this computer|{} páginas guardadas en este equipo|此电脑上保存了 {} 个页面
 Hapus riwayat|Clear history|Borrar historial|清除历史
 Cookie, cache, dan data situs|Cookies, cache, and site data|Cookies, caché y datos de sitios|Cookie、缓存和网站数据
-Kamu akan keluar dari semua akun di Madify|You will be signed out of every site|Se cerrará la sesión en todos los sitios|你将退出所有网站的登录
+Kamu akan keluar dari semua akun di Velora|You will be signed out of every site|Se cerrará la sesión en todos los sitios|你将退出所有网站的登录
 Hapus data|Clear data|Borrar datos|清除数据
 Bahasa|Language|Idioma|语言
-Bahasa halaman web ikut berubah setelah Madify dibuka ulang|Websites follow after Madify restarts|Los sitios web cambian al reiniciar Madify|网页语言在重启 Madify 后生效
+Bahasa halaman web ikut berubah setelah Velora dibuka ulang|Websites follow after Velora restarts|Los sitios web cambian al reiniciar Velora|网页语言在重启 Velora 后生效
 Mesin pencari|Search engine|Buscador|搜索引擎
 Dipakai saat ketikan bukan alamat|Used when what you type is not an address|Se usa cuando no escribes una dirección|输入内容不是网址时使用
-Pulihkan tab saat Madify dibuka|Restore tabs when Madify opens|Restaurar pestañas al abrir Madify|启动时恢复标签页
+Pulihkan tab saat Velora dibuka|Restore tabs when Velora opens|Restaurar pestañas al abrir Velora|启动时恢复标签页
 Halaman baru dimuat ketika tabnya diklik|Pages load only when you click their tab|Las páginas se cargan al hacer clic|点击标签页时才加载
 Folder data|Data folder|Carpeta de datos|数据文件夹
 Buka folder|Open folder|Abrir carpeta|打开文件夹
@@ -146,11 +146,11 @@ Hapus|Delete|Eliminar|删除
 Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?|This tab is still downloading a file. Close it and cancel the download?|Esta pestaña sigue descargando. ¿Cerrarla y cancelar la descarga?|此标签页仍在下载文件。要关闭并取消下载吗？
 Masih ada unduhan yang berjalan. Keluar dan batalkan unduhannya?|Downloads are still running. Exit and cancel them?|Aún hay descargas en curso. ¿Salir y cancelarlas?|仍有下载正在进行。要退出并取消吗？
 Hapus semua riwayat? Tindakan ini tidak bisa dibatalkan.|Clear all history? This cannot be undone.|¿Borrar todo el historial? No se puede deshacer.|清除所有历史记录？此操作无法撤销。
-Hapus semua cookie, cache, dan data situs? Kamu akan keluar dari semua akun di Madify.|Clear all cookies, cache, and site data? You will be signed out of every site.|¿Borrar cookies, caché y datos de sitios? Se cerrará la sesión en todos los sitios.|清除所有 Cookie、缓存和网站数据？你将退出所有网站的登录。
+Hapus semua cookie, cache, dan data situs? Kamu akan keluar dari semua akun di Velora.|Clear all cookies, cache, and site data? You will be signed out of every site.|¿Borrar cookies, caché y datos de sitios? Se cerrará la sesión en todos los sitios.|清除所有 Cookie、缓存和网站数据？你将退出所有网站的登录。
 Halaman tidak bisa dibuka.|The page could not be opened.|No se pudo abrir la página.|无法打开页面。
 Mesin web (WebView2 Runtime) tidak bisa dijalankan. Pastikan sudah terpasang dan disk tidak penuh.|The web engine (WebView2 Runtime) could not start. Make sure it is installed and the disk is not full.|El motor web (WebView2 Runtime) no pudo iniciarse. Comprueba que esté instalado y que haya espacio.|网页引擎（WebView2 Runtime）无法启动。请确认已安装且磁盘未满。
 Alamat tidak valid:|Invalid address:|Dirección no válida:|网址无效：
-Data Madify gagal disimpan. Periksa ruang kosong di disk.|Madify could not save its data. Check the free disk space.|Madify no pudo guardar sus datos. Revisa el espacio en disco.|Madify 无法保存数据。请检查磁盘空间。
+Data Velora gagal disimpan. Periksa ruang kosong di disk.|Velora could not save its data. Check the free disk space.|Velora no pudo guardar sus datos. Revisa el espacio en disco.|Velora 无法保存数据。请检查磁盘空间。
 Mesin web berhenti berulang kali. Tab dikembalikan ke home page.|The web engine keeps stopping. The tab went back to the home page.|El motor web se detiene una y otra vez. La pestaña volvió al inicio.|网页引擎反复停止。标签页已返回主页。
 Cookie, cache, dan data situs dihapus.|Cookies, cache, and site data were cleared.|Se borraron las cookies, la caché y los datos.|Cookie、缓存和网站数据已清除。
 Buka satu situs dulu, lalu coba lagi. Mesin web sedang tidak menyala.|Open any website first, then try again. The web engine is not running.|Abre un sitio web e inténtalo de nuevo. El motor web no está activo.|请先打开任意网站再重试。网页引擎未运行。
@@ -158,7 +158,7 @@ Buka halaman web dulu untuk memakai fitur ini.|Open a web page first to use this
 Gambar itu tidak bisa dibaca. Pakai berkas JPG, PNG, atau BMP.|That image could not be read. Use a JPG, PNG, or BMP file.|No se pudo leer la imagen. Usa un archivo JPG, PNG o BMP.|无法读取该图片。请使用 JPG、PNG 或 BMP 文件。
 Wallpaper gagal disimpan.|The wallpaper could not be saved.|No se pudo guardar el fondo.|无法保存壁纸。
 Jendela privat gagal dibuka.|The private window could not be opened.|No se pudo abrir la ventana privada.|无法打开隐私窗口。
-Aplikasi Madify (Rust)|Madify app (Rust)|App Madify (Rust)|Madify 应用（Rust）
+Aplikasi Velora (Rust)|Velora app (Rust)|App Velora (Rust)|Velora 应用（Rust）
 Mesin web: induk|Web engine: main|Motor web: principal|网页引擎：主进程
 Mesin web: halaman|Web engine: page|Motor web: página|网页引擎：页面
 Mesin web: grafis (GPU)|Web engine: graphics (GPU)|Motor web: gráficos (GPU)|网页引擎：图形（GPU）
@@ -190,14 +190,14 @@ Berkasnya sudah tidak ada di folder unduhan.|The file is no longer in the downlo
 {} dtk|{} s|{} s|{} 秒
 {} mnt {} dtk|{} min {} s|{} min {} s|{} 分 {} 秒
 {} jam {} mnt|{} h {} min|{} h {} min|{} 小时 {} 分
-Selamat datang di Madify|Welcome to Madify|Te damos la bienvenida a Madify|欢迎使用 Madify
-Ringan, hangat, dan sepenuhnya milikmu|Light, warm, and all yours|Ligero, cálido y todo tuyo|轻巧、温暖，完全属于你
+Selamat datang di Velora|Welcome to Velora|Te damos la bienvenida a Velora|欢迎使用 Velora
+Cepat, ringan, dan sepenuhnya milikmu|Fast, light, and all yours|Rápido, ligero y todo tuyo|极速、轻巧，完全属于你
 Mulai|Get started|Empezar|开始
 Pilih suasanamu|Pick your mood|Elige tu ambiente|选择你的风格
 Wallpaper di belakang langsung ikut berubah|The wallpaper behind changes as you choose|El fondo cambia mientras eliges|背后的壁纸会随选择变化
 Atur sesukamu|Make it yours|Hazlo tuyo|随心设置
 Semua ini bisa diubah lagi di Pengaturan|You can change all of this later in Settings|Podrás cambiarlo todo en Ajustes|以后都可在设置中更改
-Siapa yang memakai Madify?|Who is using Madify?|¿Quién usa Madify?|谁在使用 Madify？
+Siapa yang memakai Velora?|Who is using Velora?|¿Quién usa Velora?|谁在使用 Velora？
 Masuk kalau mau disapa dengan namamu. Boleh dilewati.|Sign in to be greeted by name. You can skip this.|Inicia sesión para un saludo con tu nombre. Puedes omitirlo.|登录后将以你的名字问候。可以跳过。
 Kembali|Back|Atrás|返回
 Lanjutkan|Continue|Continuar|继续
@@ -205,12 +205,12 @@ Lewati|Skip|Omitir|跳过
 Mulai jelajah|Start browsing|Empezar a navegar|开始浏览
 Masuk dengan Google|Sign in with Google|Iniciar sesión con Google|使用 Google 登录
 Belum masuk|Not signed in|Sin iniciar sesión|未登录
-Nama dan foto profilmu tampil di Madify|Your name and photo appear in Madify|Tu nombre y foto aparecen en Madify|你的名字和头像将显示在 Madify 中
+Nama dan foto profilmu tampil di Velora|Your name and photo appear in Velora|Tu nombre y foto aparecen en Velora|你的名字和头像将显示在 Velora 中
 Keluar dari akun|Sign out|Cerrar sesión|退出登录
 Menunggu di browser…|Waiting in your browser…|Esperando en tu navegador…|正在浏览器中等待…
 Selesaikan login di browser yang baru terbuka|Finish signing in in the browser that just opened|Termina de iniciar sesión en el navegador que se abrió|请在刚打开的浏览器中完成登录
 Login Google belum aktif: berkas google.json belum ada|Google sign-in is not set up yet: google.json is missing|El inicio con Google no está configurado: falta google.json|Google 登录尚未配置：缺少 google.json
-Login Google butuh berkas google.json dari Google Cloud di samping Madify.exe. Langkahnya ada di README.md.|Google sign-in needs a google.json file from Google Cloud next to Madify.exe. The steps are in README.md.|El inicio con Google necesita un archivo google.json de Google Cloud junto a Madify.exe. Los pasos están en README.md.|Google 登录需要将 Google Cloud 的 google.json 放在 Madify.exe 旁边。步骤见 README.md。
+Login Google butuh berkas google.json dari Google Cloud di samping Velora.exe. Langkahnya ada di README.md.|Google sign-in needs a google.json file from Google Cloud next to Velora.exe. The steps are in README.md.|El inicio con Google necesita un archivo google.json de Google Cloud junto a Velora.exe. Los pasos están en README.md.|Google 登录需要将 Google Cloud 的 google.json 放在 Velora.exe 旁边。步骤见 README.md。
 Login gagal. Coba lagi.|Sign-in failed. Try again.|No se pudo iniciar sesión. Inténtalo de nuevo.|登录失败，请重试。
 Privasi akun|Account privacy|Privacidad de la cuenta|账户隐私
 Hanya nama, email, dan foto yang disimpan, di komputer ini saja|Only your name, email, and photo are kept, on this computer only|Solo se guardan tu nombre, correo y foto, en este equipo|仅在此电脑上保存姓名、邮箱和头像
@@ -222,7 +222,7 @@ Matcha|Matcha|Matcha|抹茶
 Kopi|Coffee|Café|咖啡
 Grafit|Graphite|Grafito|石墨
 DNS|DNS|DNS|DNS
-Server alamat yang dipakai Madify|The address server Madify uses|El servidor de direcciones de Madify|Madify 使用的域名服务器
+Server alamat yang dipakai Velora|The address server Velora uses|El servidor de direcciones de Velora|Velora 使用的域名服务器
 Sistem|System|Sistema|系统
 Ikut pengaturan Windows|Follows Windows settings|Sigue los ajustes de Windows|跟随 Windows 设置
 Blokir situs berbahaya|Blocks harmful sites|Bloquea sitios dañinos|拦截恶意网站
@@ -237,52 +237,52 @@ Terapkan|Apply|Aplicar|应用
 DNS bawaan sistem dipakai|Using the system DNS|Usando el DNS del sistema|正在使用系统 DNS
 DNS pilihanmu dipakai|Using your chosen DNS|Usando el DNS que elegiste|正在使用你选择的 DNS
 DNS Windows kamu tidak diubah|Your Windows DNS is not changed|No se cambia el DNS de Windows|不会更改 Windows 的 DNS
-Terenkripsi, dan hanya berlaku di Madify|Encrypted, and only inside Madify|Cifrado, y solo dentro de Madify|已加密，仅在 Madify 内生效
+Terenkripsi, dan hanya berlaku di Velora|Encrypted, and only inside Velora|Cifrado, y solo dentro de Velora|已加密，仅在 Velora 内生效
 Tunggu unduhan selesai dulu, lalu coba lagi.|Wait for the downloads to finish, then try again.|Espera a que terminen las descargas e inténtalo de nuevo.|请等待下载完成后再试。
 Alamat ini tidak ditemukan|This address was not found|No se encontró esta dirección|找不到此网址
 Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, your connection, or your DNS choice|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
 Situs ini terlalu lama menjawab|This site took too long to answer|Este sitio tardó demasiado en responder|此网站响应时间过长
 Coba lagi sebentar lagi|Try again in a moment|Inténtalo de nuevo en un momento|请稍后重试
 Koneksi ke situs ini tidak aman|The connection to this site is not secure|La conexión con este sitio no es segura|与此网站的连接不安全
-Sertifikatnya bermasalah, jadi Madify tidak membukanya|Its certificate has a problem, so Madify did not open it|Su certificado tiene un problema y Madify no lo abrió|其证书存在问题，因此 Madify 未打开它
+Sertifikatnya bermasalah, jadi Velora tidak membukanya|Its certificate has a problem, so Velora did not open it|Su certificado tiene un problema y Velora no lo abrió|其证书存在问题，因此 Velora 未打开它
 Situs ini tidak bisa dihubungi|This site can't be reached|No se puede acceder a este sitio|无法访问此网站
 Periksa koneksi internet, lalu coba lagi|Check your internet connection, then try again|Revisa tu conexión a internet e inténtalo de nuevo|请检查网络连接后重试
 Coba lagi|Try again|Reintentar|重试
 Pilih DNS|Choose DNS|Elegir DNS|选择 DNS
 Beri tahu versi baru|Tell me about new versions|Avisar de nuevas versiones|有新版本时通知我
-Madify menanyakan rilis terbaru ke GitHub|Madify asks GitHub for the latest release|Madify consulta en GitHub la última versión|Madify 向 GitHub 查询最新版本
-Madify {} sudah tersedia|Madify {} is available|Madify {} ya está disponible|Madify {} 已发布
-Madify dibuka ulang setelah diperbarui, tab kamu tetap ada|Madify reopens after updating, and your tabs stay|Madify se reabre tras actualizarse y conserva tus pestañas|更新后 Madify 会重新打开，标签页会保留
+Velora menanyakan rilis terbaru ke GitHub|Velora asks GitHub for the latest release|Velora consulta en GitHub la última versión|Velora 向 GitHub 查询最新版本
+Velora {} sudah tersedia|Velora {} is available|Velora {} ya está disponible|Velora {} 已发布
+Velora dibuka ulang setelah diperbarui, tab kamu tetap ada|Velora reopens after updating, and your tabs stay|Velora se reabre tras actualizarse y conserva tus pestañas|更新后 Velora 会重新打开，标签页会保留
 Perbarui|Update|Actualizar|更新
 Mengunduh…|Downloading…|Descargando…|正在下载…
 Pembaruan gagal. Coba lagi nanti.|The update failed. Try again later.|La actualización falló. Inténtalo más tarde.|更新失败，请稍后重试。
-Pasang Madify|Install Madify|Instalar Madify|安装 Madify
+Pasang Velora|Install Velora|Instalar Velora|安装 Velora
 Browser ringan yang ditulis dengan Rust|A light browser written in Rust|Un navegador ligero escrito en Rust|用 Rust 编写的轻量浏览器
 Pintasan di desktop|Desktop shortcut|Acceso en el escritorio|桌面快捷方式
 Pintasan di menu Start|Start menu shortcut|Acceso en el menú Inicio|开始菜单快捷方式
 Pasang sekarang|Install now|Instalar ahora|立即安装
-Menyalakan api…|Lighting the fire…|Encendiendo el fuego…|正在点燃火焰…
-Memperbarui Madify…|Updating Madify…|Actualizando Madify…|正在更新 Madify…
-Madify siap dipakai|Madify is ready|Madify está listo|Madify 已准备就绪
+Menyiapkan Velora…|Setting up Velora…|Preparando Velora…|正在准备 Velora…
+Memperbarui Velora…|Updating Velora…|Actualizando Velora…|正在更新 Velora…
+Velora siap dipakai|Velora is ready|Velora está listo|Velora 已准备就绪
 Selamat menjelajah|Enjoy browsing|Disfruta navegando|尽情浏览吧
-Buka Madify|Open Madify|Abrir Madify|打开 Madify
-Copot Madify|Uninstall Madify|Desinstalar Madify|卸载 Madify
+Buka Velora|Open Velora|Abrir Velora|打开 Velora
+Copot Velora|Uninstall Velora|Desinstalar Velora|卸载 Velora
 Aplikasi dan pintasannya akan dihapus dari komputer ini|The app and its shortcuts will be removed from this computer|Se eliminarán la app y sus accesos de este equipo|将从此电脑移除应用及其快捷方式
 Hapus juga bookmark, riwayat, dan pengaturan|Also delete bookmarks, history, and settings|Borrar también marcadores, historial y ajustes|同时删除书签、历史和设置
 Copot|Uninstall|Desinstalar|卸载
-Tidak jadi|Keep Madify|Conservar Madify|保留 Madify
-Memadamkan api…|Putting out the fire…|Apagando el fuego…|正在熄灭火焰…
-Madify sudah dicopot|Madify was removed|Madify se ha eliminado|Madify 已卸载
-Terima kasih sudah memakai Madify|Thank you for using Madify|Gracias por usar Madify|感谢使用 Madify
+Tidak jadi|Keep Velora|Conservar Velora|保留 Velora
+Mencopot Velora…|Removing Velora…|Desinstalando Velora…|正在卸载 Velora…
+Velora sudah dicopot|Velora was removed|Velora se ha eliminado|Velora 已卸载
+Terima kasih sudah memakai Velora|Thank you for using Velora|Gracias por usar Velora|感谢使用 Velora
 Data kamu tetap disimpan di komputer ini|Your data is still kept on this computer|Tus datos siguen en este equipo|你的数据仍保留在此电脑上
 Tutup|Close|Cerrar|关闭
-Tutup Madify dulu, lalu coba lagi|Close Madify first, then try again|Cierra Madify e inténtalo de nuevo|请先关闭 Madify，然后重试
+Tutup Velora dulu, lalu coba lagi|Close Velora first, then try again|Cierra Velora e inténtalo de nuevo|请先关闭 Velora，然后重试
 Pemasangan gagal|The installation failed|La instalación falló|安装失败
 Pencopotan gagal|The uninstall failed|La desinstalación falló|卸载失败
 Perlu WebView2 Runtime dari Microsoft untuk membuka situs|Opening websites needs Microsoft's WebView2 Runtime|Para abrir sitios hace falta WebView2 Runtime de Microsoft|打开网站需要 Microsoft 的 WebView2 Runtime
-Perbarui Madify|Update Madify|Actualizar Madify|更新 Madify
+Perbarui Velora|Update Velora|Actualizar Velora|更新 Velora
 Versi {} terpasang, versi {} siap dipasang|Version {} is installed, version {} is ready|Tienes la versión {}, la {} está lista|已安装版本 {}，可更新到版本 {}
-Madify sudah terpasang|Madify is already installed|Madify ya está instalado|Madify 已安装
+Velora sudah terpasang|Velora is already installed|Velora ya está instalado|Velora 已安装
 Versi {}, sama dengan installer ini|Version {}, the same as this installer|Versión {}, la misma que este instalador|版本 {}，与此安装程序相同
 Versi {} lebih baru dari installer ini ({})|Version {} is newer than this installer ({})|La versión {} es más reciente que este instalador ({})|版本 {} 比此安装程序 ({}) 更新
 Pasang ulang|Reinstall|Reinstalar|重新安装
@@ -290,8 +290,8 @@ Tab vertikal|Vertical tabs|Pestañas verticales|垂直标签页
 Tab mendatar|Horizontal tabs|Pestañas horizontales|水平标签页
 Tab berjajar ke bawah di sisi kiri. Ctrl+Shift+,|Tabs run down the left side. Ctrl+Shift+,|Las pestañas van en el lado izquierdo. Ctrl+Shift+,|标签页显示在左侧。Ctrl+Shift+,
 Browser default|Default browser|Navegador predeterminado|默认浏览器
-Tautan dari aplikasi lain dibuka di Madify|Links from other apps open in Madify|Los enlaces de otras aplicaciones se abren en Madify|其他应用中的链接会在 Madify 中打开
-Buka pengaturan Windows, lalu pilih Madify|Opens Windows settings, where you choose Madify|Abre la configuración de Windows para elegir Madify|打开 Windows 设置并选择 Madify
+Tautan dari aplikasi lain dibuka di Velora|Links from other apps open in Velora|Los enlaces de otras aplicaciones se abren en Velora|其他应用中的链接会在 Velora 中打开
+Buka pengaturan Windows, lalu pilih Velora|Opens Windows settings, where you choose Velora|Abre la configuración de Windows para elegir Velora|打开 Windows 设置并选择 Velora
 Jadikan default|Make default|Predeterminar|设为默认
 Pengaturan Windows tidak bisa dibuka.|Windows settings could not be opened.|No se pudo abrir la configuración de Windows.|无法打开 Windows 设置。
 Impor bookmark|Import bookmarks|Importar marcadores|导入书签
@@ -305,7 +305,7 @@ Tidak ada video yang bisa dipindah di halaman ini. Putar videonya dulu, lalu cob
 Ekstensi|Extensions|Extensiones|扩展程序
 {} terpasang|{} installed|{} instaladas|已安装 {} 个
 Terpasang|Installed|Instalada|已安装
-Pasang di Madify|Add to Madify|Añadir a Madify|添加到 Madify
+Pasang di Velora|Add to Velora|Añadir a Velora|添加到 Velora
 Pasang|Install|Instalar|安装
 Pasang {}?|Install {}?|¿Instalar {}?|安装 {}？
 Ekstensi ini bisa:|This extension can:|Esta extensión puede:|此扩展程序可以：
@@ -321,13 +321,13 @@ Mengatur ekstensi lain|Manage other extensions|Gestionar otras extensiones|管�
 Paket ekstensinya rusak.|The extension package is damaged.|El paquete de la extensión está dañado.|扩展程序包已损坏。
 Ini tema atau aplikasi Chrome, bukan ekstensi.|This is a Chrome theme or app, not an extension.|Esto es un tema o una aplicación de Chrome, no una extensión.|这是 Chrome 主题或应用，不是扩展程序。
 Ekstensi ini memakai format lama (Manifest V2) yang sudah tidak didukung mesin Chromium.|This extension uses the old Manifest V2 format, which the Chromium engine no longer supports.|Esta extensión usa el formato antiguo Manifest V2, que el motor Chromium ya no admite.|此扩展程序使用旧的 Manifest V2 格式，Chromium 引擎已不再支持。
-Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.|Chrome Web Store does not offer this extension to Madify.|Chrome Web Store no ofrece esta extensión para Madify.|Chrome 应用商店未向 Madify 提供此扩展程序。
+Chrome Web Store tidak menyediakan ekstensi ini untuk Velora.|Chrome Web Store does not offer this extension to Velora.|Chrome Web Store no ofrece esta extensión para Velora.|Chrome 应用商店未向 Velora 提供此扩展程序。
 Ekstensi tidak bisa dipasang.|The extension could not be installed.|No se pudo instalar la extensión.|无法安装扩展程序。
 {} sudah terpasang. Muat ulang halaman yang sudah terbuka supaya ikut berjalan di sana.|{} is installed. Reload pages that are already open to use it there.|{} está instalada. Recarga las páginas abiertas para usarla en ellas.|{} 已安装。重新加载已打开的页面即可使用。
 Hapus {}? Pengaturan ekstensi ini ikut terhapus.|Remove {}? Its settings will be deleted too.|¿Eliminar {}? También se borrará su configuración.|删除 {}？其设置也会一并删除。
 Kelola ekstensi|Manage extensions|Gestionar extensiones|管理扩展程序
 Ekstensi tidak berjalan di jendela privat.|Extensions do not run in private windows.|Las extensiones no funcionan en ventanas privadas.|扩展程序不会在隐私窗口中运行。
-Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify.|No extensions yet. Open Chrome Web Store, pick one, then click Add to Madify.|Aún no hay extensiones. Abre Chrome Web Store, elige una y haz clic en Añadir a Madify.|还没有扩展程序。打开 Chrome 应用商店，选择一个，然后点击“添加到 Madify”。
+Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Velora.|No extensions yet. Open Chrome Web Store, pick one, then click Add to Velora.|Aún no hay extensiones. Abre Chrome Web Store, elige una y haz clic en Añadir a Velora.|还没有扩展程序。打开 Chrome 应用商店，选择一个，然后点击“添加到 Velora”。
 Tambah|Add|Añadir|添加
 Tambah bookmark|Add bookmark|Añadir marcador|添加书签
 Nama|Name|Nombre|名称
@@ -368,9 +368,9 @@ Terakhir dicek {}|Last checked {}|Última comprobación {}|上次检查 {}
 Versi {} ke {}|Version {} to {}|Versión {} a {}|版本 {} 到 {}
 Setujui|Approve|Aprobar|批准
 Tolak|Decline|Rechazar|拒绝
-Pembaruan {} disetujui. Buka ulang Madify atau muat ulang halaman agar versi baru aktif.|Update for {} approved. Restart Madify or reload pages to use the new version.|Actualización de {} aprobada. Reinicia Madify o recarga las páginas para usar la nueva versión.|已批准 {} 的更新。请重启 Madify 或刷新页面以启用新版本。
+Pembaruan {} disetujui. Buka ulang Velora atau muat ulang halaman agar versi baru aktif.|Update for {} approved. Restart Velora or reload pages to use the new version.|Actualización de {} aprobada. Reinicia Velora o recarga las páginas para usar la nueva versión.|已批准 {} 的更新。请重启 Velora 或刷新页面以启用新版本。
 Semua ekstensi sudah versi terbaru.|All extensions are up to date.|Todas las extensiones están actualizadas.|所有扩展均为最新版本。
-{} pembaruan siap dipasang saat Madify dibuka ulang.|{} updates ready to install on next restart.|{} actualizaciones listas para el próximo reinicio.|{} 个更新将在下次重启时安装。
+{} pembaruan siap dipasang saat Velora dibuka ulang.|{} updates ready to install on next restart.|{} actualizaciones listas para el próximo reinicio.|{} 个更新将在下次重启时安装。
 Opsi|Options|Opciones|选项
 Detail ekstensi|Extension details|Detalles de la extensión|扩展详情
 Sumber|Source|Origen|来源
@@ -502,12 +502,12 @@ Simpan semua bookmark ke berkas standar browser lain|Save all bookmarks to a sta
 Ekspor|Export|Exportar|导出
 Bookmark diekspor ke {}|Bookmarks exported to {}|Marcadores exportados a {}|书签已导出至 {}
 Gagal mengekspor bookmark.|Failed to export bookmarks.|No se pudieron exportar los marcadores.|导出书签失败。
-Backup profil Madify|Backup Madify profile|Respaldar perfil de Madify|备份 Madify 配置文件
+Backup profil Velora|Backup Velora profile|Respaldar perfil de Velora|备份 Velora 配置文件
 Simpan pengaturan, bookmark, ruang kerja, izin, dan filter ke satu berkas|Save settings, bookmarks, workspaces, permissions, and filters to one file|Guarda ajustes, marcadores, espacios, permisos y filtros en un archivo|将设置、书签、工作区、权限和规则保存到一个文件
 Backup|Backup|Respaldar|备份
 Profil dicadangkan ke {}|Profile backed up to {}|Perfil respaldado en {}|配置文件已备份至 {}
 Gagal mencadangkan profil.|Failed to back up profile.|No se pudo respaldar el perfil.|备份配置文件失败。
-Pulihkan profil Madify|Restore Madify profile|Restaurar perfil de Madify|恢复 Madify 配置文件
+Pulihkan profil Velora|Restore Velora profile|Restaurar perfil de Velora|恢复 Velora 配置文件
 Muat ulang data profil dari berkas cadangan (.json)|Reload profile data from a backup file (.json)|Restaura los datos del perfil desde un archivo de respaldo (.json)|从备份文件 (.json) 恢复配置文件数据
 Pulihkan|Restore|Restaurar|恢复
 Berkas cadangan tidak valid atau rusak.|Backup file is invalid or corrupted.|El archivo de respaldo no es válido o está dañado.|备份文件无效或已损坏。
@@ -543,8 +543,8 @@ Pasang yt-dlp (untuk unduh YouTube/Sosmed)|Install yt-dlp (for YouTube/Social do
 Pasang FFmpeg (untuk gabung video HD & MP3)|Install FFmpeg (for HD video merging & MP3)|Instalar FFmpeg (para combinar video HD y MP3)|安装 FFmpeg（用于合并高清视频和 MP3）
 Mengunduh yt-dlp…|Downloading yt-dlp…|Descargando yt-dlp…|正在下载 yt-dlp…
 Memasang FFmpeg…|Installing FFmpeg…|Instalando FFmpeg…|正在安装 FFmpeg…
-Madify, yt-dlp & FFmpeg siap dipakai|Madify, yt-dlp & FFmpeg are ready|Madify, yt-dlp y FFmpeg están listos|Madify、yt-dlp 和 FFmpeg 已就绪
-Madify siap! Pasang yt-dlp & FFmpeg nanti untuk unduh YouTube HD/MP3|Madify is ready! Install yt-dlp & FFmpeg later for YouTube HD/MP3 downloads|¡Madify listo! Instala yt-dlp y FFmpeg luego para YouTube HD/MP3|Madify 已就绪！稍后可安装 yt-dlp 和 FFmpeg 以下载 YouTube 高清/MP3
+Velora, yt-dlp & FFmpeg siap dipakai|Velora, yt-dlp & FFmpeg are ready|Velora, yt-dlp y FFmpeg están listos|Velora、yt-dlp 和 FFmpeg 已就绪
+Velora siap! Pasang yt-dlp & FFmpeg nanti untuk unduh YouTube HD/MP3|Velora is ready! Install yt-dlp & FFmpeg later for YouTube HD/MP3 downloads|¡Velora listo! Instala yt-dlp y FFmpeg luego para YouTube HD/MP3|Velora 已就绪！稍后可安装 yt-dlp 和 FFmpeg 以下载 YouTube 高清/MP3
 # Madify 1.10.0
 Dalam antrean|Queued|En cola|排队中
 Mulai sekarang|Start now|Iniciar ahora|立即开始
@@ -579,3 +579,9 @@ Tidurkan juga tab Pin saat menganggur (tetap tanpa reload)|Also put pinned tabs 
 Lepas tab terlama saat lewat batas|Unload oldest tab over limit|Descargar la pestaña más antigua al exceder límite|超出限制时卸载最旧标签页
 Saat RAM lewat batas, lepas 1 tab biasa terlama yang tidur (tab Pin aman)|When over the RAM limit, unload the oldest sleeping tab (pinned stay safe)|Al superar el límite de RAM, descarga la pestaña dormida más antigua (las fijadas siguen a salvo)|超出内存上限时，卸载 1 个最早休眠的普通标签页（固定标签页不受影响）
 Mulai ulang mesin untuk menerapkan perubahan performa|Restart engine to apply performance changes|Reiniciar motor para aplicar cambios de rendimiento|重启引擎以应用性能更改
+# Velora Browser 1.0.0 (based on Madify)
+Velora|Velora|Velora|Velora
+Berbasis Madify oleh madriztra (Lisensi MIT)|Based on Madify by madriztra (MIT License)|Basado en Madify de madriztra (Licencia MIT)|基于 madriztra 开发的 Madify（MIT 许可证）
+Sumber asli: Madify|Original source: Madify|Código original: Madify|原始项目：Madify
+Dibangun di atas kode sumber terbuka Madify oleh madriztra (MIT)|Built upon the open-source Madify browser by madriztra (MIT)|Construido sobre el navegador abierto Madify de madriztra (MIT)|基于 madriztra 开源的 Madify 浏览器构建（MIT）
+Buka GitHub|Open GitHub|Abrir GitHub|打开 GitHub

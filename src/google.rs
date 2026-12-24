@@ -189,7 +189,7 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
     let u = split_url(url)?;
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
-        let s = H(WinHttpOpen(w!("Madify"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        let s = H(WinHttpOpen(w!("Velora"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if s.0.is_null() {
             return Err("sesi".into());
         }
@@ -269,7 +269,7 @@ fn wait_code(l: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String, 
         let query = text.split_whitespace().nth(1).and_then(|p| p.split_once('?')).map_or("", |p| p.1);
         // Permintaan tanpa state yang cocok (favicon, situs lain) diabaikan.
         let ours = param(query, "state").as_deref() == Some(state);
-        let msg = if ours { "Madify: OK. You can close this tab. / Tab ini boleh ditutup." } else { "Madify" };
+        let msg = if ours { "Velora: OK. You can close this tab. / Tab ini boleh ditutup." } else { "Velora" };
         let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}", msg.len());
         if ours {
             return param(query, "code").ok_or_else(|| "ditolak".into());

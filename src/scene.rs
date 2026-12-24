@@ -3,7 +3,7 @@
 
 type Rgb = [f32; 3];
 
-pub const NAMES: [&str; 6] = ["Kawah", "Bara", "Aurora", "Batik Api", "Samudra", "Nebula"];
+pub const NAMES: [&str; 6] = ["Velora", "Aurora", "Kawah", "Batik Api", "Samudra", "Nebula"];
 
 fn hash(x: i32, y: i32) -> f32 {
     let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
@@ -139,23 +139,6 @@ fn kawah(x: f32, y: f32, ar: f32, heat: f32, phase: usize) -> Rgb {
     add(c, hex(0xffa040), e * 1.2 * power)
 }
 
-/// Lidah api yang meliuk, warnanya sama dengan logo.
-fn bara(x: f32, y: f32, ar: f32) -> Rgb {
-    let up = 1.0 - y;
-    let w = fbm(x * 2.2, y * 1.6 + 4.0, 4) - 0.47;
-    let w2 = fbm(x * 3.0 + 5.0, y * 2.2 + 1.0, 4) - 0.47;
-    let u = x + w * 0.75 + w2 * 0.25;
-    let tongues = fbm(u * 3.2, y * 0.9 + 11.0, 5);
-    let line = (u * 21.0 + w2 * 9.0).sin() * 0.5 + 0.5;
-    let side = ((x / ar - 0.5).abs() * 1.7).powi(2) * 0.35;
-    let heat = tongues * 1.55 + side - up * 1.18 + 0.02;
-    let f = smooth(0.0, 0.85, heat);
-    let mut c = ramp(&[0x0b0610, 0x2c0a22, 0x8a1240, 0xe5303a, 0xff7a2c, 0xffc648], f * (0.80 + 0.20 * line));
-    c = add(c, hex(0xffb050), line.powi(14) * f * 0.35);
-    let e = stars(x + w * 0.3, y * 0.8 + 3.0, 0.10) * smooth(0.0, 0.5, y);
-    add(c, hex(0xff9a40), e * (1.0 - f))
-}
-
 /// Tirai aurora di atas danau, lengkap dengan pantulannya.
 fn aurora(x: f32, y: f32, _ar: f32) -> Rgb {
     let shore = 0.74;
@@ -261,15 +244,75 @@ fn nebula(x: f32, y: f32, ar: f32) -> Rgb {
     mix(c, [0.0, 0.0, 0.02], v.min(0.7))
 }
 
+const VSKY: [[u32; 5]; 4] = [
+    [0x0c1436, 0x1b2a66, 0x3b3f8c, 0x6f5ea8, 0x8ad8f0], // pagi
+    [0x091b3d, 0x11366a, 0x1d5b92, 0x3d89b5, 0x7dd4e8], // siang
+    [0x120d36, 0x2c1b66, 0x5d2e8c, 0x8b42a6, 0x45b8e8], // sore
+    [0x050817, 0x0b1230, 0x151e4a, 0x202b66, 0x173a5e], // malam
+];
+
+/// Wallpaper hidup khas Velora: aurora prismatik di atas puncak pegunungan & danau cermin.
+/// `heat` (0 sampai 1) mengatur terangnya pita aurora, `phase` mengatur warna langit sesuai jam.
+fn velora_sky(x: f32, y: f32, ar: f32, heat: f32, phase: usize) -> Rgb {
+    let shore = 0.76;
+    let water = y > shore;
+    let ripple = if water { (noise(x * 16.0, (y - shore) * 180.0) - 0.5) * 0.032 } else { 0.0 };
+    let (sx, sy) = if water { (x + ripple, shore - (y - shore) * 1.65) } else { (x, y) };
+    let p = phase.min(3);
+    let mut c = ramp(&VSKY[p], (sy / shore).powf(1.15));
+    let star_k = [0.35, 0.08, 0.55, 1.0][p] * if water { 0.25 } else { 1.0 };
+    c = add(c, [0.92, 0.96, 1.0], stars(sx, sy, 0.24) * smooth(0.62, 0.08, sy) * star_k);
+
+    // Pita cahaya aurora yang membesar & makin hidup sesuai `heat`
+    let intensity = 0.45 + heat * 0.95;
+    for (k, seed, col_a, col_b) in [
+        (0.32, 3.1, 0x38f9d7, 0x7c4dff),
+        (0.46, 11.4, 0x22d3ee, 0xa855f7),
+        (0.24, 21.7, 0x4cc9f0, 0x4338ca),
+    ] {
+        let wave = (fbm(sx * 1.25 + seed, seed * 0.7, 4) - 0.46) * (0.48 + heat * 0.14);
+        let h = k + wave - sy;
+        let rays = 0.42 + 0.58 * noise(sx * 28.0 + h * 2.4 + seed, seed);
+        let body = smooth(-0.02, 0.025, h) * (-h.max(0.0) * (6.8 - heat * 1.8)).exp();
+        c = add(c, mix(hex(col_a), hex(col_b), smooth(0.0, 0.28, h)), body * rays * 0.72 * intensity);
+    }
+
+    // Pendar halus di tengah horison
+    let glow = (-(((sx / ar - 0.52) * 2.1).powi(2) + ((sy - 0.56) * 3.1).powi(2)).sqrt() * 2.6).exp();
+    c = add(c, mix(hex(0x22d3ee), hex(0x8b5cf6), 0.45), glow * (0.22 + 0.30 * heat));
+
+    // Pegunungan berlapis dengan kilau dingin di puncaknya
+    let far = ridge(sx, 19.0, 0.76, 0.28, 2.2);
+    if sy > far {
+        let rim = smooth(0.045, 0.0, sy - far) * (0.45 + 0.35 * heat);
+        c = mix(hex(0x0c1733), hex(0x1f3d68), smooth(far, shore, sy));
+        c = add(c, hex(0x4be7ff), rim * 0.45);
+    }
+    let near = ridge(sx, 47.0, 0.81, 0.16, 3.8) - 0.018 * noise(sx * 110.0, 4.0);
+    if sy > near {
+        c = hex(0x050b1c);
+    }
+    if water {
+        c = mix(c, hex(0x040917), 0.34 + 0.34 * smooth(shore, 1.0, y));
+    }
+    c
+}
+
 /// Lukis adegan ke piksel 0x00RRGGBB, dibagi ke beberapa thread.
-/// `heat` dan `phase` hanya dipakai Kawah.
+/// `heat` dan `phase` dipakai oleh adegan hidup Velora dan Kawah.
 pub fn render(scene: usize, heat: f32, phase: usize, w: usize, h: usize) -> Vec<u32> {
     let (w, h) = (w.max(1), h.max(1));
     let Some(len) = w.checked_mul(h) else {
         return Vec::new();
     };
-    let still = [bara, bara, aurora, batik, samudra, nebula][scene.min(NAMES.len() - 1)];
-    let f = move |x: f32, y: f32, ar: f32| if scene == 0 { kawah(x, y, ar, heat, phase) } else { still(x, y, ar) };
+    let f = move |x: f32, y: f32, ar: f32| match scene.min(NAMES.len() - 1) {
+        0 => velora_sky(x, y, ar, heat, phase),
+        1 => aurora(x, y, ar),
+        2 => kawah(x, y, ar, heat, phase),
+        3 => batik(x, y, ar),
+        4 => samudra(x, y, ar),
+        _ => nebula(x, y, ar),
+    };
     let mut px = vec![0u32; len];
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let rows = h.div_ceil(threads);
@@ -311,10 +354,10 @@ mod tests {
         assert!(k != render(0, 1.0, 3, 160, 90) && k != render(0, 0.0, phase(12), 160, 90));
     }
 
-    /// Jalankan dengan MADIFY_PRATINJAU=folder untuk menyimpan pratinjau BMP.
+    /// Jalankan dengan VELORA_PRATINJAU=folder untuk menyimpan pratinjau BMP.
     #[test]
     fn pratinjau() {
-        let Some(dir) = std::env::var_os("MADIFY_PRATINJAU") else { return };
+        let Some(dir) = std::env::var_os("VELORA_PRATINJAU") else { return };
         let (w, h) = (960usize, 540usize);
         for (i, name) in NAMES.iter().enumerate() {
             let t = std::time::Instant::now();

@@ -616,7 +616,7 @@ fn build_headers(range: Option<(u64, u64)>, cookie: &str, referer: &str) -> Stri
 fn open_session(timeout_ms: i32) -> Result<H, String> {
     unsafe {
         let s = H(WinHttpOpen(
-            w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Madify/1.5"),
+            w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Velora/1.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

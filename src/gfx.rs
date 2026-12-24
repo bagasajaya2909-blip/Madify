@@ -289,35 +289,43 @@ impl Canvas {
         }
     }
 
-    /// Logo Madify: huruf M dari dua lidah api, digambar sebagai vektor.
+    /// Logo Velora Browser: sayap huruf V berlipat dengan gradasi violet-aurora, digambar sebagai vektor.
     pub fn logo(&self, x: i32, y: i32, size: i32) {
-        const L: [f32; 38] = [
-            12., 96., 0., 66., 20., 48., 27., 16., 41., 32., 47., 50., 58., 63., 57., 73., 54., 80., 49., 87.,
-            42., 80., 37., 72., 34., 63., 27., 73., 26., 84., 31., 96., 25., 96., 18., 96., 12., 96.,
+        const L: [f32; 26] = [
+            7., 15., 15., 47., 29., 73., 44., 88., 47., 91., 51., 90., 52., 84.,
+            46., 66., 39., 43., 33., 21., 25., 14., 15., 12., 7., 15.,
         ];
-        const R: [f32; 38] = [
-            49., 87., 42., 60., 66., 38., 61., 3., 86., 22., 104., 60., 88., 96., 82., 96., 75., 96., 69., 96.,
-            74., 84., 74., 73., 68., 62., 63., 72., 57., 80., 49., 87., 49., 87., 49., 87., 49., 87.,
+        const R: [f32; 26] = [
+            48., 93., 66., 73., 83., 44., 94., 11., 85., 9., 75., 12., 68., 21.,
+            59., 42., 51., 61., 45., 74., 42., 82., 43., 89., 48., 93.,
+        ];
+        const GLEAM: [f32; 20] = [
+            70., 22., 77., 14., 86., 11., 93., 12., 86., 28., 77., 45., 67., 58.,
+            73., 43., 75., 30., 70., 22.,
         ];
         let k = size as f32 / 100.0;
-        for (pts, top, bottom, a, b) in [(L, 16.0, 96.0, 0xffff_7a2f, 0xffa3_125e), (R, 3.0, 96.0, 0xffff_d84a, 0xffff_4b2b)] {
-            let mut p = [PointF { X: 0.0, Y: 0.0 }; 19];
-            for (i, dst) in p.iter_mut().enumerate() {
-                dst.X = x as f32 + pts[i * 2] * k;
-                dst.Y = y as f32 + pts[i * 2 + 1] * k;
+        let fill_poly = |pts: &[f32], (x0, y0): (f32, f32), (x1, y1): (f32, f32), a: u32, b: u32| {
+            let mut p = [PointF { X: 0.0, Y: 0.0 }; 13];
+            let n = pts.len() / 2;
+            for i in 0..n {
+                p[i] = PointF { X: x as f32 + pts[i * 2] * k, Y: y as f32 + pts[i * 2 + 1] * k };
             }
-            let (p1, p2) = (PointF { X: 0.0, Y: y as f32 + top * k - 1.0 }, PointF { X: 0.0, Y: y as f32 + bottom * k + 1.0 });
+            let p1 = PointF { X: x as f32 + x0 * k, Y: y as f32 + y0 * k };
+            let p2 = PointF { X: x as f32 + x1 * k, Y: y as f32 + y1 * k };
             unsafe {
                 let (mut path, mut brush) = (null_mut(), null_mut());
                 GdipCreatePath(FillModeAlternate, &mut path);
-                GdipAddPathBeziers(path, p.as_ptr(), p.len() as i32);
+                GdipAddPathBeziers(path, p.as_ptr(), n as i32);
                 GdipClosePathFigure(path);
                 GdipCreateLineBrush(&p1, &p2, a, b, WrapModeTileFlipXY, &mut brush);
                 GdipFillPath(self.g, brush as _, path);
                 GdipDeleteBrush(brush as _);
                 GdipDeletePath(path);
             }
-        }
+        };
+        fill_poly(&L, (7., 14.), (55., 94.), 0xffa8_55f7, 0xff37_30a3);
+        fill_poly(&R, (94., 10.), (43., 93.), 0xff43_f9d8, 0xff25_63eb);
+        fill_poly(&GLEAM, (93., 12.), (66., 58.), 0x6eff_ffff, 0x0022_d3ee);
     }
 
     pub fn image(&self, img: &Image, r: &RECT) {

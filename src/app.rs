@@ -311,23 +311,28 @@ enum Page { Web, Home, History, Bookmarks, Settings, Memory, Downloads, Extensio
 
 impl Page {
     const INTERNAL: [(Page, &'static str, &'static str); 7] = [
-        (Page::Home, "madify://home", "Tab baru"),
-        (Page::History, "madify://history", "Riwayat"),
-        (Page::Bookmarks, "madify://bookmarks", "Bookmark"),
-        (Page::Settings, "madify://settings", "Pengaturan"),
-        (Page::Memory, "madify://memory", "Pemakaian memori"),
-        (Page::Downloads, "madify://downloads", "Unduhan"),
-        (Page::Extensions, "madify://extensions", "Ekstensi"),
+        (Page::Home, "velora://home", "Tab baru"),
+        (Page::History, "velora://history", "Riwayat"),
+        (Page::Bookmarks, "velora://bookmarks", "Bookmark"),
+        (Page::Settings, "velora://settings", "Pengaturan"),
+        (Page::Memory, "velora://memory", "Pemakaian memori"),
+        (Page::Downloads, "velora://downloads", "Unduhan"),
+        (Page::Extensions, "velora://extensions", "Ekstensi"),
     ];
+    fn is_internal(u: &str) -> bool {
+        let low = u.to_ascii_lowercase();
+        low.starts_with("velora://") || low.starts_with("madify://")
+    }
     fn from_url(u: &str) -> Page {
         let u = u.trim_end_matches('/').to_ascii_lowercase();
-        // Nama lama dari versi pra-rilis, supaya tab tersimpan tetap terbuka.
+        let u = u.strip_prefix("madify://").map_or(u.clone(), |rest| format!("velora://{rest}"));
+        // Nama lama / alias berbahasa Indonesia, supaya tab tersimpan tetap terbuka.
         let u = match u.as_str() {
-            "madify://riwayat" => "madify://history",
-            "madify://bookmark" => "madify://bookmarks",
-            "madify://pengaturan" => "madify://settings",
-            "madify://memori" => "madify://memory",
-            "madify://unduhan" => "madify://downloads",
+            "velora://riwayat" => "velora://history",
+            "velora://bookmark" => "velora://bookmarks",
+            "velora://pengaturan" => "velora://settings",
+            "velora://memori" => "velora://memory",
+            "velora://unduhan" => "velora://downloads",
             u => u,
         };
         Self::INTERNAL.iter().find(|p| p.1 == u).map_or(Page::Home, |p| p.0)
@@ -875,7 +880,7 @@ impl App {
             self.active = self.tabs.len() - 1;
         }
         if self.tabs.is_empty() {
-            self.add_tab("madify://home", "");
+            self.add_tab("velora://home", "");
         }
         self.reorder();
         self.activate(self.active);
@@ -1069,7 +1074,7 @@ impl App {
     // ---- tab ----
 
     fn add_tab(&mut self, url: &str, title: &str) -> usize {
-        let internal = url.starts_with("madify://");
+        let internal = Page::is_internal(url);
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -1304,7 +1309,7 @@ impl App {
             url_owned = store::upgrade_https(&url_owned);
         }
         let url = url_owned.as_str();
-        if url.to_ascii_lowercase().starts_with("madify://") {
+        if Page::is_internal(url) {
             self.cur().page = Page::from_url(url);
             self.entered_page();
         } else {
@@ -1333,7 +1338,7 @@ impl App {
         if p == Page::Settings {
             self.google_ready = crate::google::config(&self.dir).is_some();
         }
-        let url = p.info().map_or("madify://home", |x| x.1);
+        let url = p.info().map_or("velora://home", |x| x.1);
         if let Some(i) = self.tabs.iter().position(|t| t.page == p) {
             self.activate(i);
         } else if self.cur().page == Page::Home && self.cur().view.is_none() && self.cur().burn.is_none() {
@@ -1389,7 +1394,7 @@ impl App {
         let ok = store::save(dir, name, v);
         if !ok && !*warned {
             *warned = true;
-            modals.push(Modal::Msg(tr("Data Madify gagal disimpan. Periksa ruang kosong di disk.").into()));
+            modals.push(Modal::Msg(tr("Data Velora gagal disimpan. Periksa ruang kosong di disk.").into()));
         }
         ok
     }
@@ -1462,7 +1467,7 @@ impl App {
         };
         let ok = serde_json::to_vec_pretty(&backup).ok().is_some_and(|raw| std::fs::write(&path, raw).is_ok());
         if ok {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("madify-backup.json");
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("velora-backup.json");
             self.modals.push(Modal::Msg(trf("Profil dicadangkan ke {}", &[&name])));
         } else {
             self.modals.push(Modal::Msg(tr("Gagal mencadangkan profil.").into()));
@@ -1504,7 +1509,7 @@ impl App {
             }
             self.groups = next.groups;
             if self.tabs.is_empty() {
-                self.add_tab("madify://home", "");
+                self.add_tab("velora://home", "");
             }
             self.active = next.active.min(self.tabs.len() - 1);
             self.reorder();
@@ -1729,7 +1734,7 @@ impl App {
         }
         self.groups = next.groups;
         if self.tabs.is_empty() {
-            self.add_tab("madify://home", "");
+            self.add_tab("velora://home", "");
         }
         self.active = next.active.min(self.tabs.len() - 1);
         self.reorder();
@@ -2461,7 +2466,7 @@ impl App {
                 let q = self.edit_text();
                 self.sugg = suggest(&q, &self.marks, &self.history, 7);
                 if let Some(ans) = store::eval_math(&q) {
-                    self.sugg.insert(0, Bookmark { url: format!("madify-copy:{ans}"), title: format!("= {ans}") });
+                    self.sugg.insert(0, Bookmark { url: format!("velora-copy:{ans}"), title: format!("= {ans}") });
                     self.sugg.truncate(7);
                 } else if let Some((label, url)) = store::bang_resolve(&q) {
                     let term = q.trim().split_once(char::is_whitespace).map_or("", |x| x.1.trim());
@@ -2477,7 +2482,7 @@ impl App {
                 let picked_copy = (self.sugg_sel >= 0)
                     .then(|| self.sugg.get(self.sugg_sel as usize))
                     .flatten()
-                    .and_then(|b| b.url.strip_prefix("madify-copy:"))
+                    .and_then(|b| b.url.strip_prefix("velora-copy:"))
                     .map(str::to_string)
                     .or_else(|| t.trim().starts_with('=').then(|| store::eval_math(&t)).flatten());
                 if let Some(ans) = picked_copy {
@@ -2507,7 +2512,7 @@ impl App {
                     let n = self.sugg.len() as i32;
                     self.sugg_sel = if self.sugg_sel < 0 && d < 0 { n - 1 } else { (self.sugg_sel + d).rem_euclid(n) };
                     let raw = &self.sugg[self.sugg_sel as usize].url;
-                    let u = raw.strip_prefix("madify-copy:").unwrap_or(raw).to_string();
+                    let u = raw.strip_prefix("velora-copy:").unwrap_or(raw).to_string();
                     self.set_edit(&u);
                     let pos = u.encode_utf16().count();
                     unsafe {
@@ -2522,7 +2527,7 @@ impl App {
                 let i = (y / self.s(40).max(1)).max(0) as usize;
                 if let Some(b) = self.sugg.get(i) {
                     let u = b.url.clone();
-                    if let Some(ans) = u.strip_prefix("madify-copy:") {
+                    if let Some(ans) = u.strip_prefix("velora-copy:") {
                         let _ = crate::shell::copy_text(self.hwnd, ans);
                         self.set_edit(ans);
                         self.hide_suggest();
@@ -2856,11 +2861,11 @@ impl App {
         let n = self.tabs.len();
         match c {
             Cmd::NewTab => {
-                let i = self.add_tab("madify://home", "");
+                let i = self.add_tab("velora://home", "");
                 self.activate(i);
             }
             Cmd::Burn => {
-                let i = self.add_tab("madify://home", "");
+                let i = self.add_tab("velora://home", "");
                 self.tabs[i].burn = Some(self.fuse());
                 self.activate(i);
             }
@@ -3000,7 +3005,7 @@ impl App {
                         let next = if self.active + 1 < self.tabs.len() { self.active + 1 } else { self.active - 1 };
                         self.tabs[next].id
                     } else {
-                        let i = self.add_tab("madify://home", "");
+                        let i = self.add_tab("velora://home", "");
                         self.tabs[i].id
                     };
                     self.split = Some((cur_id, other_id, 0.5));
@@ -3027,7 +3032,7 @@ impl App {
                             let st = unsafe { GetLocalTime() };
                             let dir = crate::shell::downloads_dir();
                             let _ = std::fs::create_dir_all(&dir);
-                            let prefix = if c == Cmd::ShotFull { "madify-full" } else { "madify" };
+                            let prefix = if c == Cmd::ShotFull { "velora-full" } else { "velora" };
                             let name = format!(
                                 "{prefix}-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
                                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
@@ -3299,7 +3304,7 @@ impl App {
     fn burn_out(&mut self) -> bool {
         while let Some(i) = self.tabs.iter().position(|t| t.downloads == 0 && t.burn.is_some_and(|b| b <= Instant::now())) {
             if self.tabs.len() == 1 {
-                self.add_tab("madify://home", "");
+                self.add_tab("velora://home", "");
             }
             self.close(i, true);
         }
@@ -3449,7 +3454,7 @@ impl App {
             self.set_edit(&now.1);
             self.shown_url = now;
         }
-        let title = format!("{} - Madify{}", self.tabs[active].label(), if self.private { " (Privat)" } else { "" });
+        let title = format!("{} - Velora{}", self.tabs[active].label(), if self.private { " (Privat)" } else { "" });
         unsafe {
             let mut buf = [0u16; 512];
             let n = GetWindowTextW(self.hwnd, &mut buf) as usize;
@@ -3976,7 +3981,7 @@ fn run_modal(m: Modal) {
             }
         }
         Modal::Msg(t) => unsafe {
-            MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Velora Browser"), MB_OK | MB_ICONINFORMATION);
         },
         Modal::Private => {
             let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--private").spawn());
@@ -4047,9 +4052,10 @@ mod tests {
 
     #[test]
     fn halaman_internal() {
-        assert!(Page::from_url("madify://HISTORY/") == Page::History);
+        assert!(Page::from_url("velora://HISTORY/") == Page::History);
+        assert!(Page::from_url("velora://pengaturan") == Page::Settings);
         assert!(Page::from_url("madify://pengaturan") == Page::Settings);
-        assert!(Page::from_url("madify://ngawur") == Page::Home);
+        assert!(Page::from_url("velora://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
     }
 

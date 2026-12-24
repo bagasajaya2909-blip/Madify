@@ -500,7 +500,7 @@ fn write_dns(root: &Path, url: &str) -> bool {
         std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
     let Some(o) = v.as_object_mut() else { return false };
     o.insert("dns_over_https".into(), want);
-    let tmp = root.join("Local State.madify");
+    let tmp = root.join("Local State.velora");
     std::fs::create_dir_all(root).is_ok() && std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, &file).is_ok()
 }
 
@@ -519,7 +519,7 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi Madify tidak membukanya")),
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi Velora tidak membukanya")),
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
@@ -574,7 +574,7 @@ pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mo
         let args = {
             #[cfg(debug_assertions)]
             {
-                std::env::var("MADIFY_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode))
+                std::env::var("VELORA_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode))
             }
             #[cfg(not(debug_assertions))]
             {
@@ -2171,7 +2171,7 @@ window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_o
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
 if(!d||!P||!d.brands.some(b=>/Edge/.test(b.brand)))return;
 const g=Object.getOwnPropertyDescriptor(P,'brands'),h=P.getHighEntropyValues,j=P.toJSON,
-f=(l,v)=>l.filter(b=>!/Edge/.test(b.brand)).concat({brand:'Madify',version:v}),
+f=(l,v)=>l.filter(b=>!/Edge/.test(b.brand)).concat({brand:'Velora',version:v}),
 w=o=>{if(o.brands)o.brands=f(o.brands,'$MAJOR');if(o.fullVersionList)o.fullVersionList=f(o.fullVersionList,'$FULL');return o};
 Object.defineProperty(P,'brands',{...g,get(){return f(g.get.call(this),'$MAJOR')}});
 P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=function(){return w(j.call(this))}})()"#;
@@ -2305,7 +2305,7 @@ pub(crate) fn format_renderer_hosts(hosts: &[String]) -> String {
 /// Nama proses dan memori privatnya (angka yang sama dengan kolom Memory di Task Manager).
 pub fn memory_report(env: Option<&Env>) -> Vec<MemRow> {
     let mut out = vec![MemRow {
-        name: "Aplikasi Madify (Rust)".to_string(),
+        name: "Aplikasi Velora (Rust)".to_string(),
         bytes: private_bytes(std::process::id()).unwrap_or(0),
         hosts: Vec::new(),
     }];

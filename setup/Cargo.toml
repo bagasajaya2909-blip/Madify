@@ -1,8 +1,8 @@
 [package]
-name = "madify-setup"
-version = "1.12.0"
+name = "velora-setup"
+version = "1.0.0"
 edition = "2021"
-description = "Madify installer and uninstaller"
+description = "Velora Browser installer and uninstaller (based on Madify)"
 
 [dependencies]
 windows = { version = "0.62", features = [

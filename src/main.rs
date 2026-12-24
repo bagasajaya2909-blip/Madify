@@ -33,11 +33,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("MadifyJendela");
-const POPUP: PCWSTR = w!("MadifySaran");
-const MENU: PCWSTR = w!("MadifyMenu");
-pub const EXTWIN: PCWSTR = w!("MadifyEkstensi");
-const COPY_ID: usize = 0x4d414459;
+const CLASS: PCWSTR = w!("VeloraJendela");
+const POPUP: PCWSTR = w!("VeloraSaran");
+const MENU: PCWSTR = w!("VeloraMenu");
+pub const EXTWIN: PCWSTR = w!("VeloraEkstensi");
+const COPY_ID: usize = 0x56454c4f;
 
 fn main() {
     let mut private = false;
@@ -59,7 +59,7 @@ fn main() {
         // Satu jendela biasa per folder data, supaya riwayat tidak saling menimpa.
         let mut h = DefaultHasher::new();
         dir.hash(&mut h);
-        let tag = HSTRING::from(format!("Madify-{:016x}", h.finish()));
+        let tag = HSTRING::from(format!("Velora-{:016x}", h.finish()));
         if !private {
             let _mutex = CreateMutexW(None, false, &tag); // sengaja dibiarkan hidup sampai proses selesai
             if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -68,13 +68,13 @@ fn main() {
             }
         }
         if let Err(e) = run(dir, private, url, &tag) {
-            fatal(&format!("Madify gagal dibuka.\n\n{e}"));
+            fatal(&format!("Velora gagal dibuka.\n\n{e}"));
         }
     }
 }
 
 fn fatal(t: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("Velora Browser"), MB_OK | MB_ICONERROR) };
 }
 
 /// Serahkan alamat ke jendela yang sudah terbuka.
@@ -144,7 +144,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
 
     let dpi = (GetDpiForSystem() as i32).max(96);
     let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0), CLASS, w!("Madify"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WINDOW_EX_STYLE(0), CLASS, w!("Velora Browser"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);
@@ -569,19 +569,19 @@ pub fn pick_crx(owner: HWND) -> Option<PathBuf> {
     pick_file(owner, "Pilih berkas ekstensi (.crx)", "Chrome Extension (*.crx)\0*.crx\0\0")
 }
 
-/// Dialog pilih berkas cadangan profil Madify (`.json`).
+/// Dialog pilih berkas cadangan profil Velora (`.json`).
 pub fn pick_backup_open(owner: HWND) -> Option<PathBuf> {
-    pick_file(owner, "Pulihkan profil Madify", "Madify Backup (*.json)\0*.json\0\0")
+    pick_file(owner, "Pulihkan profil Velora", "Velora Backup (*.json)\0*.json\0\0")
 }
 
 /// Dialog simpan berkas ekspor bookmark HTML.
 pub fn pick_export_bookmarks(owner: HWND) -> Option<PathBuf> {
-    save_file(owner, "Ekspor bookmark (HTML)", "HTML Bookmarks (*.html)\0*.html\0\0", "madify-bookmarks.html", "html")
+    save_file(owner, "Ekspor bookmark (HTML)", "HTML Bookmarks (*.html)\0*.html\0\0", "velora-bookmarks.html", "html")
 }
 
-/// Dialog simpan berkas cadangan profil Madify (`.json`).
+/// Dialog simpan berkas cadangan profil Velora (`.json`).
 pub fn pick_backup_save(owner: HWND) -> Option<PathBuf> {
-    save_file(owner, "Backup profil Madify", "Madify Backup (*.json)\0*.json\0\0", "madify-backup.json", "json")
+    save_file(owner, "Backup profil Velora", "Velora Backup (*.json)\0*.json\0\0", "velora-backup.json", "json")
 }
 
 fn save_file(owner: HWND, title_key: &str, filter_s: &str, default_name: &str, def_ext: &str) -> Option<PathBuf> {

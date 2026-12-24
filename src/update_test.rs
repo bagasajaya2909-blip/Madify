@@ -23,10 +23,10 @@ fn unduh_dan_cocokkan_sidik() {
     let good: String = sha256(pe_body).iter().map(|b| format!("{b:02X}")).collect();
     let bad_pe: String = sha256(b"BUKAN PE").iter().map(|b| format!("{b:02x}")).collect();
     let json = |sha: &str, host: &str| {
-        format!(r#"{{"tag_name":"v9.1.0","assets":[{{"name":"Madify-Setup.exe","browser_download_url":"{host}setup","digest":"sha256:{sha}"}}]}}"#)
+        format!(r#"{{"tag_name":"v9.1.0","assets":[{{"name":"Velora-Setup.exe","browser_download_url":"{host}setup","digest":"sha256:{sha}"}}]}}"#)
     };
     let json_path = |sha: &str, host: &str, path: &str| {
-        format!(r#"{{"tag_name":"v9.1.0","assets":[{{"name":"Madify-Setup.exe","browser_download_url":"{host}{path}","digest":"sha256:{sha}"}}]}}"#)
+        format!(r#"{{"tag_name":"v9.1.0","assets":[{{"name":"Velora-Setup.exe","browser_download_url":"{host}{path}","digest":"sha256:{sha}"}}]}}"#)
     };
     let pages = [
         json(&good, &base),
@@ -50,7 +50,7 @@ fn unduh_dan_cocokkan_sidik() {
             write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let dir = std::env::temp_dir().join(format!("madify-uji-update-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("velora-uji-update-{}", std::process::id()));
     let n = check(&format!("{base}0"), &base).unwrap();
     assert_eq!(n.version, "9.1.0");
     let (f, sha) = fetch(&n, &dir).unwrap();
@@ -70,7 +70,7 @@ fn unduh_dan_cocokkan_sidik() {
 
 #[test]
 fn validasi_digest_dan_pe_negatif() {
-    let dir = std::env::temp_dir().join(format!("madify-uji-upd-neg-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("velora-uji-upd-neg-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     assert!(!valid_sha256(""));
     assert!(!valid_sha256(&"a".repeat(63)));

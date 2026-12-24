@@ -273,7 +273,7 @@ impl App {
                     }
                     if manual {
                         if updated > 0 {
-                            self.modals.push(Modal::Msg(trf("{} pembaruan siap dipasang saat Madify dibuka ulang.", &[&updated])));
+                            self.modals.push(Modal::Msg(trf("{} pembaruan siap dipasang saat Velora dibuka ulang.", &[&updated])));
                         } else if need_count == 0 {
                             self.modals.push(Modal::Msg(tr("Semua ekstensi sudah versi terbaru.").into()));
                         }
@@ -422,7 +422,7 @@ impl App {
                 if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
                     v.reload_ext(id, folder, on);
                 }
-                self.modals.push(Modal::Msg(trf("Pembaruan {} disetujui. Buka ulang Madify atau muat ulang halaman agar versi baru aktif.", &[&name])));
+                self.modals.push(Modal::Msg(trf("Pembaruan {} disetujui. Buka ulang Velora atau muat ulang halaman agar versi baru aktif.", &[&name])));
             }
             ExtEv::RejectUpdate(id) => {
                 crx::discard(&self.dir, &id);
@@ -706,7 +706,7 @@ impl App {
         } else if self.ext_busy.is_some() {
             "Mengunduh…"
         } else {
-            "Pasang di Madify"
+            "Pasang di Velora"
         })
     }
 
@@ -834,7 +834,7 @@ impl App {
             let m = if self.private {
                 "Ekstensi tidak berjalan di jendela privat."
             } else {
-                "Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify."
+                "Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Velora."
             };
             self.empty(&c, rect(x, y, w, s(160)), "\u{EA86}", tr(m));
             y += s(170);

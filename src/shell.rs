@@ -11,10 +11,10 @@ use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_S
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-const PROG: &str = "MadifyHTML";
-const CLIENT: &str = "Software\\Clients\\StartMenuInternet\\Madify";
+const PROG: &str = "VeloraHTML";
+const CLIENT: &str = "Software\\Clients\\StartMenuInternet\\Velora";
 
-/// Madify sudah menjadi browser default untuk alamat https.
+/// Velora sudah menjadi browser default untuk alamat https.
 pub fn is_default() -> bool {
     unsafe {
         let Ok(r) = CoCreateInstance::<_, IApplicationAssociationRegistration>(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER) else {
@@ -27,26 +27,26 @@ pub fn is_default() -> bool {
     }
 }
 
-/// Daftarkan Madify sebagai browser, khusus pengguna ini. Uninstaller menghapus kunci yang sama.
+/// Daftarkan Velora sebagai browser, khusus pengguna ini. Uninstaller menghapus kunci yang sama.
 fn register(exe: &Path) -> windows::core::Result<()> {
     let exe = exe.display();
     let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" \"%1\""));
     let prog = format!("Software\\Classes\\{PROG}");
     let caps = format!("{CLIENT}\\Capabilities");
     let mut all: Vec<(String, &str, String)> = vec![
-        (prog.clone(), "", "Madify Document".into()),
+        (prog.clone(), "", "Velora Document".into()),
         (format!("{prog}\\DefaultIcon"), "", icon.clone()),
         (format!("{prog}\\shell\\open\\command"), "", open),
-        (format!("{prog}\\Application"), "ApplicationName", "Madify".into()),
+        (format!("{prog}\\Application"), "ApplicationName", "Velora Browser".into()),
         (format!("{prog}\\Application"), "ApplicationIcon", icon.clone()),
-        (CLIENT.into(), "", "Madify".into()),
+        (CLIENT.into(), "", "Velora Browser".into()),
         (format!("{CLIENT}\\DefaultIcon"), "", icon.clone()),
         (format!("{CLIENT}\\shell\\open\\command"), "", format!("\"{exe}\"")),
-        (caps.clone(), "ApplicationName", "Madify".into()),
-        (caps.clone(), "ApplicationDescription", "Lightweight web browser written in Rust".into()),
+        (caps.clone(), "ApplicationName", "Velora Browser".into()),
+        (caps.clone(), "ApplicationDescription", "Lightweight web browser written in Rust (based on Madify)".into()),
         (caps.clone(), "ApplicationIcon", icon),
-        (format!("{caps}\\StartMenu"), "StartMenuInternet", "Madify".into()),
-        ("Software\\RegisteredApplications".into(), "Madify", caps.clone()),
+        (format!("{caps}\\StartMenu"), "StartMenuInternet", "Velora".into()),
+        ("Software\\RegisteredApplications".into(), "Velora", caps.clone()),
     ];
     all.extend(["http", "https"].map(|p| (format!("{caps}\\URLAssociations"), p, PROG.into())));
     all.extend([".htm", ".html", ".xhtml"].map(|p| (format!("{caps}\\FileAssociations"), p, PROG.into())));
@@ -61,7 +61,7 @@ fn register(exe: &Path) -> windows::core::Result<()> {
 /// Windows hanya mengizinkan pengguna sendiri yang memilih, jadi halaman pengaturannya dibuka.
 pub fn ask_default() -> windows::core::Result<()> {
     register(&std::env::current_exe()?)?;
-    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Madify"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Velora"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     Ok(())
 }
 
@@ -147,7 +147,7 @@ pub fn bookmarks_to_html(marks: &[Bookmark]) -> String {
          <TITLE>Bookmarks</TITLE>\n\
          <H1>Bookmarks</H1>\n\
          <DL><p>\n\
-         \x20\x20<DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Madify</H3>\n\
+         \x20\x20<DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Velora</H3>\n\
          \x20\x20<DL><p>\n",
     );
     for m in marks {
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn chrome_startup_dan_read_any() {
-        let d = std::env::temp_dir().join(format!("madify-uji-shell-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("velora-uji-shell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let bm = d.join("Bookmarks");

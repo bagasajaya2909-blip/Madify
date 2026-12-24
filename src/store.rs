@@ -231,21 +231,21 @@ pub fn package() -> Option<String> {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("MADIFY_DATA") {
+    if let Some(d) = std::env::var_os("VELORA_DATA") {
         return d.into();
     }
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
-    // Paket Store: LocalState tidak dialihkan Windows, jadi Madify dan WebView2 melihat berkas yang sama.
+    // Paket Store: LocalState tidak dialihkan Windows, jadi Velora dan WebView2 melihat berkas yang sama.
     if let Some(p) = package() {
         return local.join("Packages").join(p).join("LocalState");
     }
-    // Mode portabel: folder "data" di samping madify.exe.
+    // Mode portabel: folder "data" di samping Velora.exe.
     if let Some(d) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("data"))) {
         if d.is_dir() {
             return d;
         }
     }
-    local.join("Madify")
+    local.join("Velora")
 }
 
 pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {

@@ -20,12 +20,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test -p madify
-
-      - name: Build release binaries
+      - name: Build release binaries and run unit tests
         shell: pwsh
-        run: .\build.ps1
+        run: .\build.ps1 -Test
 
       - name: Run Clippy
-        run: cargo clippy -p madify -p madify-setup -- -D warnings
+        run: cargo clippy -p velora -p velora-setup -- -D warnings

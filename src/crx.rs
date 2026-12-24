@@ -485,7 +485,7 @@ pub fn fetch(dir: &Path, id: &str) -> Result<Info, String> {
         return Err(bad());
     }
     let raw = http_max("GET", &address(id, "%26installsource%3Dondemand", "redirect"), "", &[], MAX).map_err(|e| match e.as_str() {
-        "HTTP 204" | "HTTP 404" => tr("Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.").into(),
+        "HTTP 204" | "HTTP 404" => tr("Chrome Web Store tidak menyediakan ekstensi ini untuk Velora.").into(),
         _ => e,
     })?;
     let (_, key, zip) = split(&raw, Some(id)).ok_or_else(bad)?;
@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn paket_crx_nyata() {
-        let Some(p) = std::env::var_os("MADIFY_UJI_CRX") else { return };
+        let Some(p) = std::env::var_os("VELORA_UJI_CRX") else { return };
         let raw = std::fs::read(&p).expect("baca crx");
         let (id, key, zip) = split(&raw, None).expect("verifikasi CRX3 nyata gagal");
         assert_eq!(id.len(), 32);
