@@ -90,5 +90,6 @@ fn validasi_digest_dan_pe_negatif() {
     std::fs::write(&pe, b"MZTEST").unwrap();
     assert!(launch_verified(&pe, &"0".repeat(64), &pe).is_err());
     assert!(launch_verified(&pe, "short", &pe).is_err());
+    assert!(!authenticode_ok(&pe));
     let _ = std::fs::remove_dir_all(&dir);
 }

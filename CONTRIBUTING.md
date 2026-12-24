@@ -1,10 +1,12 @@
-# Contributing to Madify
+# Contributing to Velora Browser
 
-Thanks for wanting to help. Bug fixes, features, translations, and documentation are all welcome. Madify is licensed under the [MIT license](LICENSE), and by contributing you agree your work is licensed the same way.
+Thanks for wanting to help. Bug fixes, features, translations, and documentation are all welcome. Velora is licensed under the [MIT license](LICENSE), and by contributing you agree your work is licensed the same way.
+
+Velora is based on the open-source [Madify](https://github.com/madriztra/Madify-Source) browser by madriztra.
 
 ## Before you start
 
-For anything larger than a small fix, open an [issue](https://github.com/madriztra/Madify/issues) first so we can agree on the approach before you spend time on it.
+For anything larger than a small fix, open an [issue](https://github.com/bagasajaya2909-blip/Madify/issues) first so we can agree on the approach before you spend time on it.
 
 ## Making a change
 
@@ -23,4 +25,4 @@ Interface text lives in `assets/lang.txt`, one line per string as `id|en|es|zh` 
 
 ## Security
 
-Please do not open a public issue for a security problem. Use [private vulnerability reporting](https://github.com/madriztra/Madify/security/advisories/new) instead.
+Please do not open a public issue for a security problem. Use [private vulnerability reporting](https://github.com/bagasajaya2909-blip/Madify/security/advisories/new) instead.

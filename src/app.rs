@@ -260,6 +260,7 @@ pub enum Ev {
     VpnOpenProxy,
     VpnRotate,
     VpnToggleBypass(String),
+    OpenDl(usize),
 }
 
 pub enum Modal {
@@ -305,6 +306,7 @@ pub enum Modal {
     ConfirmQuit,
     ConfirmClearHistory,
     ConfirmClearData,
+    ConfirmOpenDl(usize),
     Private,
     Destroy,
 }
@@ -716,6 +718,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(hwnd: HWND, edit: HWND, find_edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
         let mut set: Settings = load(&dir, "pengaturan.json").unwrap_or_default();
+        set.vpn_proxy = store::unseal_proxy(&set.vpn_proxy);
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
@@ -948,6 +951,9 @@ impl App {
         if !self.private && !self.set.welcomed {
             self.intro_start();
         }
+        if !store::data_dir_is_default() {
+            self.modals.push(Modal::Msg(tr("Velora memakai folder data khusus. Ekstensi dan pengaturan dibaca dari folder itu.").into()));
+        }
         self.sync();
         self.drive();
     }
@@ -1001,9 +1007,9 @@ impl App {
             v.set_zoom(z);
         }
     }
-    fn save_zooms(&self) {
+    fn save_zooms(&mut self) {
         if !self.private {
-            let _ = save(&self.dir, "zoom.json", &self.zooms);
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "zoom.json", &self.zooms);
         }
     }
     pub(super) fn mem_row_can_sleep(&self, i: usize) -> bool {
@@ -1610,7 +1616,9 @@ impl App {
     }
     fn save_settings(&mut self) {
         if !self.private {
-            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "pengaturan.json", &self.set);
+            let mut sealed = self.set.clone();
+            sealed.vpn_proxy = store::seal_proxy(&sealed.vpn_proxy);
+            Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "pengaturan.json", &sealed);
         }
     }
     fn save_marks(&mut self) {
@@ -1664,9 +1672,11 @@ impl App {
         if let Some(cur) = ws_list.get_mut(self.ws_active) {
             cur.session = snap;
         }
+        let mut settings = self.set.clone();
+        settings.vpn_proxy = store::redact_proxy(&settings.vpn_proxy);
         let backup = store::ProfileBackup {
             version: 1,
-            settings: self.set.clone(),
+            settings,
             bookmarks: self.marks.clone(),
             workspaces: store::Workspaces { active: self.ws_active, list: ws_list },
             allowlist: self.allowlist.clone(),
@@ -1689,6 +1699,7 @@ impl App {
             return;
         };
         self.set = b.settings;
+        self.set.vpn_proxy = store::unseal_proxy(&self.set.vpn_proxy);
         self.set.sleep_secs = self.set.sleep_secs.clamp(5, 3600);
         self.set.burn_min = self.set.burn_min.clamp(1, 240);
         self.set.engine = self.set.engine.min(ENGINES.len() - 1);
@@ -2045,8 +2056,11 @@ impl App {
             let dir = self.dir.clone();
             let hist = self.history.clone();
             let flag = self.hist_saving.clone();
+            let hwnd = self.hwnd.0 as isize;
             std::thread::spawn(move || {
-                let _ = store::save(&dir, "riwayat.json", &hist);
+                if !store::save(&dir, "riwayat.json", &hist) {
+                    let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+                }
                 flag.store(false, std::sync::atomic::Ordering::Release);
             });
         }
@@ -2205,7 +2219,7 @@ impl App {
             Ev::Loaded(id, ok, code) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].loading = false;
-                    self.tabs[i].err = if ok { None } else { engine::why_failed(code) };
+                    self.tabs[i].err = if ok { None } else { engine::why_failed(code).map(|(t, d)| (tr(t), tr(d))) };
                     if ok {
                         self.visit(i);
                         let host = host_of(&self.tabs[i].url).to_ascii_lowercase();
@@ -2425,6 +2439,7 @@ impl App {
                 self.rebuild_list_rows();
                 self.save_all();
             }
+            Ev::OpenDl(i) => self.open_download(i),
             Ev::ClearData => match self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
                 Some(v) => {
                     v.clear_data();

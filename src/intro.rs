@@ -38,13 +38,29 @@ impl App {
 
     pub(super) fn load_account(&mut self) {
         if !self.private {
-            self.account = load(&self.dir, "akun.json");
+            self.account = store::load_secret(&self.dir, "akun.json").or_else(|| load(&self.dir, "akun.json"));
+            if self.account.is_some() {
+                if let Some(a) = &self.account {
+                    let _ = store::save_secret(&self.dir, "akun.json", a);
+                }
+            }
             self.load_photo();
         }
     }
 
     fn load_photo(&mut self) {
-        self.photo = self.account.as_ref().and_then(|_| Image::from_file(&self.dir.join("akun-foto"))).map(Rc::new);
+        self.photo = self.account.as_ref().and_then(|_| {
+            let path = self.dir.join("akun-foto");
+            if let Some(bytes) = store::load_secret_bytes(&self.dir, "akun-foto") {
+                let tmp = self.dir.join("akun-foto.tampil");
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let img = Image::from_file(&tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                    return img;
+                }
+            }
+            Image::from_file(&path)
+        }).map(Rc::new);
     }
 
     pub(super) fn first_name(&self) -> Option<&str> {
@@ -81,8 +97,16 @@ impl App {
             Ok((a, photo)) => {
                 self.photo = None; // GDI+ mengunci berkas lama selama gambarnya dipakai
                 let file = self.dir.join("akun-foto");
-                let _ = if photo.is_empty() { std::fs::remove_file(&file) } else { std::fs::write(&file, photo) };
-                Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "akun.json", &a);
+                let _ = if photo.is_empty() {
+                    std::fs::remove_file(&file)
+                } else if store::save_secret_bytes(&self.dir, "akun-foto", &photo) {
+                    Ok(())
+                } else {
+                    std::fs::write(&file, photo)
+                };
+                if !store::save_secret(&self.dir, "akun.json", &a) {
+                    Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "akun.json", &a);
+                }
                 self.account = Some(a);
                 self.load_photo();
             }

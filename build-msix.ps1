@@ -55,5 +55,8 @@ Remove-Item $pri
 $out = if ($Test) { "dist\Velora-$version-test.msix" } else { "dist\Velora-$version.msix" }
 Invoke-Kit makeappx.exe pack /d $work /p $out /o
 Remove-Item -Recurse -Force $work
-if ($id.Publisher -like 'CN=00000000-*') { Write-Warning 'store\identity.json still holds placeholder values: the Store will reject this package.' }
+if ($id.Publisher -like 'CN=00000000-*') {
+  if (-not $Test) { throw 'store\identity.json still holds placeholder values: the Store will reject this package.' }
+  Write-Warning 'store\identity.json still holds placeholder values: the Store will reject this package.'
+}
 Get-Item $out | ForEach-Object { '{0}  {1:N0} KB' -f $_.Name, ($_.Length / 1KB) }

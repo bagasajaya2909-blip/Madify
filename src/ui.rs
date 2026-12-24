@@ -2940,6 +2940,12 @@ impl App {
                     Some(Ev::ClearData),
                     true,
                 ),
+                Modal::ConfirmOpenDl(i) => self.open_ask(
+                    tr("Berkas ini bisa menjalankan program di komputer. Buka hanya jika kamu mempercayai sumbernya.").into(),
+                    "Buka",
+                    Some(Ev::OpenDl(i)),
+                    true,
+                ),
                 other => self.modals.push(other),
             }
         }

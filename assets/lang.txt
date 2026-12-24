@@ -673,3 +673,15 @@ Privasi · Tor (Jepang)|Privacy · Tor (Japan)|Privacidad · Tor (Japón)|隐私
 Privasi · Tor (Jerman)|Privacy · Tor (Germany)|Privacidad · Tor (Alemania)|隐私 · Tor（德国）
 Privasi · Tor (Inggris)|Privacy · Tor (UK)|Privacidad · Tor (Reino Unido)|隐私 · Tor（英国）
 Privasi · Tor (Swiss)|Privacy · Tor (Switzerland)|Privacidad · Tor (Suiza)|隐私 · Tor（瑞士）
+Alamat ini tidak ditemukan|This address could not be found|No se encontró esta dirección|找不到该地址
+Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, internet connection, or DNS setting|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
+Situs ini terlalu lama menjawab|This site took too long to respond|Este sitio tardó demasiado en responder|该网站响应超时
+Coba lagi sebentar lagi|Try again in a moment|Inténtalo de nuevo en un momento|请稍后再试
+Koneksi ke situs ini tidak aman|The connection to this site is not secure|La conexión a este sitio no es segura|与该网站的连接不安全
+Sertifikatnya bermasalah, jadi Velora tidak membukanya|The certificate has a problem, so Velora will not open it|El certificado tiene un problema, así que Velora no lo abre|证书有问题，因此 Velora 不会打开它
+Situs ini tidak bisa dihubungi|This site cannot be reached|No se puede conectar con este sitio|无法访问该网站
+Periksa koneksi internet, lalu coba lagi|Check the internet connection, then try again|Revisa la conexión a internet e inténtalo de nuevo|请检查网络连接后重试
+Aktifkan Mode pengembang untuk memasang berkas .crx lokal.|Turn on Developer mode to install a local .crx file.|Activa el modo de desarrollador para instalar un .crx local.|请开启开发者模式以安装本地 .crx 文件。
+Aktifkan Mode pengembang untuk memuat folder ekstensi.|Turn on Developer mode to load an extension folder.|Activa el modo de desarrollador para cargar una carpeta de extensión.|请开启开发者模式以加载扩展文件夹。
+Velora memakai folder data khusus. Ekstensi dan pengaturan dibaca dari folder itu.|Velora is using a custom data folder. Extensions and settings are read from that folder.|Velora usa una carpeta de datos personalizada. Las extensiones y los ajustes se leen desde ahí.|Velora 正在使用自定义数据文件夹。扩展和设置将从该文件夹读取。
+Berkas ini bisa menjalankan program di komputer. Buka hanya jika kamu mempercayai sumbernya.|This file can run a program on this computer. Open it only if you trust the source.|Este archivo puede ejecutar un programa. Ábrelo solo si confías en el origen.|此文件可能会在电脑上运行程序。仅在信任来源时打开。

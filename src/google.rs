@@ -29,11 +29,8 @@ pub struct Config {
 /// google.json yang ditanam saat build (kosong bila tidak ada), supaya pengguna tidak perlu menyiapkan apa pun.
 static BUILT_IN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/google.json"));
 
-/// Baca Client ID dari google.json (berkas dari Google Cloud): di folder data, di samping exe, atau yang ditanam.
-pub fn config(dir: &Path) -> Option<Config> {
-    let exe = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("google.json")));
-    let raw = [Some(dir.join("google.json")), exe].into_iter().flatten().find_map(|p| std::fs::read(p).ok()).unwrap_or_else(|| BUILT_IN.to_vec());
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+fn parse_config(raw: &[u8]) -> Option<Config> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let v = v.get("installed")?;
     Some(Config {
         id: v.get("client_id")?.as_str()?.into(),
@@ -42,6 +39,25 @@ pub fn config(dir: &Path) -> Option<Config> {
         token: "https://oauth2.googleapis.com/token".into(),
         user: "https://openidconnect.googleapis.com/v1/userinfo".into(),
     })
+}
+
+/// Baca Client ID: utamakan google.json yang ditanam saat build. Folder data tidak dipakai
+/// (bisa ditulis proses lain). Cadangan: google.json di samping exe, sesuai README.
+pub fn config(_dir: &Path) -> Option<Config> {
+    if let Some(c) = parse_config(BUILT_IN) {
+        return Some(c);
+    }
+    let exe = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("google.json")))?;
+    parse_config(&std::fs::read(exe).ok()?)
+}
+
+fn allowed_picture_url(url: &str) -> bool {
+    let Ok(u) = split_url(url) else { return false };
+    if !u.tls {
+        return u.host.eq_ignore_ascii_case("localhost") || u.host == "127.0.0.1" || u.host == "::1";
+    }
+    let host = u.host.to_ascii_lowercase();
+    host == "googleusercontent.com" || host.ends_with(".googleusercontent.com")
 }
 
 fn b64url(b: &[u8]) -> String {
@@ -189,6 +205,7 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
     let u = split_url(url)?;
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
+        // SAFETY: handle WinHTTP ditutup oleh Drop `H`; buffer body hanya dibaca selama SendRequest.
         let s = H(WinHttpOpen(w!("Velora"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if s.0.is_null() {
             return Err("sesi".into());
@@ -304,7 +321,7 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
     if name.is_empty() {
         return Err("profil kosong".into());
     }
-    let photo = if pic.is_empty() { vec![] } else { http("GET", &pic, "", &[]).unwrap_or_default() };
+    let photo = if pic.is_empty() || !allowed_picture_url(&pic) { vec![] } else { http("GET", &pic, "", &[]).unwrap_or_default() };
     Ok((Account { name, email }, photo))
 }
 
@@ -325,6 +342,10 @@ mod tests {
         assert!(split_url("https://example.com:abc/x").is_err());
         assert!(split_url("https://user@example.com/x").is_err());
         assert!(split_url("https://::1/x").is_err());
+        assert!(allowed_picture_url("https://lh3.googleusercontent.com/a/photo"));
+        assert!(!allowed_picture_url("https://evil.example/a.png"));
+        assert!(!allowed_picture_url("http://lh3.googleusercontent.com/a"));
+        assert!(allowed_picture_url("http://127.0.0.1:9/foto"));
     }
 
     #[test]

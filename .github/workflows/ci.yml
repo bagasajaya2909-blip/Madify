@@ -26,3 +26,6 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy -p velora -p velora-setup -- -D warnings
+
+      - name: Audit dependencies
+        run: cargo install cargo-audit --locked && cargo audit

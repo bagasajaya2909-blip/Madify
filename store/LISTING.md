@@ -15,7 +15,7 @@
 - Category: Utilities & tools
 - Privacy policy: https://getmadify.github.io/privacy.html
 - Website: https://getmadify.github.io
-- Support: https://github.com/madriztra/Madify/issues
+- Support: https://github.com/bagasajaya2909-blip/Madify/issues
 - Price: Free
 - Screenshots: `store/screenshots`
 

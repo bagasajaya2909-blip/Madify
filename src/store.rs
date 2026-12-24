@@ -2,6 +2,8 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
 pub const HISTORY_MAX: usize = 5000;
 
@@ -121,7 +123,7 @@ impl Default for Settings {
             dl_max_active: 2,
             dl_auto_sort: false,
             dl_yt_subs: false,
-            https_only: false,
+            https_only: true,
             strip_tracking: true,
             tracking_level: 2,
             autofill: true,
@@ -264,6 +266,130 @@ pub fn data_dir() -> PathBuf {
         }
     }
     local.join("Velora")
+}
+
+pub fn data_dir_is_default() -> bool {
+    if std::env::var_os("VELORA_DATA").is_some() {
+        return false;
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("data"))) {
+        if d.is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex_encode(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// Bungkus rahasia pengguna dengan DPAPI (terikat akun Windows ini).
+pub fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let inn = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        CryptProtectData(&inn, windows::core::PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        if out.pbData.is_null() {
+            return None;
+        }
+        let blob = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+        Some(blob)
+    }
+}
+
+pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let inn = CRYPT_INTEGER_BLOB { cbData: blob.len() as u32, pbData: blob.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(&inn, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        if out.pbData.is_null() {
+            return None;
+        }
+        let plain = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+        Some(plain)
+    }
+}
+
+const SECRET_MAGIC: &[u8] = b"VLRA1";
+
+pub fn save_secret<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
+    let raw = match serde_json::to_vec(value) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let Some(blob) = dpapi_protect(&raw) else { return false };
+    let mut out = SECRET_MAGIC.to_vec();
+    out.extend_from_slice(&blob);
+    let tmp = dir.join(format!("{name}.tmp"));
+    if std::fs::write(&tmp, &out).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let dst = dir.join(name);
+    if std::fs::rename(&tmp, &dst).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+pub fn load_secret<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
+    let path = dir.join(name);
+    let raw = std::fs::read(&path).ok()?;
+    if raw.starts_with(SECRET_MAGIC) {
+        let plain = dpapi_unprotect(&raw[SECRET_MAGIC.len()..])?;
+        return serde_json::from_slice(&plain).ok();
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn save_secret_bytes(dir: &Path, name: &str, plain: &[u8]) -> bool {
+    let Some(blob) = dpapi_protect(plain) else { return false };
+    let mut out = SECRET_MAGIC.to_vec();
+    out.extend_from_slice(&blob);
+    std::fs::write(dir.join(name), out).is_ok()
+}
+
+pub fn load_secret_bytes(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let raw = std::fs::read(dir.join(name)).ok()?;
+    if raw.starts_with(SECRET_MAGIC) {
+        dpapi_unprotect(&raw[SECRET_MAGIC.len()..])
+    } else {
+        Some(raw)
+    }
+}
+
+pub fn seal_proxy(plain: &str) -> String {
+    if plain.is_empty() || plain.starts_with("dpapi:") {
+        return plain.to_string();
+    }
+    match dpapi_protect(plain.as_bytes()) {
+        Some(b) => format!("dpapi:{}", hex_encode(&b)),
+        None => plain.to_string(),
+    }
+}
+
+pub fn unseal_proxy(stored: &str) -> String {
+    let Some(hex) = stored.strip_prefix("dpapi:") else { return stored.to_string() };
+    hex_decode(hex).and_then(|b| dpapi_unprotect(&b)).and_then(|p| String::from_utf8(p).ok()).unwrap_or_default()
+}
+
+pub fn redact_proxy(raw: &str) -> String {
+    let s = raw.trim();
+    let Some((scheme, rest)) = s.split_once("://") else { return s.to_string() };
+    let rest = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+    format!("{scheme}://{rest}")
 }
 
 pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
@@ -999,10 +1125,8 @@ pub fn is_ad_url_pattern(url: &str) -> bool {
 pub const SHIELD_FILE: &str = "shield_hosts.txt";
 
 /// Sumber daftar filter komunitas ringan (~1-2 MB total, minim false positive).
-const SHIELD_SOURCES: &[&str] = &[
-    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext",
-    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt",
-];
+const SHIELD_YOYO: &str = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext";
+const SHIELD_HAGEZI_MAIN: &str = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt";
 
 /// Endpoint ringan (~1 KB) untuk mengecek revisi terbaru daftar HaGeZi Light tanpa mengunduh seluruh berkas.
 const SHIELD_REV_API: &str = "https://api.github.com/repos/hagezi/dns-blocklists/commits?path=domains/light.txt&per_page=1";
@@ -1143,7 +1267,12 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
     let mut set: std::collections::HashSet<Box<str>> = std::collections::HashSet::new();
     let mut ok_sources = 0usize;
     let mut last_err = String::new();
-    for &url in SHIELD_SOURCES {
+    let hagezi = fetch_shield_remote_rev()
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|sha| format!("https://raw.githubusercontent.com/hagezi/dns-blocklists/{sha}/domains/light.txt"))
+        .unwrap_or_else(|| SHIELD_HAGEZI_MAIN.to_string());
+    let sources = [SHIELD_YOYO.to_string(), hagezi];
+    for url in &sources {
         match crate::google::http_max("GET", url, "", &[], 8_000_000) {
             Ok(bytes) => {
                 if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -1458,6 +1587,27 @@ mod tests {
         assert_eq!(old.engine, 2);
         assert!(!old.adblock);
         assert!(!old.ram_cache);
+        // Field yang hilang memakai default baru: HTTPS-Only aktif.
+        assert!(old.https_only);
+        assert!(Settings::default().https_only);
+    }
+
+    #[test]
+    fn dpapi_dan_proxy_rahasia() {
+        let sealed = seal_proxy("socks5://alice:secret@10.0.0.2:1080");
+        assert!(sealed.starts_with("dpapi:"));
+        assert_eq!(unseal_proxy(&sealed), "socks5://alice:secret@10.0.0.2:1080");
+        assert_eq!(unseal_proxy("socks5://127.0.0.1:1080"), "socks5://127.0.0.1:1080");
+        assert_eq!(redact_proxy("http://alice:secret@10.0.0.2:8080/"), "http://10.0.0.2:8080/");
+        let d = std::env::temp_dir().join(format!("velora-dpapi-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let acc = crate::google::Account { name: "Uji".into(), email: "uji@contoh.test".into() };
+        assert!(save_secret(&d, "akun.json", &acc));
+        let raw = std::fs::read(d.join("akun.json")).unwrap();
+        assert!(raw.starts_with(b"VLRA1"));
+        let back: crate::google::Account = load_secret(&d, "akun.json").unwrap();
+        assert_eq!(back.email, "uji@contoh.test");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

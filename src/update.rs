@@ -1,9 +1,17 @@
 //! Pembaruan: baca rilis terbaru di GitHub, unduh installernya, dan cocokkan sidik SHA-256.
+//! Jika Velora yang sedang berjalan sudah ditandatangani Authenticode, installer baru wajib lolos WinVerifyTrust.
 //! Alamat repo diambil dari `repository` di Cargo.toml.
 use crate::google::{http, http_max, random_hex, sha256};
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Security::WinTrust::{
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
 
 #[derive(Clone)]
 pub struct News {
@@ -38,6 +46,36 @@ fn ct_eq_hex(a: &str, b: &str) -> bool {
 
 fn is_pe(raw: &[u8]) -> bool {
     raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z'
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// True bila Windows menerima tanda tangan Authenticode berkas ini.
+pub fn authenticode_ok(path: &Path) -> bool {
+    let wide = wide_path(path);
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    data.Anonymous.pFile = &mut file;
+    // SAFETY: `wide`, `file`, dan `data` hidup selama panggilan; WinVerifyTrust hanya membaca path UTF-16.
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as *mut _) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    let _ = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as *mut _) };
+    status == 0
 }
 
 /// (alamat API rilis, awalan alamat unduhan yang dipercaya)
@@ -121,6 +159,10 @@ pub fn launch_verified(file: &Path, expected_sha: &str, current_exe: &Path) -> R
     let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
     if !ct_eq_hex(&got, expected_sha) {
         return Err("SHA-256".into());
+    }
+    // Rilis bertanda tangan menolak installer yang tidak lolos Authenticode.
+    if authenticode_ok(current_exe) && !authenticode_ok(file) {
+        return Err("Authenticode".into());
     }
     std::process::Command::new(file)
         .arg("--update")

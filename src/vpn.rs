@@ -16,8 +16,14 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TOR_DL_API: &str = "https://aus1.torproject.org/torbrowser/update_3/release/downloads.json";
-const OPERA_RELEASE_API: &str = "https://api.github.com/repos/Alexey71/opera-proxy/releases/latest";
-const USQUE_RELEASE_API: &str = "https://api.github.com/repos/Diniboy1123/usque/releases/latest";
+/// Pin rilis yang diaudit. Naikkan bersama hash saat mengganti mesin VPN.
+const OPERA_URL: &str = "https://github.com/Alexey71/opera-proxy/releases/download/v1.33.0/opera-proxy.windows-amd64.exe";
+const OPERA_SHA256: &str = "7ac851f4836b5c94e73543e48cf0032987b86ac5c63f98952a81c5a05ddcaf4e";
+const USQUE_URL: &str = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_amd64.zip";
+const USQUE_SHA256: &str = "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3";
+const TOR_VERSION: &str = "16.0.4";
+const TOR_BUNDLE_SHA256: &str = "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9";
+const TOR_SUMS_SHA256: &str = "da542994efdd74d39980779220e6f1d3d517fcc4116499dde3ad0e4295fd1250";
 
 /// Daftar profil Velora VPN: `(id, label, lencana)`.
 /// 4 profil pertama memakai mesin Non-Tor (cepat & anti-blokir WAF/CAPTCHA);
@@ -353,10 +359,12 @@ fn parse_sha256_for_asset(sums: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn parse_github_digest(asset: &serde_json::Value) -> Option<String> {
-    let raw = asset.get("digest")?.as_str()?.trim();
-    let hex = raw.strip_prefix("sha256:")?;
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+fn sha256_hex(raw: &[u8]) -> String {
+    crate::google::sha256(raw).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hash_eq(got: &str, expected: &str) -> bool {
+    got.len() == expected.len() && got.eq_ignore_ascii_case(expected)
 }
 
 fn ensure_opera_installed(vpn_dir: &Path) -> Result<PathBuf, String> {
@@ -365,18 +373,8 @@ fn ensure_opera_installed(vpn_dir: &Path) -> Result<PathBuf, String> {
         return Ok(exe);
     }
     std::fs::create_dir_all(vpn_dir).map_err(|e| e.to_string())?;
-    let raw_meta = crate::google::http_max("GET", OPERA_RELEASE_API, "", &[], 512_000)?;
-    let v: serde_json::Value = serde_json::from_slice(&raw_meta).map_err(|_| "Gagal membaca rilis mesin VPN cepat".to_string())?;
-    let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "Daftar aset VPN cepat kosong".to_string())?;
-    let asset = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("opera-proxy.windows-amd64.exe"))
-        .ok_or_else(|| "Berkas mesin VPN cepat tidak ditemukan".to_string())?;
-    let url = asset.get("browser_download_url").and_then(|u| u.as_str()).ok_or_else(|| "Tautan mesin VPN cepat kosong".to_string())?;
-    let expected = parse_github_digest(asset).ok_or_else(|| "Checksum SHA-256 mesin VPN cepat tidak tersedia".to_string())?;
-    let bin = crate::google::http_max("GET", url, "", &[], 32_000_000)?;
-    let got: String = crate::google::sha256(&bin).iter().map(|b| format!("{b:02x}")).collect();
-    if !got.eq_ignore_ascii_case(&expected) {
+    let bin = crate::google::http_max("GET", OPERA_URL, "", &[], 32_000_000)?;
+    if !hash_eq(&sha256_hex(&bin), OPERA_SHA256) {
         return Err("Verifikasi SHA-256 mesin VPN cepat gagal".into());
     }
     let tmp = vpn_dir.join("opera-proxy.exe.tmp");
@@ -394,35 +392,8 @@ fn ensure_usque_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf), String> 
     let cfg = usque_dir.join("config.json");
     if !exe.is_file() {
         std::fs::create_dir_all(&usque_dir).map_err(|e| e.to_string())?;
-        let raw_meta = crate::google::http_max("GET", USQUE_RELEASE_API, "", &[], 512_000)?;
-        let v: serde_json::Value = serde_json::from_slice(&raw_meta).map_err(|_| "Gagal membaca rilis Cloudflare WARP".to_string())?;
-        let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "Daftar aset WARP kosong".to_string())?;
-        let asset = assets
-            .iter()
-            .find(|a| {
-                a.get("name")
-                    .and_then(|n| n.as_str())
-                    .is_some_and(|n| n.starts_with("usque_") && n.ends_with("_windows_amd64.zip"))
-            })
-            .ok_or_else(|| "Berkas WARP Windows tidak ditemukan".to_string())?;
-        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let url = asset.get("browser_download_url").and_then(|u| u.as_str()).ok_or_else(|| "Tautan WARP kosong".to_string())?;
-        let expected = if let Some(d) = parse_github_digest(asset) {
-            d
-        } else {
-            let sum_url = assets
-                .iter()
-                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("checksums.txt"))
-                .and_then(|a| a.get("browser_download_url"))
-                .and_then(|u| u.as_str())
-                .ok_or_else(|| "Checksum WARP tidak ditemukan".to_string())?;
-            let sum_raw = crate::google::http_max("GET", sum_url, "", &[], 128_000)?;
-            let sum_str = std::str::from_utf8(&sum_raw).map_err(|_| "Checksum WARP tidak valid".to_string())?;
-            parse_sha256_for_asset(sum_str, name).ok_or_else(|| "Checksum WARP tidak cocok".to_string())?
-        };
-        let archive = crate::google::http_max("GET", url, "", &[], 32_000_000)?;
-        let got: String = crate::google::sha256(&archive).iter().map(|b| format!("{b:02x}")).collect();
-        if !got.eq_ignore_ascii_case(&expected) {
+        let archive = crate::google::http_max("GET", USQUE_URL, "", &[], 32_000_000)?;
+        if !hash_eq(&sha256_hex(&archive), USQUE_SHA256) {
             return Err("Verifikasi SHA-256 mesin WARP gagal".into());
         }
         let zip = usque_dir.join("usque.zip");
@@ -478,17 +449,26 @@ fn ensure_tor_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), S
     let raw_meta = crate::google::http_max("GET", TOR_DL_API, "", &[], 256_000)?;
     let v: serde_json::Value = serde_json::from_slice(&raw_meta).map_err(|_| "Gagal membaca versi Tor".to_string())?;
     let ver = v.get("version").and_then(|x| x.as_str()).ok_or_else(|| "Versi Tor tidak ditemukan".to_string())?.trim();
-    if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
-        return Err("Format versi Tor tidak valid".into());
+    if ver != TOR_VERSION {
+        return Err("Mesin Tor baru tersedia. Perbarui Velora untuk memakai versi yang sudah dipin.".into());
     }
     let fname = format!("tor-expert-bundle-windows-x86_64-{ver}.tar.gz");
     let base = format!("https://dist.torproject.org/torbrowser/{ver}");
     let sums_raw = crate::google::http_max("GET", &format!("{base}/sha256sums-signed-build.txt"), "", &[], 256_000)?;
+    if !hash_eq(&sha256_hex(&sums_raw), TOR_SUMS_SHA256) {
+        return Err("Berkas checksum Tor tidak cocok dengan pin Velora".into());
+    }
+    let asc = crate::google::http_max("GET", &format!("{base}/sha256sums-signed-build.txt.asc"), "", &[], 16_000)?;
+    if !asc.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
+        return Err("Tanda tangan checksum Tor tidak ditemukan".into());
+    }
     let sums_str = std::str::from_utf8(&sums_raw).map_err(|_| "Berkas checksum Tor tidak valid".to_string())?;
     let expected = parse_sha256_for_asset(sums_str, &fname).ok_or_else(|| "Checksum Tor tidak ditemukan".to_string())?;
+    if !hash_eq(&expected, TOR_BUNDLE_SHA256) {
+        return Err("Checksum Tor tidak cocok dengan pin Velora".into());
+    }
     let archive = crate::google::http_max("GET", &format!("{base}/{fname}"), "", &[], 64_000_000)?;
-    let got: String = crate::google::sha256(&archive).iter().map(|b| format!("{b:02x}")).collect();
-    if !got.eq_ignore_ascii_case(&expected) {
+    if !hash_eq(&sha256_hex(&archive), TOR_BUNDLE_SHA256) {
         return Err("Verifikasi SHA-256 mesin VPN gagal".into());
     }
     let tgz = vpn_dir.join("tor-bundle.tar.gz");
@@ -1519,6 +1499,17 @@ mod tests {
         assert!(validate_tar_paths("../evil.exe\n").is_err());
         assert!(validate_tar_paths("/etc/passwd\n").is_err());
         assert!(validate_tar_paths("C:\\Windows\\evil.dll\n").is_err());
+    }
+
+    #[test]
+    fn pin_mesin_vpn_https_dan_sha256() {
+        assert!(OPERA_URL.starts_with("https://github.com/Alexey71/opera-proxy/releases/download/"));
+        assert!(USQUE_URL.starts_with("https://github.com/Diniboy1123/usque/releases/download/"));
+        assert_eq!(OPERA_SHA256.len(), 64);
+        assert_eq!(USQUE_SHA256.len(), 64);
+        assert_eq!(TOR_BUNDLE_SHA256.len(), 64);
+        assert_eq!(TOR_SUMS_SHA256.len(), 64);
+        assert!(OPERA_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]

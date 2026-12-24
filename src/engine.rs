@@ -550,19 +550,19 @@ pub fn dns_active() -> String {
 /// (misalnya berubah menjadi unduhan) atau situsnya mengirim halaman galatnya sendiri.
 pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
     match COREWEBVIEW2_WEB_ERROR_STATUS(code) {
-        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => Some(("Alamat ini tidak ditemukan", "Periksa ejaannya, koneksi internet, atau pilihan DNS")),
-        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some(("Situs ini terlalu lama menjawab", "Coba lagi sebentar lagi")),
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => Some((tr("Alamat ini tidak ditemukan"), tr("Periksa ejaannya, koneksi internet, atau pilihan DNS"))),
+        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some((tr("Situs ini terlalu lama menjawab"), tr("Coba lagi sebentar lagi"))),
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi Velora tidak membukanya")),
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some((tr("Koneksi ke situs ini tidak aman"), tr("Sertifikatnya bermasalah, jadi Velora tidak membukanya"))),
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
         | COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => Some(("Situs ini tidak bisa dihubungi", "Periksa koneksi internet, lalu coba lagi")),
+        | COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => Some((tr("Situs ini tidak bisa dihubungi"), tr("Periksa koneksi internet, lalu coba lagi"))),
         _ => None,
     }
 }
@@ -901,9 +901,6 @@ impl View {
                             _ => return Ok(()),
                         };
                         let uri = read(|p| args.Uri(p));
-                        if uri.starts_with("chrome-extension://") || uri.starts_with("extension://") {
-                            return Ok(());
-                        }
                         let host = host_of(&uri).to_ascii_lowercase();
                         if host.is_empty() {
                             return Ok(());

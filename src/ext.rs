@@ -335,6 +335,10 @@ impl App {
                 if self.private || self.ext_busy.is_some() {
                     return;
                 }
+                if !self.set.dev_ext {
+                    self.modals.push(Modal::Msg(tr("Aktifkan Mode pengembang untuk memasang berkas .crx lokal.").into()));
+                    return;
+                }
                 self.ext_busy = Some("crx".into());
                 let dir = self.dir.clone();
                 self.ext_job(move || {
@@ -346,6 +350,10 @@ impl App {
             }
             ExtEv::InstallFolder(path) => {
                 if self.private {
+                    return;
+                }
+                if !self.set.dev_ext {
+                    self.modals.push(Modal::Msg(tr("Aktifkan Mode pengembang untuk memuat folder ekstensi.").into()));
                     return;
                 }
                 let mut h = DefaultHasher::new();

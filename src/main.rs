@@ -26,7 +26,9 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFre
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
@@ -76,6 +78,36 @@ fn main() {
 
 fn fatal(t: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(t), w!("Velora Browser"), MB_OK | MB_ICONERROR) };
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+
+fn same_velora_image(pid: u32) -> bool {
+    let Some(theirs) = process_image(pid) else { return false };
+    let Some(ours) = process_image(unsafe { GetCurrentProcessId() }) else { return false };
+    match (theirs.file_name(), ours.file_name()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Hanya instance Velora lain yang boleh menitipkan URL lewat WM_COPYDATA.
+fn copydata_sender_ok(sender: HWND) -> bool {
+    if sender.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(sender, Some(&mut pid)) };
+    pid != 0 && same_velora_image(pid)
 }
 
 /// Serahkan alamat ke jendela yang sudah terbuka.
@@ -428,7 +460,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_COPYDATA => {
-            if lp.0 != 0 {
+            if lp.0 != 0 && copydata_sender_ok(HWND(wp.0 as _)) {
+                // SAFETY: `lp` menunjuk COPYDATASTRUCT yang dikirim Windows; `lpData` dibaca sepanjang `cbData`.
                 let c = &*(lp.0 as *const COPYDATASTRUCT);
                 if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
                     let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);

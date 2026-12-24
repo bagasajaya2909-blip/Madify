@@ -661,6 +661,13 @@ impl App {
         }
     }
 
+    pub(super) fn open_download(&self, i: usize) {
+        let Some(d) = self.dls.get(i) else { return };
+        unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
+        }
+    }
+
     pub(super) fn dl_act(&mut self, i: usize, what: u8) {
         let Some(d) = self.dls.get_mut(i) else { return };
         match what {
@@ -669,9 +676,10 @@ impl App {
                 let p = d.path.clone();
                 self.ext_event(ExtEv::InstallCrxFile(p));
             }
-            0 => unsafe {
-                windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
-            },
+            0 if is_risky_download(&d.path) => {
+                self.modals.push(Modal::ConfirmOpenDl(i));
+            }
+            0 => self.open_download(i),
             1 => {
                 if d.state == State::Queued && d.pending.is_some() {
                     self.dl_start_queued(i);
@@ -1016,6 +1024,15 @@ impl App {
             }
         }
     }
+}
+
+fn is_risky_download(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "ps1" | "vbs" | "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl"
+        )
+    })
 }
 
 #[cfg(test)]

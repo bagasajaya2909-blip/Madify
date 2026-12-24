@@ -8,7 +8,7 @@
   <i>Based on the open-source <a href="https://github.com/madriztra/Madify-Source">Madify</a> browser by <a href="https://github.com/madriztra">madriztra</a> (MIT License).</i>
 </p>
 
-**Velora Browser** is a free, ultra-lightweight native Windows web browser (~1.5 MB). The entire shell — window, tabs, vertical tabs, workspaces, split view, command palette, menus, settings, live aurora home page, Turbo IDM-style downloader, and Chrome extension manager — is written in native Rust + Win32/GDI+, paired with Microsoft WebView2 (Chromium) tuned for minimal RAM usage.
+**Velora Browser** is a free, ultra-lightweight native Windows web browser (~1.7 MB). The entire shell — window, tabs, vertical tabs, workspaces, split view, command palette, menus, settings, live aurora home page, Turbo IDM-style downloader, and Chrome extension manager — is written in native Rust + Win32/GDI+, paired with Microsoft WebView2 (Chromium) tuned for minimal RAM usage.
 
 ## Highlights
 
@@ -26,7 +26,7 @@ You need [Rust](https://rustup.rs/) with the MSVC toolchain on 64-bit Windows.
 .\build.ps1 -Test
 ```
 
-This runs the unit tests and writes `Velora.exe` and `Velora-Setup.exe` to `dist\`. Drop `-Test` to skip tests. To build only the browser binary:
+This runs the unit tests and writes `Velora.exe` and `Velora-Setup.exe` to `dist\`. Drop `-Test` to skip tests. To Authenticode-sign the release, set `VELORA_SIGN_PFX` (and `VELORA_SIGN_PASSWORD` if needed) or `VELORA_SIGN_THUMBPRINT` before running the script. To build only the browser binary:
 
 ```powershell
 cargo build --release -p velora
