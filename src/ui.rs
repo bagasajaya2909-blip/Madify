@@ -285,12 +285,14 @@ impl App {
         if main {
             if g > 0.0 {
                 let e = self.s(3);
-                c.round2(&inset(&r, -e), rad + e, ((g * 70.0) as u32) << 24 | a & 0xffffff, ((g * 70.0) as u32) << 24 | b & 0xffffff);
+                c.round2(&inset(&r, -e), rad + e, ((g * 78.0) as u32) << 24 | a & 0xffffff, ((g * 78.0) as u32) << 24 | b & 0xffffff);
             }
             c.round2(&r, rad, a, b);
+            c.ring(&r, rad, 1, 0x38ffffff, 0x22ffffff);
         } else {
-            c.round(&r, rad, op(lerp(k.hover, self.ac(), g * 0.35)));
-            c.round(&inset(&r, 1), rad, op(lerp(lerp(k.field, k.hover, 0.5), k.hover, g)));
+            let fill = op(lerp(k.field, k.hover, 0.35 + g * 0.65));
+            let rim = if g > 0.0 { op(lerp(k.hover, self.ac(), g * 0.55)) } else { k.border };
+            c.glass_card(&r, rad, fill, rim);
         }
         let fg = if main { 0xffffff } else { k.text };
         let tw = c.text_width(text, &self.fonts.semi);
@@ -324,7 +326,7 @@ impl App {
         let ws: Vec<i32> = labels.iter().map(|l| c.text_width(tr(l), &self.fonts.semi) + s(26)).collect();
         let total: i32 = ws.iter().sum::<i32>() + s(8);
         let r = rect(right - total, cy - s(18), total, s(36));
-        c.round(&r, s(18), op(k.page));
+        c.glass_card(&r, s(18), op(k.page), k.border);
         let mut x = r.left + s(4);
         let (a, b) = self.grad();
         for (i, l) in labels.iter().enumerate() {
@@ -333,8 +335,9 @@ impl App {
             let g = self.glow(h);
             if i == sel {
                 c.round2(&p, s(14), a, b);
+                c.ring(&p, s(14), 1, 0x36ffffff, 0x1effffff);
             } else if g > 0.0 {
-                c.round(&p, s(14), ((g * 255.0) as u32) << 24 | k.hover);
+                c.round(&p, s(14), ((g * 220.0) as u32) << 24 | k.hover);
             }
             c.text(tr(l), &p, &self.fonts.semi, if i == sel { 0xffffff } else { lerp(k.dim, k.text, g) }, CENTER);
             self.hits.push((p, h));
@@ -345,8 +348,14 @@ impl App {
 
     pub(super) fn card(&self, c: &Canvas, r: &RECT, g: f32) {
         let k = self.col();
-        c.round(r, self.s(16), op(lerp(k.hover, self.ac(), g * 0.4)));
-        c.round(&inset(r, 1), self.s(15), op(lerp(k.field, k.hover, g * 0.35)));
+        let fill = op(lerp(k.field, k.hover, g * 0.35));
+        let rim = if g > 0.0 {
+            let al = (0x24u32 + (g * 90.0) as u32).min(0xff);
+            al << 24 | (lerp(k.hover, self.ac(), 0.7) & 0xffffff)
+        } else {
+            k.border
+        };
+        c.glass_card(r, self.s(16), fill, rim);
     }
 
     /// Ikon dalam kotak bulat berwarna aksen transparan.
@@ -584,8 +593,9 @@ impl App {
                 let wr = rect(x, s(7), bw, s(31));
                 let wg = self.glow(Hit::Workspace);
                 let col = Self::GROUP_COLS[ws.color as usize % 6];
-                c.round(&wr, s(10), op(lerp(lerp(k.field, base, 0.35), k.hover, wg)));
-                c.round(&rect(wr.left + s(9), wr.top + s(11), s(9), s(9)), s(4), 0xff00_0000 | col);
+                c.glass_card(&wr, s(11), op(lerp(k.field, k.hover, wg * 0.75)), if wg > 0.0 { op(lerp(k.hover, ac, wg * 0.5)) } else { k.border });
+                c.round(&rect(wr.left + s(8), wr.top + s(10), s(11), s(11)), s(5), 0x4400_0000 | col);
+                c.round(&rect(wr.left + s(10), wr.top + s(12), s(7), s(7)), s(3), 0xff00_0000 | col);
                 c.text(ws_name, &RECT { left: wr.left + s(23), top: wr.top, right: wr.right - s(18), bottom: wr.bottom }, &self.fonts.semi, k.text, LEFT);
                 c.text("\u{E70D}", &rect(wr.right - s(18), wr.top, s(14), s(31)), &self.fonts.tiny, k.dim, CENTER);
                 self.hits.push((wr, Hit::Workspace));
@@ -716,13 +726,14 @@ impl App {
         let o = self.omni_rect(full_w);
         let focused = unsafe { GetFocus() } == self.edit;
         if focused {
-            c.round2(&inset(&o, -s(5)), s(22), 0x30 << 24 | ga & 0xffffff, 0x30 << 24 | gb & 0xffffff);
-            c.round2(&inset(&o, -s(2)), s(19), ga, gb);
+            c.round2(&inset(&o, -s(4)), s(21), 0x36 << 24 | ga & 0xffffff, 0x36 << 24 | gb & 0xffffff);
+            c.round(&o, s(17), op(k.field));
+            c.ring(&inset(&o, -s(1)), s(18), s(2), ga, gb);
         } else {
             let g = self.glow(Hit::Omni);
-            c.round(&inset(&o, -1), s(18), op(lerp(k.hover, ac, g * 0.6)));
+            let rim = if g > 0.0 { op(lerp(k.hover, ac, g * 0.55)) } else { k.border };
+            c.glass_card(&o, s(17), op(k.field), rim);
         }
-        c.round(&o, s(17), op(k.field));
         self.hits.push((o, Hit::Omni));
         let (g, fg) = match page {
             Page::Web if burn => ("\u{ECAD}", 0xffa63a),
@@ -839,56 +850,58 @@ impl App {
             }
             self.button(&c, rect(px, y, s(34), s(34)), "\u{EA86}", Hit::Ext(0, super::ext::PUZZLE), true, None);
         }
-        // Pil Velora VPN (ON/OFF & ganti negara live tanpa restart)
+        // Pil Velora VPN (kapsul kaca ramping seragam dengan pil DL & RAM)
         {
             use crate::vpn::VpnState;
-            let vr = rect(w - s(152) - pw - vw, y + s(1), vw - s(8), s(32));
+            let vr = rect(w - s(152) - pw - vw, y + s(2), vw - s(8), s(30));
             let g = self.glow(Hit::Vpn);
             let st = self.vpn.state();
             match st {
                 VpnState::Connected { ref loc, .. } => {
-                    c.round2(&inset(&vr, -(s(1) as f32 * g) as i32), s(16), ga, gb);
+                    if g > 0.0 {
+                        c.round2(&inset(&vr, -s(2)), s(17), ((g * 70.0) as u32) << 24 | ga & 0xffffff, ((g * 70.0) as u32) << 24 | gb & 0xffffff);
+                    }
+                    c.round2(&vr, s(15), ga, gb);
+                    c.ring(&vr, s(15), 1, 0x40ffffff, 0x24ffffff);
                     let tag = if loc.is_empty() { "VPN".to_string() } else { format!("VPN · {loc}") };
-                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, 0xffffff, CENTER);
+                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(30)), &self.fonts.tiny, 0xffffff, CENTER);
                     c.text(&tag, &RECT { left: vr.left + s(25), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, 0xffffff, LEFT);
                 }
                 VpnState::Downloading | VpnState::Connecting(_) => {
-                    c.round(&vr, s(16), op(ac));
-                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
+                    c.glass_card(&vr, s(15), op(lerp(k.field, k.hover, g)), op(ac));
                     let tag = match st {
                         VpnState::Downloading => "VPN…".to_string(),
                         VpnState::Connecting(p) => format!("VPN {p}%"),
                         _ => "VPN…".to_string(),
                     };
-                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, ac, CENTER);
+                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(30)), &self.fonts.tiny, ac, CENTER);
                     c.text(&tag, &RECT { left: vr.left + s(25), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, ac, LEFT);
                 }
                 VpnState::Error(_) => {
-                    c.round(&vr, s(16), op(lerp(k.hover, 0xff6b6b, 0.55 + g * 0.35)));
-                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
-                    c.text("\u{E7BA}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, 0xffa63a, CENTER);
+                    c.glass_card(&vr, s(15), op(lerp(k.field, k.hover, g)), op(lerp(k.hover, 0xff6b6b, 0.55 + g * 0.35)));
+                    c.text("\u{E7BA}", &rect(vr.left + s(7), vr.top, s(18), s(30)), &self.fonts.tiny, 0xffa63a, CENTER);
                     c.text("VPN !", &RECT { left: vr.left + s(26), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, 0xffa63a, LEFT);
                 }
                 VpnState::Off => {
-                    c.round(&vr, s(16), op(lerp(k.hover, ac, g * 0.6)));
-                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
-                    c.text("\u{E774}", &rect(vr.left + s(11), vr.top, s(18), s(32)), &self.fonts.tiny, if g > 0.0 { ac } else { k.dim }, CENTER);
+                    let rim = if g > 0.0 { op(lerp(k.hover, ac, g * 0.6)) } else { k.border };
+                    c.glass_card(&vr, s(15), op(lerp(k.field, k.hover, g * 0.7)), rim);
+                    c.text("\u{E774}", &rect(vr.left + s(11), vr.top, s(18), s(30)), &self.fonts.tiny, if g > 0.0 { ac } else { k.dim }, CENTER);
                     c.text("VPN", &RECT { left: vr.left + s(32), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, if g > 0.0 { k.text } else { k.dim }, LEFT);
                 }
             }
             self.hits.push((vr, Hit::Vpn));
         }
         if pw > 0 {
-            self.paint_dl_pill(&c, rect(w - s(152) - pw, y + s(1), pw - s(8), s(32)));
+            self.paint_dl_pill(&c, rect(w - s(152) - pw, y + s(2), pw - s(8), s(30)));
         }
-        let m = rect(w - s(152), y + s(1), s(98), s(32));
+        let m = rect(w - s(152), y + s(2), s(98), s(30));
         let g = self.glow(Hit::Meter);
-        c.round(&m, s(16), op(lerp(k.hover, ac, g * 0.6)));
-        c.round(&inset(&m, 1), s(15), op(lerp(k.field, k.hover, g)));
+        let m_rim = if g > 0.0 { op(lerp(k.hover, ac, g * 0.6)) } else { k.border };
+        c.glass_card(&m, s(15), op(lerp(k.field, k.hover, g * 0.7)), m_rim);
         let heat = self.heat();
         let hot = lerp(0x3cc98a, 0xffa63a, heat * 2.0);
         let hot = if heat > 0.5 { lerp(0xffa63a, 0xff3b4e, heat * 2.0 - 1.0) } else { hot };
-        let d = rect(m.left + s(7), m.top + s(6), s(20), s(20));
+        let d = rect(m.left + s(6), m.top + s(5), s(20), s(20));
         c.arc(&d, s(2), op(k.hover), 0.0, 360.0);
         c.arc(&d, s(2), op(hot), -90.0, (360.0 * heat).max(8.0));
         c.text("\u{ECAD}", &d, &self.fonts.tiny, hot, CENTER);
@@ -898,7 +911,7 @@ impl App {
             Some(_) => tr("Padam…").into(),
             None => format!("{} MB", self.mem_total()),
         };
-        c.text(&label, &rect(m.left + s(32), m.top, s(64), s(32)), &self.fonts.small, k.text, LEFT);
+        c.text(&label, &rect(m.left + s(31), m.top, s(64), s(30)), &self.fonts.small, k.text, LEFT);
         self.hits.push((m, Hit::Meter));
         self.button(&c, rect(w - s(44), y, s(34), s(34)), "\u{E712}", Hit::Menu, true, None);
 
@@ -970,13 +983,14 @@ impl App {
             }
         }
         if loading && page == Page::Web {
-            // garis muat yang berjalan
+            // garis muat aurora yang berjalan halus
             let seg = w / 3;
             let x = ((self.spin / 360.0) * (w + seg) as f32) as i32 - seg;
-            c.fill(&rect(0, h - s(2), w, s(2)), k.hover);
-            c.round2(&rect(x, h - s(2), seg, s(3)), s(1), ga, gb);
+            c.hairline(&rect(0, h - s(2), w, s(2)), k.border);
+            c.round2(&rect(x, h - s(2), seg, s(2)), s(1), ga, gb);
         } else if page != Page::Home {
-            c.fill(&rect(0, h - 1, w, 1), k.field);
+            // Hairline 1px aurora border halus memisahkan chrome dari konten web full-width
+            c.hairline(&rect(0, h - 1, w, 1), k.border);
         }
     }
 
@@ -1029,12 +1043,15 @@ impl App {
         let (id, on) = (t.id, i == self.active);
         let v = self.glow(Hit::Tab(id)).max(self.glow(Hit::TabClose(id))).max(self.glow(Hit::TabAudio(id)));
         if on {
-            c.round(&r, s(11), op(lerp(k.hover, ac, 0.22)));
-            c.round(&inset(&r, 1), s(10), op(k.hover));
+            // Tab aktif: floating glass pill terangkat dengan border kaca 1px + kilau aurora halus
+            let fill = op(lerp(k.field, k.hover, 0.58));
+            c.glass_card(&r, s(12), fill, k.border);
+            c.ring(&r, s(12), 1, 0x30 << 24 | ga & 0xffffff, 0x30 << 24 | gb & 0xffffff);
         } else if v > 0.0 {
-            c.round(&r, s(11), ((v * 255.0) as u32) << 24 | k.field);
+            c.round(&r, s(12), ((v * 200.0) as u32) << 24 | k.field);
+            c.ring(&r, s(12), 1, ((v * 40.0) as u32) << 24 | (if self.dark { 0xffffff } else { 0x141824 }), ((v * 40.0) as u32) << 24 | (if self.dark { 0xffffff } else { 0x141824 }));
         } else if dy == 0 && i + 1 < self.tabs.len() && i + 1 != self.active {
-            c.fill(&rect(r.right + s(1), r.top + s(10), 1, s(13)), k.hover);
+            c.hairline(&rect(r.right + s(1), r.top + s(10), 1, s(13)), k.border);
         }
         if let Some(end) = t.burn {
             // sumbu Tab Bara: memendek sampai tab hangus
@@ -1046,8 +1063,8 @@ impl App {
             c.round2(&rect(r.left + s(10), r.bottom - s(3), len, s(2)), s(1), 0xffe0_2a55, 0xffff_a63a);
             c.round(&rect(r.left + s(8) + len, r.bottom - s(5), s(6), s(6)), s(3), 0xffff_d070);
         } else if on {
-            let (m, half) = ((r.left + r.right) / 2, s(13).min(tw / 4));
-            c.round2(&rect(m - half, r.bottom - s(3), half * 2, s(3)), s(2), ga, gb);
+            let (m, half) = ((r.left + r.right) / 2, s(18).min(tw / 3));
+            c.round2(&rect(m - half, r.bottom - s(3), half * 2, s(2)), s(1), ga, gb);
         }
         if let Some(col) = t.group.checked_sub(1).and_then(|idx| self.groups.get(idx as usize)).map(|g| g.color) {
             let gc = 0xff00_0000 | Self::GROUP_COLS[col.saturating_sub(1) as usize % 6];
@@ -1194,35 +1211,37 @@ impl App {
                 let pr = rect(s(8) + col * (tile_w + s(4)), head_top + row * s(40), tile_w, s(34));
                 self.paint_tab(&c, i, pr, tile_w, dy);
             }
-            c.fill(&rect(s(10), top - s(5), w - s(4), 1), k.field);
+            c.hairline(&rect(s(10), top - s(5), w - s(4), 1), k.border);
         }
         let wide = w > s(100);
         let mut hy = s(6);
         if show_ws {
             let ws = &self.workspaces[self.ws_active];
-            let wr = rect(s(8), hy, w, s(32));
+            let wr = rect(s(8), hy, w, s(34));
             let wreal = RECT { top: wr.top + dy, bottom: wr.bottom + dy, ..wr };
             let wg = self.glow(Hit::Workspace);
             let col = Self::GROUP_COLS[ws.color as usize % 6];
-            c.round(&wr, s(10), op(lerp(lerp(k.field, base, 0.35), k.hover, wg)));
-            c.round(&rect(wr.left + if wide { s(10) } else { (w - s(10)) / 2 }, wr.top + s(11), s(10), s(10)), s(5), 0xff00_0000 | col);
+            c.glass_card(&wr, s(11), op(lerp(k.field, k.hover, wg * 0.7)), if wg > 0.0 { op(lerp(k.hover, self.ac(), wg * 0.5)) } else { k.border });
+            let dot_x = wr.left + if wide { s(10) } else { (w - s(10)) / 2 };
+            c.round(&rect(dot_x - s(1), wr.top + s(11), s(12), s(12)), s(6), 0x4000_0000 | col);
+            c.round(&rect(dot_x + s(1), wr.top + s(13), s(8), s(8)), s(4), 0xff00_0000 | col);
             if wide {
                 c.text(tr(&ws.name), &RECT { left: wr.left + s(28), right: wr.right - s(22), ..wr }, &self.fonts.semi, k.text, LEFT);
-                c.text("\u{E70D}", &rect(wr.right - s(20), wr.top, s(16), s(32)), &self.fonts.tiny, k.dim, CENTER);
+                c.text("\u{E70D}", &rect(wr.right - s(20), wr.top, s(16), s(34)), &self.fonts.tiny, k.dim, CENTER);
             }
             self.hits.push((wreal, Hit::Workspace));
-            hy += s(38);
+            hy += s(40);
         }
         let r = rect(s(8), hy, w, s(33));
         let real = RECT { top: r.top + dy, bottom: r.bottom + dy, ..r };
         let g = self.glow(Hit::NewTab);
-        c.round(&r, s(11), op(lerp(lerp(k.field, base, 0.35), k.hover, g)));
+        c.glass_card(&r, s(11), op(lerp(k.field, k.hover, g * 0.75)), if g > 0.0 { op(lerp(k.hover, self.ac(), g * 0.55)) } else { k.border });
         c.text("\u{E710}", &rect(r.left + if wide { s(9) } else { (w - s(20)) / 2 }, r.top, s(20), s(33)), &self.fonts.icon, self.ac(), CENTER);
         if wide {
             c.text(tr("Tab baru"), &RECT { left: r.left + s(36), right: r.right - s(8), ..r }, &self.fonts.semi, k.text, LEFT);
         }
         self.hits.push((real, Hit::NewTab));
-        c.fill(&rect(buf.w - 1, 0, 1, buf.h), k.field);
+        c.hairline(&rect(buf.w - 1, 0, 1, buf.h), k.border);
     }
 
     // ---- home ----
@@ -1312,18 +1331,22 @@ impl App {
         shadow(&format!("{:02}:{:02}", t.wHour, t.wMinute), rect(0, y, w, s(112)), &self.fonts.clock);
         shadow(&line, rect(0, y + s(112), w, s(26)), &self.fonts.bold);
 
-        let bw = s(600).min(w - s(40));
-        let b = rect((w - bw) / 2, y + s(164), bw, s(56));
+        let bw = s(620).min(w - s(40));
+        let b = rect((w - bw) / 2, y + s(160), bw, s(56));
         let v = self.glow(Hit::Omni);
         let al = |lo: f32, hi: f32| ((lo + (hi - lo) * v) as u32) << 24;
-        c.round2(&inset(&b, -s(6)), s(34), al(0.0, 70.0) | ga & 0xffffff, al(0.0, 70.0) | gb & 0xffffff);
-        c.round(&rect(b.left - s(3), b.top + s(3), bw + s(6), s(59)), s(30), 0x40000000);
-        c.round2(&inset(&b, -s(2)), s(30), op(ga), op(gb));
-        c.round(&b, s(28), 0xf21a1522);
+        c.round2(&inset(&b, -s(6)), s(34), al(18.0, 82.0) | ga & 0xffffff, al(18.0, 82.0) | gb & 0xffffff);
+        c.round(&rect(b.left - s(2), b.top + s(4), bw + s(4), s(58)), s(30), 0x38000000);
+        c.glass_card(&b, s(28), 0xe8111524, 0x3cffffff);
+        if v > 0.0 {
+            let ra = ((v * 210.0) as u32) << 24;
+            c.ring(&b, s(28), s(2), ra | ga & 0xffffff, ra | gb & 0xffffff);
+        }
         c.logo(b.left + s(17), b.top + s(14), s(27));
-        c.text(tr("Cari di web atau ketik alamat"), &rect(b.left + s(58), b.top, bw - s(120), s(56)), &self.fonts.bold, lerp(0xb9b1c8, 0xffffff, v), LEFT);
+        c.text(tr("Cari di web atau ketik alamat"), &rect(b.left + s(58), b.top, bw - s(120), s(56)), &self.fonts.bold, lerp(0xb4bdd4, 0xffffff, v), LEFT);
         let go = rect(b.right - s(48), b.top + s(8), s(40), s(40));
         c.round2(&go, s(20), ga, gb);
+        c.ring(&go, s(20), 1, 0x44ffffff, 0x22ffffff);
         c.text("\u{E721}", &go, &self.fonts.icon, 0xffffff, CENTER);
         self.hits.push((b, Hit::Omni));
 
@@ -1333,53 +1356,85 @@ impl App {
             let row = i / per;
             let cols = per.min(n - row * per) as i32;
             let x = (w - cols * s(108)) / 2 + (i % per) as i32 * s(108);
-            let r = rect(x + s(4), b.bottom + s(28) + row as i32 * s(108), s(100), s(100));
-            if r.bottom > top + h {
+            let r = rect(x + s(4), b.bottom + s(30) + row as i32 * s(108), s(100), s(100));
+            if r.bottom > top + h - s(60) {
                 break;
             }
             let v = self.glow(Hit::Mark(i));
             let lift = (s(4) as f32 * v) as i32;
             let tile = rect(x + s(22), r.top + s(6) - lift, s(64), s(64));
-            c.round(&rect(tile.left, tile.top + s(4) + lift, s(64), s(64)), s(20), 0x40000000);
-            c.round(&inset(&tile, -1), s(21), 0x40ffffff);
+            c.round(&rect(tile.left, tile.top + s(5) + lift, s(64), s(64)), s(20), 0x3a000000);
+            c.glass_card(&tile, s(18), 0xde111524, 0x36ffffff);
             if v > 0.0 {
-                let a = ((v * 255.0) as u32) << 24;
-                c.round2(&inset(&tile, -s(2)), s(22), a | ga & 0xffffff, a | gb & 0xffffff);
+                let a = ((v * 230.0) as u32) << 24;
+                c.ring(&tile, s(18), s(2), a | ga & 0xffffff, a | gb & 0xffffff);
             }
-            c.round(&tile, s(20), 0xe61a1522);
             let m = &self.marks[i];
             self.badge(&c, &m.url, &m.title, tile.left + s(17), tile.top + s(17), s(30), self.icons.get(host_of(&m.url)));
             shadow(&m.title, rect(x + s(4), r.top + s(74), s(100), s(22)), &self.fonts.small);
             self.hits.push((r, Hit::Mark(i)));
         }
 
-        // baris tombol bawah
+        // Clean Glass Status Dock di bagian bawah (Tab Bara, Shield, VPN, RAM, Wallpaper)
         let by = top + h - s(52);
+        let wall_txt = tr("Wallpaper");
+        let wall_tw = c.text_width(wall_txt, &self.fonts.semi);
+        let wall_cw = wall_tw + s(52);
+        let wall_r = rect(w - wall_cw - s(16), by, wall_cw, s(36));
+        {
+            let v = self.glow(Hit::Wall);
+            c.glass_card(&wall_r, s(18), 0xd8101422, 0x34ffffff);
+            if v > 0.0 {
+                let a = ((v * 220.0) as u32) << 24;
+                c.ring(&wall_r, s(18), s(2), a | ga & 0xffffff, a | gb & 0xffffff);
+            }
+            c.text("\u{E790}", &rect(wall_r.left + s(13), wall_r.top, s(20), s(36)), &self.fonts.icon, gb & 0xffffff, CENTER);
+            c.text(wall_txt, &rect(wall_r.left + s(38), wall_r.top, wall_tw + s(6), s(36)), &self.fonts.semi, 0xffffff, LEFT);
+            self.hits.push((wall_r, Hit::Wall));
+        }
+
         let mut x = s(16);
         let count = engine::BLOCK_COUNT.get();
-        let mut chips: Vec<(&str, String, Hit)> = vec![("\u{ECAD}", tr("Tab Bara").into(), Hit::Burn)];
+        let vpn_st = self.vpn.state();
+        let vpn_on = vpn_st.is_active();
+        let vpn_txt = match &vpn_st {
+            crate::vpn::VpnState::Connected { loc, .. } if !loc.is_empty() => format!("VPN · {loc}"),
+            crate::vpn::VpnState::Connected { .. } => tr("VPN Aktif").into(),
+            crate::vpn::VpnState::Connecting(p) => format!("VPN {p}%"),
+            crate::vpn::VpnState::Downloading => "VPN…".into(),
+            _ => tr("VPN Nonaktif").into(),
+        };
+        let mut chips: Vec<(&str, String, Hit, bool)> = vec![
+            ("\u{ECAD}", tr("Tab Bara").into(), Hit::Burn, false),
+            ("\u{E774}", vpn_txt, Hit::Vpn, vpn_on),
+            ("\u{E950}", format!("{} MB", self.mem_total()), Hit::Meter, false),
+        ];
         if count > 0 {
-            chips.push(("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield));
+            chips.insert(1, ("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield, false));
         }
-        chips.push(("\u{E790}", tr("Wallpaper").into(), Hit::Wall));
-        for (g, text, hit) in chips {
+        for (g, text, hit, active_chip) in chips {
             let tw = c.text_width(&text, &self.fonts.semi);
-            let cw = tw + s(54);
-            if hit == Hit::Wall {
-                x = w - cw - s(16);
+            let cw = tw + s(50);
+            if x + cw > wall_r.left - s(12) {
+                break;
             }
-            let r = rect(x, by, cw, s(38));
+            let r = rect(x, by, cw, s(36));
             let v = self.glow(hit);
-            c.round(&inset(&r, -1), s(20), 0x38ffffff);
-            if v > 0.0 {
-                let a = ((v * 255.0) as u32) << 24;
-                c.round2(&inset(&r, -s(2)), s(21), a | ga & 0xffffff, a | gb & 0xffffff);
+            if active_chip {
+                c.round2(&r, s(18), 0xe6 << 24 | ga & 0xffffff, 0xe6 << 24 | gb & 0xffffff);
+                c.ring(&r, s(18), 1, 0x48ffffff, 0x26ffffff);
+            } else {
+                c.glass_card(&r, s(18), 0xd8101422, 0x34ffffff);
+                if v > 0.0 {
+                    let a = ((v * 220.0) as u32) << 24;
+                    c.ring(&r, s(18), s(2), a | ga & 0xffffff, a | gb & 0xffffff);
+                }
             }
-            c.round(&r, s(19), 0xd9140f1c);
-            c.text(g, &rect(r.left + s(14), r.top, s(20), s(38)), &self.fonts.icon, gb & 0xffffff, CENTER);
-            c.text(&text, &rect(r.left + s(40), r.top, tw + s(6), s(38)), &self.fonts.semi, 0xffffff, LEFT);
+            let ig = if active_chip { 0xffffff } else { gb & 0xffffff };
+            c.text(g, &rect(r.left + s(13), r.top, s(20), s(36)), &self.fonts.icon, ig, CENTER);
+            c.text(&text, &rect(r.left + s(38), r.top, tw + s(6), s(36)), &self.fonts.semi, 0xffffff, LEFT);
             self.hits.push((r, hit));
-            x += cw + s(10);
+            x += cw + s(8);
         }
     }
 
@@ -1749,17 +1804,26 @@ impl App {
         }
     }
 
-    /// Pita judul bergradasi.
+    /// Frosted Glass Hero: kartu kaca lembut dengan bias aurora di sudut + border 1px, nyaman dipandang lama.
     pub(super) fn hero(&self, c: &Canvas, r: RECT, title: &str, sub: &str, glyph: &str) {
         let s = |v: i32| self.s(v);
+        let k = self.col();
         let (ga, gb) = self.grad();
-        c.round2(&r, s(22), ga, gb);
-        c.round(&rect(r.right - s(150), r.top, s(104), s(104)), s(52), 0x1cffffff);
-        c.round(&rect(r.right - s(96), r.top + s(22), s(70), s(70)), s(35), 0x26ffffff);
-        c.text(glyph, &rect(r.right - s(96), r.top + s(22), s(70), s(70)), &self.fonts.big, 0xffffff, CENTER);
-        let w = r.right - r.left - s(190);
-        c.text(title, &rect(r.left + s(26), r.top + s(18), w, s(40)), &self.fonts.head, 0xffffff, LEFT);
-        c.text(sub, &rect(r.left + s(26), r.top + s(58), w, s(24)), &self.fonts.bold, 0xffffff, LEFT);
+        let base = lerp(k.field, k.bar, 0.22);
+        c.glass_card(&r, s(20), op(base), k.border);
+        // Bias aurora halus di permukaan & sudut kanan
+        let wash = if self.dark { 0x22 } else { 0x1a };
+        c.round2(&inset(&r, 1), s(19), wash << 24 | ga & 0xffffff, (wash / 2) << 24 | gb & 0xffffff);
+        c.round(&rect(r.right - s(146), r.top + s(4), s(96), s(96)), s(48), 0x1c << 24 | ga & 0xffffff);
+        let badge = rect(r.right - s(88), r.top + s(20), s(64), s(64));
+        c.round2(&badge, s(20), 0x3a << 24 | ga & 0xffffff, 0x3a << 24 | gb & 0xffffff);
+        c.ring(&badge, s(20), 1, k.border, k.border);
+        c.text(glyph, &badge, &self.fonts.big, self.ac(), CENTER);
+        // Pita aksen vertikal aurora tipis di sisi kiri kartu
+        c.round2(&rect(r.left + s(12), r.top + s(22), s(4), (r.bottom - r.top - s(44)).max(s(12))), s(2), ga, gb);
+        let w = r.right - r.left - s(140);
+        c.text(title, &rect(r.left + s(28), r.top + s(18), w, s(40)), &self.fonts.head, k.text, LEFT);
+        c.text(sub, &rect(r.left + s(28), r.top + s(58), w, s(24)), &self.fonts.semi, k.dim, LEFT);
     }
 
     /// Kartu untuk daftar yang masih kosong.
@@ -2389,11 +2453,14 @@ impl App {
             return;
         }
         let h = self.s(40);
+        let (ga, gb) = self.grad();
         let eng_name = ENGINES[self.set.engine.min(ENGINES.len() - 1)].0;
         for (i, b) in self.sugg.iter().enumerate() {
             let y = i as i32 * h;
             if i as i32 == self.sugg_sel {
-                c.round(&rect(self.s(4), y + self.s(2), r.right - self.s(8), h - self.s(4)), self.s(8), op(k.hover));
+                let sr = rect(self.s(5), y + self.s(2), r.right - self.s(10), h - self.s(4));
+                c.round2(&sr, self.s(9), 0x38 << 24 | ga & 0xffffff, 0x1e << 24 | gb & 0xffffff);
+                c.ring(&sr, self.s(9), 1, k.border, k.border);
             }
             let is_copy = b.url.starts_with("velora-copy:");
             let is_search = b.url.starts_with("velora-search:");
@@ -2418,6 +2485,11 @@ impl App {
             };
             c.text(sub, &rect(x, y + self.s(20), w, self.s(16)), &self.fonts.small, k.dim, LEFT);
         }
+        // Border luar kaca 1px agar dropdown saran tegas di atas situs gelap maupun terang
+        c.hairline(&rect(0, 0, r.right, 1), k.border);
+        c.hairline(&rect(0, r.bottom - 1, r.right, 1), k.border);
+        c.hairline(&rect(0, 0, 1, r.bottom), k.border);
+        c.hairline(&rect(r.right - 1, 0, 1, r.bottom), k.border);
         buf.copy_to(dc, 0, 0);
     }
 
@@ -3749,7 +3821,7 @@ impl App {
         let k = self.col();
         let s = |v: i32| self.s(v);
         let (ga, gb) = self.grad();
-        c.fill(&rect(0, 0, p.w, p.h), lerp(k.field, k.bar, 0.35));
+        c.fill(&rect(0, 0, p.w, p.h), lerp(k.field, k.bar, 0.18));
         match &p.kind {
             Kind::Menu(v) => {
                 let rs = self.menu_rects(v, p.w);
@@ -3761,18 +3833,20 @@ impl App {
                     let (_, ta, tb, _) = THEMES[(i + 5) % THEMES.len()];
                     match it.look {
                         Look::Banner => {
-                            c.round2(&r, s(14), ga, gb);
-                            c.round(&rect(r.right - s(64), r.top, s(66), s(66)), s(33), 0x1cffffff);
-                            c.round(&rect(r.right - s(38), r.top + s(20), s(38), s(38)), s(19), 0x22ffffff);
+                            let bg = lerp(k.bar, k.field, 0.45);
+                            c.glass_card(&r, s(14), op(bg), k.border);
+                            let wash = if self.dark { 0x36 } else { 0x28 };
+                            c.round2(&inset(&r, 1), s(13), wash << 24 | ga & 0xffffff, (wash / 2) << 24 | gb & 0xffffff);
+                            c.round(&rect(r.right - s(60), r.top + s(2), s(58), s(58)), s(29), 0x1a << 24 | gb & 0xffffff);
                             if self.account.is_some() {
                                 self.avatar(&c, &rect(r.left + s(12), r.top + s(11), s(44), s(44)));
                             } else {
-                                c.round(&rect(r.left + s(12), r.top + s(11), s(44), s(44)), s(14), 0xf01a1522);
+                                c.glass_card(&rect(r.left + s(12), r.top + s(11), s(44), s(44)), s(13), 0xe60e1220, 0x38ffffff);
                                 c.logo(r.left + s(19), r.top + s(18), s(30));
                             }
                             let who = self.account.as_ref().map_or("Velora", |a| &a.name);
-                            c.text(who, &rect(r.left + s(68), r.top + s(10), s(200), s(26)), &self.fonts.title, 0xffffff, LEFT);
-                            c.text(&it.text, &RECT { left: r.left + s(68), top: r.top + s(35), right: r.right - s(8), bottom: r.top + s(55) }, &self.fonts.small, 0xffffff, LEFT);
+                            c.text(who, &rect(r.left + s(68), r.top + s(10), s(200), s(26)), &self.fonts.title, k.text, LEFT);
+                            c.text(&it.text, &RECT { left: r.left + s(68), top: r.top + s(35), right: r.right - s(8), bottom: r.top + s(55) }, &self.fonts.small, k.dim, LEFT);
                             continue;
                         }
                         Look::Tile => {
@@ -4040,6 +4114,14 @@ impl App {
                     c.text(&it.text, &RECT { left: r.left + s(40), top: r.top, right, bottom: r.bottom }, &self.fonts.ui, k.text, LEFT);
                 }
             }
+        }
+        // Border kaca 1px di semua sisi popup/menu/dialog agar selalu kontras di atas web gelap/terang
+        c.hairline(&rect(0, 0, p.w, 1), k.border);
+        c.hairline(&rect(0, p.h - 1, p.w, 1), k.border);
+        c.hairline(&rect(0, 0, 1, p.h), k.border);
+        c.hairline(&rect(p.w - 1, 0, 1, p.h), k.border);
+        if matches!(p.kind, Kind::Menu(_)) {
+            c.round2(&rect(s(14), 0, (p.w - s(28)).max(s(20)), s(2)), s(1), ga, gb);
         }
         buf.copy_to(dc, 0, 0);
     }

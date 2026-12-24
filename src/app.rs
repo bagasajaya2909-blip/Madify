@@ -415,17 +415,43 @@ impl Tab {
 }
 
 #[derive(Clone, Copy)]
-struct Colors { bar: u32, field: u32, text: u32, dim: u32, hover: u32, page: u32 }
+struct Colors {
+    bar: u32,
+    field: u32,
+    text: u32,
+    dim: u32,
+    hover: u32,
+    page: u32,
+    /// Border kaca 1px specular (`0xAARRGGBB`) untuk kartu, pil, dan popup.
+    border: u32,
+}
 
-/// Warna bar, kartu, dan latar untuk satu tema: dasar netral yang dicampur warna khas temanya.
-/// Mode terang sengaja abu-abu lembut, bukan putih, supaya tidak menyilaukan.
+/// Palet Aurora Glass v2.0:
+/// - Mode Gelap: Deep Obsidian-Indigo yang kaya, tidak abu-abu kusam, dengan border specular halus.
+/// - Mode Terang: Frosted Pearl yang bersih dan lembut di mata.
 fn colors(theme: usize, dark: bool) -> Colors {
     let tint = ui::THEMES[theme.min(ui::THEMES.len() - 1)].3;
     let m = |base: u32, t: f32| ui::lerp(base, tint, t);
     if dark {
-        Colors { bar: m(0x141318, 0.08), field: m(0x232228, 0.13), text: 0xf5f3f8, dim: m(0xa9a6af, 0.12), hover: m(0x323138, 0.22), page: m(0x0f0e12, 0.045) }
+        Colors {
+            bar: m(0x0b0d14, 0.08),
+            field: m(0x131724, 0.11),
+            text: 0xf4f6fb,
+            dim: m(0x959eb4, 0.10),
+            hover: m(0x1e2438, 0.19),
+            page: m(0x090b11, 0.05),
+            border: 0x24ffffff,
+        }
     } else {
-        Colors { bar: m(0xd3d1d7, 0.10), field: m(0xecebee, 0.05), text: 0x231f2a, dim: m(0x5a5661, 0.12), hover: m(0xc3c1c9, 0.18), page: m(0xdddbe0, 0.07) }
+        Colors {
+            bar: m(0xe8ecf4, 0.08),
+            field: m(0xf7f9fd, 0.04),
+            text: 0x141824,
+            dim: m(0x59637a, 0.10),
+            hover: m(0xdbe2ef, 0.14),
+            page: m(0xedf1f8, 0.06),
+            border: 0x1f141824,
+        }
     }
 }
 /// Tinggi kartu pemberitahuan di bawah toolbar.
@@ -438,16 +464,16 @@ impl Fonts {
         let s = |v: i32| v * d / 96;
         Self {
             ui: Font::new(s(13), 400, false),
-            semi: Font::new(s(13), 400, false),
-            title: Font::new(s(18), 400, false),
+            semi: Font::new(s(13), 500, false),
+            title: Font::new(s(18), 600, false),
             hello: Font::new(s(42), 300, false),
             big: Font::new(s(30), 400, true),
-            bold: Font::new(s(14), 400, false),
+            bold: Font::new(s(14), 600, false),
             small: Font::new(s(12), 400, false),
             icon: Font::new(s(14), 400, true),
-            clock: Font::new(s(96), 300, false),
+            clock: Font::new(s(96), 250, false),
             tiny: Font::new(s(10), 400, true),
-            head: Font::new(s(26), 350, false),
+            head: Font::new(s(26), 600, false),
         }
     }
 }

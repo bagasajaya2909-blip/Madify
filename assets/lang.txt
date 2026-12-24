@@ -676,6 +676,12 @@ Privasi · Tor (Swiss)|Privacy · Tor (Switzerland)|Privacidad · Tor (Suiza)|�
 # Velora Browser 1.8.0 (WSAPoll Reactor, GPU/V8 Caps, Discard Tab & Zero-Alloc Shield)
 Lepas|Unload|Descargar|释放
 Lepas memori tab|Unload tab from RAM|Liberar pestaña de la RAM|从内存中释放标签页
+# Velora Browser 2.0.0 (Aurora Glass UI/UX Redesign)
+Prism Glass|Prism Glass|Cristal Prisma|棱镜琉璃
+Obsidian Mesh|Obsidian Mesh|Malla Obsidiana|黑曜网格
+Frosted Dawn|Frosted Dawn|Alba Esmerilada|霜晨微光
+VPN Aktif|VPN On|VPN activa|VPN 已开启
+VPN Nonaktif|VPN Off|VPN apagada|VPN 已关闭
 Alamat ini tidak ditemukan|This address could not be found|No se encontró esta dirección|找不到该地址
 Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, internet connection, or DNS setting|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
 Situs ini terlalu lama menjawab|This site took too long to respond|Este sitio tardó demasiado en responder|该网站响应超时

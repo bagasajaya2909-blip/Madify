@@ -230,6 +230,17 @@ impl Canvas {
         self.shape(r, argb, argb2, |p| add_round(p, r, radius));
     }
 
+    /// Kartu kaca berlapis Aurora Glass: isi tembus pandang/solid + border 1px halus di tepi.
+    pub fn glass_card(&self, r: &RECT, radius: i32, fill_argb: u32, border_argb: u32) {
+        self.round(r, radius, fill_argb);
+        self.ring(r, radius, 1, border_argb, border_argb);
+    }
+
+    /// Garis tipis 1px dengan alpha (hairline border antara chrome dan konten web).
+    pub fn hairline(&self, r: &RECT, argb: u32) {
+        self.shade(r, argb);
+    }
+
     /// Bingkai bersudut bulat setebal `t`, digambar di dalam `r`.
     pub fn ring(&self, r: &RECT, radius: i32, t: i32, argb: u32, argb2: u32) {
         let inner = RECT { left: r.left + t, top: r.top + t, right: r.right - t, bottom: r.bottom - t };

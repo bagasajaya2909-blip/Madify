@@ -779,12 +779,12 @@ impl App {
         let k = self.col();
         let s = |v: i32| self.s(v);
         let g = self.glow(Hit::Downloads);
-        c.round(&r, s(16), op(lerp(k.hover, self.ac(), g * 0.6)));
-        c.round(&inset(&r, 1), s(15), op(lerp(k.field, k.hover, g)));
+        let rim = if g > 0.0 { op(lerp(k.hover, self.ac(), g * 0.6)) } else { k.border };
+        c.glass_card(&r, s(15), op(lerp(k.field, k.hover, g * 0.7)), rim);
         let run: Vec<&Dl> = self.dls.iter().filter(|d| d.state == State::Run).collect();
         let (got, total) = run.iter().fold((0i64, 0i64), |a, d| (a.0 + d.got, a.1 + d.total.max(d.got)));
         let part = if run.is_empty() { 1.0 } else { got as f32 / total.max(1) as f32 };
-        let d = rect(r.left + s(7), r.top + s(6), s(20), s(20));
+        let d = rect(r.left + s(6), r.top + s(5), s(20), s(20));
         c.arc(&d, s(2), op(k.hover), 0.0, 360.0);
         c.arc(&d, s(2), op(self.ac()), -90.0, (360.0 * part).max(6.0));
         c.text("\u{E896}", &d, &self.fonts.tiny, self.ac(), CENTER);

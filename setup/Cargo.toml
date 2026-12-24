@@ -1,6 +1,6 @@
 [package]
 name = "velora-setup"
-version = "1.8.0"
+version = "2.0.0"
 edition = "2021"
 description = "Velora Browser installer and uninstaller (based on Madify)"
 

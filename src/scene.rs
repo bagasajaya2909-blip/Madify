@@ -3,7 +3,17 @@
 
 type Rgb = [f32; 3];
 
-pub const NAMES: [&str; 6] = ["Velora", "Aurora", "Kawah", "Batik Api", "Samudra", "Nebula"];
+pub const NAMES: [&str; 9] = [
+    "Velora",
+    "Aurora",
+    "Kawah",
+    "Batik Api",
+    "Samudra",
+    "Nebula",
+    "Prism Glass",
+    "Obsidian Mesh",
+    "Frosted Dawn",
+];
 
 fn hash(x: i32, y: i32) -> f32 {
     let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
@@ -298,6 +308,63 @@ fn velora_sky(x: f32, y: f32, ar: f32, heat: f32, phase: usize) -> Rgb {
     c
 }
 
+/// Prism Glass: bidang kaca berlapis dengan bias cyan-violet-magenta di atas obsidian gelap.
+fn prism_glass(x: f32, y: f32, ar: f32) -> Rgb {
+    let u = x / ar.max(0.01);
+    let mut c = mix(hex(0x070912), hex(0x101528), y);
+    // Tiga pita prisma diagonal berbias lembut
+    for (angle, shift, col, width) in [
+        (0.58f32, 0.28f32, 0x22d3eeu32, 0.26f32),
+        (-0.42, 0.56, 0x7c4dff, 0.30),
+        (0.32, 0.78, 0xe84393, 0.22),
+    ] {
+        let d = (u * angle.cos() + y * angle.sin() - shift + 0.08 * fbm(u * 2.4, y * 2.4, 2)).abs();
+        let band = (-(d / width).powi(2) * 3.2).exp();
+        let edge = smooth(0.06, 0.0, (d - width * 0.42).abs()) * 0.28;
+        c = add(c, hex(col), band * 0.34 + edge);
+    }
+    // Pendar kaca halus di tepi atas
+    let sheen = smooth(0.45, 0.0, y) * (0.14 + 0.08 * (u * std::f32::consts::PI).sin().abs());
+    add(c, hex(0xa5f3fc), sheen)
+}
+
+/// Obsidian Mesh: gradasi mesh modern ala Arc/Zen dengan bola cahaya aurora halus & kedalaman obsidian.
+fn obsidian_mesh(x: f32, y: f32, ar: f32) -> Rgb {
+    let u = x / ar.max(0.01);
+    let warp = 0.12 * fbm(u * 2.2, y * 2.2, 3);
+    let mut c = mix(hex(0x080a12), hex(0x0e1324), smooth(0.0, 1.0, y + warp));
+    let orbs = [
+        (0.20f32, 0.24f32, 0.52f32, 0x22d3eeu32, 0.46f32),
+        (0.78, 0.28, 0.58, 0x7c4dff, 0.52),
+        (0.54, 0.78, 0.62, 0x3b82f6, 0.36),
+        (0.18, 0.82, 0.45, 0xc026d3, 0.26),
+    ];
+    for (ox, oy, rad, col, strn) in orbs {
+        let dx = (u - ox + warp * 0.5) * 1.15;
+        let dy = y - oy - warp * 0.4;
+        let g = (-(dx * dx + dy * dy) / (rad * rad * 0.45)).exp();
+        c = add(c, hex(col), g * strn);
+    }
+    let ridge = smooth(0.62, 0.92, fbm(u * 3.6, y * 3.6, 3));
+    add(c, hex(0xe0f2fe), ridge * 0.06)
+}
+
+/// Frosted Dawn: kabut fajar mutiara lembut (teal, lavender, rose) yang tenang & jernih.
+fn frosted_dawn(x: f32, y: f32, ar: f32) -> Rgb {
+    let u = x / ar.max(0.01);
+    let flow = fbm(u * 1.9, y * 1.9, 3);
+    let top = mix(hex(0x16243d), hex(0x2d244d), smooth(0.0, 1.0, u + (flow - 0.5) * 0.4));
+    let mid = mix(hex(0x1b4d63), hex(0x6b3f73), smooth(0.0, 1.0, u * 0.9 + y * 0.2));
+    let low = mix(hex(0x0f1a2d), hex(0x281e38), u);
+    let mut c = mix(top, mid, smooth(0.08, 0.62, y));
+    c = mix(c, low, smooth(0.62, 1.0, y));
+    let glow1 = (-(((u - 0.28) * 1.6).powi(2) + ((y - 0.34) * 2.0).powi(2))).exp();
+    let glow2 = (-(((u - 0.74) * 1.5).powi(2) + ((y - 0.58) * 1.9).powi(2))).exp();
+    c = add(c, hex(0x67e8f9), glow1 * 0.38);
+    c = add(c, hex(0xf472b6), glow2 * 0.30);
+    add(c, hex(0xffffff), smooth(0.55, 0.95, flow) * 0.08)
+}
+
 /// Lukis adegan ke piksel 0x00RRGGBB, dibagi ke beberapa thread.
 /// `heat` dan `phase` dipakai oleh adegan hidup Velora dan Kawah.
 pub fn render(scene: usize, heat: f32, phase: usize, w: usize, h: usize) -> Vec<u32> {
@@ -311,7 +378,10 @@ pub fn render(scene: usize, heat: f32, phase: usize, w: usize, h: usize) -> Vec<
         2 => kawah(x, y, ar, heat, phase),
         3 => batik(x, y, ar),
         4 => samudra(x, y, ar),
-        _ => nebula(x, y, ar),
+        5 => nebula(x, y, ar),
+        6 => prism_glass(x, y, ar),
+        7 => obsidian_mesh(x, y, ar),
+        _ => frosted_dawn(x, y, ar),
     };
     let mut px = vec![0u32; len];
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
