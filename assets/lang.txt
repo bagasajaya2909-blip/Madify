@@ -569,3 +569,13 @@ Mulai ulang mesin untuk menerapkan cache RAM|Restart engine to apply RAM cache|R
 Impor dari Chrome & browser lain|Import from Chrome & other browsers|Importar desde Chrome y otros navegadores|从 Chrome 及其他浏览器导入
 Bookmark & halaman awal dari Chrome, Edge, Brave, Vivaldi, Opera, atau berkas HTML|Bookmarks & startup pages from Chrome, Edge, Brave, Vivaldi, Opera, or an HTML file|Marcadores y páginas de inicio de Chrome, Edge, Brave, Vivaldi, Opera o archivo HTML|导入来自 Chrome、Edge、Brave、Vivaldi、Opera 或 HTML 文件的书签和启动页
 Pilih berkas bookmarks.html...|Choose bookmarks.html file...|Elegir archivo bookmarks.html...|选择 bookmarks.html 文件...
+# Madify 1.12.0
+Batas proses mesin|Engine process limit|Límite de procesos del motor|引擎进程数限制
+Batasi proses renderer Chromium agar hemat 100–250 MB RAM|Limit Chromium renderer processes to save 100–250 MB RAM|Limita los procesos de renderizado de Chromium para ahorrar 100–250 MB de RAM|限制 Chromium 渲染进程数量，节省 100–250 MB 内存
+Mode GPU|GPU mode|Modo GPU|GPU 模式
+Otomatis: pakai GPU saat perlu & pangkas saat teks; Mati: hemat ~100 MB RAM|Auto: use GPU when needed & trim on text; Off: save ~100 MB RAM|Auto: usa GPU si hace falta y recorta en texto; No: ahorra ~100 MB RAM|自动：按需启用 GPU 并在纯文本时回收；关闭：节省约 100 MB 内存
+Tidurkan tab tersemat|Sleep pinned tabs|Dormir pestañas fijadas|休眠已固定标签页
+Tidurkan juga tab Pin saat menganggur (tetap tanpa reload)|Also put pinned tabs to sleep when idle (still without reload)|También duerme pestañas fijadas al estar inactivas (sin recargar)|空闲时也休眠固定标签页（切回仍无需重新加载）
+Lepas tab terlama saat lewat batas|Unload oldest tab over limit|Descargar la pestaña más antigua al exceder límite|超出限制时卸载最旧标签页
+Saat RAM lewat batas, lepas 1 tab biasa terlama yang tidur (tab Pin aman)|When over the RAM limit, unload the oldest sleeping tab (pinned stay safe)|Al superar el límite de RAM, descarga la pestaña dormida más antigua (las fijadas siguen a salvo)|超出内存上限时，卸载 1 个最早休眠的普通标签页（固定标签页不受影响）
+Mulai ulang mesin untuk menerapkan perubahan performa|Restart engine to apply performance changes|Reiniciar motor para aplicar cambios de rendimiento|重启引擎以应用性能更改

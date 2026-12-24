@@ -1,6 +1,6 @@
 [package]
 name = "madify"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2021"
 description = "A light web browser for Windows, written in Rust"
 repository = "https://github.com/bagasajaya2909-blip/Madify"

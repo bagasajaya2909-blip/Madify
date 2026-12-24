@@ -302,10 +302,36 @@ pub fn refresh_process_hosts(env: &Env) {
     let _ = unsafe { env13.GetProcessExtendedInfos(&handler) };
 }
 
+/// Benar bila situs ini umumnya memakai akselerasi GPU intensif (video HD, editor kanvas, peta/3D WebGL).
+pub fn is_gpu_heavy_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    const HEAVY: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "netflix.com",
+        "canva.com",
+        "figma.com",
+        "photopea.com",
+        "sketchfab.com",
+        "spline.design",
+        "maps.google.com",
+        "earth.google.com",
+        "shadertoy.com",
+        "bilibili.com",
+        "vimeo.com",
+        "tiktok.com",
+    ];
+    HEAVY.iter().any(|d| h == *d || h.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+}
+
 /// Pangkas working set & pasang EcoQoS pada proses renderer WebView2 yang sedang menganggur
-/// tanpa melepas/memuat ulang tab. Bila `trim_aux` benar (mis. saat minimize atau melewati batas RAM),
-/// working set proses GPU, Utility, dan Browser juga dipangkas tanpa mengubah QoS-nya.
-pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>, trim_aux: bool) {
+/// tanpa melepas/memuat ulang tab. Bila `trim_aux` benar, proses Utility & Browser ikut dipangkas;
+/// bila `trim_gpu` benar (mode GPU Otomatis saat tidak ada video/3D aktif), proses GPU juga dipangkas.
+pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>, trim_aux: bool, trim_gpu: bool) {
     let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
         return;
     };
@@ -335,14 +361,13 @@ pub fn trim_idle_renderers(env: &Env, protected_hosts: Vec<String>, trim_aux: bo
                 }
                 let pid_u = pid as u32;
                 if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
-                    if trim_aux
-                        && matches!(
-                            kind,
-                            COREWEBVIEW2_PROCESS_KIND_GPU
-                                | COREWEBVIEW2_PROCESS_KIND_UTILITY
-                                | COREWEBVIEW2_PROCESS_KIND_BROWSER
-                        )
-                    {
+                    let should_trim = (kind == COREWEBVIEW2_PROCESS_KIND_GPU && (trim_aux || trim_gpu))
+                        || (trim_aux
+                            && matches!(
+                                kind,
+                                COREWEBVIEW2_PROCESS_KIND_UTILITY | COREWEBVIEW2_PROCESS_KIND_BROWSER
+                            ));
+                    if should_trim {
                         trim_pid(pid_u);
                     }
                     continue;
@@ -505,16 +530,28 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Susun argumen baris perintah Chromium. Bila `ram_cache` aktif, cache disk/media/shader
-/// dikecilkan untuk mengurangi penulisan SSD sambil tetap menjaga flag tuning RAM lainnya.
-pub(crate) fn chromium_args(ram_cache: bool) -> String {
+/// Susun argumen baris perintah Chromium:
+/// - `ram_cache`: kecilkan cache disk/media/shader untuk mengurangi penulisan SSD
+/// - `proc_limit`: batasi jumlah proses renderer (0 = bawaan, 2/3/5 = berbagi proses agar hemat 100-250 MB RAM)
+/// - `gpu_mode`: 0 = Otomatis (GPU aktif saat butuh dengan cache program kecil 4 MB), 1 = Nonaktif (--disable-gpu)
+pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> String {
     let cache = if ram_cache {
         "--disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache"
     } else {
         "--disk-cache-size=104857600 --media-cache-size=33554432"
     };
+    let proc = if proc_limit > 0 {
+        format!(" --renderer-process-limit={}", proc_limit.clamp(1, 16))
+    } else {
+        String::new()
+    };
+    let gpu = if gpu_mode == 1 {
+        " --disable-gpu --disable-gpu-compositing"
+    } else {
+        " --gpu-program-cache-size-kb=4096"
+    };
     format!(
-        "{cache} --process-per-site \
+        "{cache}{proc}{gpu} --process-per-site \
          --js-flags=--optimize-for-size \
          --disable-background-networking --disable-component-update \
          --disable-domain-reliability --disable-sync --disable-breakpad \
@@ -523,7 +560,7 @@ pub(crate) fn chromium_args(ram_cache: bool) -> String {
     )
 }
 
-pub fn create_env(dir: &Path, dns: &str, ram_cache: bool) -> Res<()> {
+pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> Res<()> {
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
@@ -531,16 +568,17 @@ pub fn create_env(dir: &Path, dns: &str, ram_cache: bool) -> Res<()> {
     unsafe {
         // Tuning mesin Chromium untuk pemakaian RAM minimal tanpa mematikan fitur web modern:
         // - Cache disk 100 MB (atau 1 byte di mode RAM cache), cache media 32 MB, berbagi proses per situs
+        // - Batas proses renderer opsional & mode GPU adaptif / nonaktif
         // - V8 --optimize-for-size agar heap JS lebih ramping & GC lebih aktif
         // - Matikan BFCache, Prerender2, SpareRenderer, dan layanan latar Edge yang tidak dipakai Madify
         let args = {
             #[cfg(debug_assertions)]
             {
-                std::env::var("MADIFY_ARGS").unwrap_or_else(|_| chromium_args(ram_cache))
+                std::env::var("MADIFY_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode))
             }
             #[cfg(not(debug_assertions))]
             {
-                chromium_args(ram_cache)
+                chromium_args(ram_cache, proc_limit, gpu_mode)
             }
         };
         opts.set_additional_browser_arguments(args);
@@ -2324,22 +2362,33 @@ mod tests {
 
     #[test]
     fn chromium_args_ram_cache() {
-        let normal = chromium_args(false);
+        let normal = chromium_args(false, 3, 0);
         assert!(normal.contains("--disk-cache-size=104857600"));
         assert!(normal.contains("--media-cache-size=33554432"));
         assert!(!normal.contains("--disable-gpu-shader-disk-cache"));
+        assert!(normal.contains("--renderer-process-limit=3"));
+        assert!(normal.contains("--gpu-program-cache-size-kb=4096"));
+        assert!(!normal.contains("--disable-gpu "));
         assert!(normal.contains("--process-per-site"));
         assert!(normal.contains("--js-flags=--optimize-for-size"));
         assert!(normal.contains("--disable-features="));
 
-        let ram = chromium_args(true);
+        let ram = chromium_args(true, 0, 1);
         assert!(ram.contains("--disk-cache-size=1"));
         assert!(ram.contains("--media-cache-size=1"));
         assert!(ram.contains("--disable-gpu-shader-disk-cache"));
+        assert!(!ram.contains("--renderer-process-limit="));
+        assert!(ram.contains("--disable-gpu --disable-gpu-compositing"));
         assert!(!ram.contains("104857600"));
         assert!(ram.contains("--process-per-site"));
         assert!(ram.contains("--js-flags=--optimize-for-size"));
         assert!(ram.contains("--disable-features="));
+
+        assert!(super::is_gpu_heavy_host("www.youtube.com"));
+        assert!(super::is_gpu_heavy_host("www.canva.com"));
+        assert!(super::is_gpu_heavy_host("figma.com"));
+        assert!(!super::is_gpu_heavy_host("gemini.google.com"));
+        assert!(!super::is_gpu_heavy_host("github.com"));
     }
 
     #[test]

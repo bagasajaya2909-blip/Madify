@@ -72,6 +72,14 @@ pub struct Settings {
     pub status_bar: bool,
     /// Simpan cache di RAM untuk mengurangi penulisan SSD (berlaku setelah mulai ulang).
     pub ram_cache: bool,
+    /// Batas jumlah proses renderer Chromium (0 = bawaan, 2 / 3 / 5; berlaku setelah mulai ulang).
+    pub proc_limit: u8,
+    /// Mode akselerasi GPU: 0 = Otomatis (pakai saat butuh & pangkas saat idle), 1 = Nonaktif (--disable-gpu, hemat ~100 MB).
+    pub gpu_mode: u8,
+    /// Izinkan tab tersemat (Pinned) ikut ditidurkan saat idle tanpa reload.
+    pub sleep_pinned: bool,
+    /// Saat RAM lewat batas, lepas 1 tab biasa paling lama menganggur secara otomatis (tab Pin tetap aman).
+    pub smart_discard: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +116,10 @@ impl Default for Settings {
             save_pass: true,
             status_bar: true,
             ram_cache: false,
+            proc_limit: 3,
+            gpu_mode: 0,
+            sleep_pinned: true,
+            smart_discard: true,
         }
     }
 }

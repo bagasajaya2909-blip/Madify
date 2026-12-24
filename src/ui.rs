@@ -57,11 +57,14 @@ pub(super) const LANG: u8 = 10;
 const DNSKEY: u8 = 11;
 const PRESET: u8 = 12;
 const TRACK: u8 = 13;
+const PROCLIM: u8 = 14;
+const GPUMODE: u8 = 15;
 
 const SLEEPS: [u64; 4] = [15, 30, 60, 300];
 const DISCARDS: [u64; 4] = [0, 5, 15, 30];
 const LIMITS: [u64; 5] = [0, 350, 500, 800, 1500];
 const BURNS: [u64; 4] = [5, 10, 30, 60];
+const PROC_LIMITS: [u8; 4] = [0, 2, 3, 5];
 /// Preset memori sekali klik: (batas MB, tidur detik, lepas menit).
 const MEM_PRESETS: [(u64, u64, u64); 3] = [
     (800, 30, 0),  // Seimbang (tanpa reload)
@@ -153,7 +156,7 @@ impl App {
 
     // ---- animasi ----
 
-    fn toggles(&self) -> [bool; 12] {
+    fn toggles(&self) -> [bool; 14] {
         [
             self.set.adblock,
             self.set.bookmark_bar,
@@ -167,6 +170,8 @@ impl App {
             self.set.save_pass,
             self.set.status_bar,
             self.set.ram_cache,
+            self.set.sleep_pinned,
+            self.set.smart_discard,
         ]
     }
 
@@ -1422,10 +1427,26 @@ impl App {
                 let sel = DISCARDS.iter().position(|v| *v == self.set.discard_min).unwrap_or(0);
                 self.segments(&c, right, y + rh / 2, &labels, sel, DISCARD);
                 y += rh + gap;
+                {
+                    let labels = ["Otomatis", "2", "3", "5"];
+                    let sel = PROC_LIMITS.iter().position(|v| *v == self.set.proc_limit).unwrap_or(2);
+                    self.pick_row(&c, row(y), "\u{E9F5}", "Batas proses mesin", "Batasi proses renderer Chromium agar hemat 100–250 MB RAM", &labels, sel, PROCLIM);
+                    y += rh + gap;
+                }
+                {
+                    let labels = ["Otomatis", "Mati"];
+                    let sel = self.set.gpu_mode.min(1) as usize;
+                    self.pick_row(&c, row(y), "\u{E7F4}", "Mode GPU", "Otomatis: pakai GPU saat perlu & pangkas saat teks; Mati: hemat ~100 MB RAM", &labels, sel, GPUMODE);
+                    y += rh + gap;
+                }
+                self.toggle_row(&c, row(y), "\u{E718}", "Tidurkan tab tersemat", "Tidurkan juga tab Pin saat menganggur (tetap tanpa reload)", 12);
+                y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E945}", "Lepas tab terlama saat lewat batas", "Saat RAM lewat batas, lepas 1 tab biasa terlama yang tidur (tab Pin aman)", 13);
+                y += rh + gap;
                 self.toggle_row(&c, row(y), "\u{E950}", "Hemat tulis SSD (cache di RAM)", "Simpan cache di RAM untuk kurangi penulisan SSD (berlaku setelah mulai ulang)", 11);
                 y += rh + gap;
                 if self.env.is_some() && self.ram_cache_changed {
-                    self.button_row(&c, row(y), "\u{E72C}", "Mulai ulang mesin untuk menerapkan cache RAM", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
+                    self.button_row(&c, row(y), "\u{E72C}", "Mulai ulang mesin untuk menerapkan perubahan performa", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
                     y += rh + gap;
                 }
             }
@@ -1922,10 +1943,37 @@ impl App {
             DISCARD => self.set.discard_min = DISCARDS[i.min(3)],
             LIMIT => self.set.mem_limit = LIMITS[i.min(4)],
             PRESET => {
-                let (lim, slp, dsc) = MEM_PRESETS[i.min(MEM_PRESETS.len() - 1)];
+                let idx = i.min(MEM_PRESETS.len() - 1);
+                let (lim, slp, dsc) = MEM_PRESETS[idx];
                 self.set.mem_limit = lim;
                 self.set.sleep_secs = slp;
                 self.set.discard_min = dsc;
+                let (pl, gm, sp, sd) = match idx {
+                    0 => (5, 0, true, false), // Seimbang
+                    1 => (3, 0, true, true),  // Hemat RAM
+                    _ => (2, 1, true, true),  // Super Hemat
+                };
+                if self.set.proc_limit != pl || self.set.gpu_mode != gm {
+                    self.set.proc_limit = pl;
+                    self.set.gpu_mode = gm;
+                    self.ram_cache_changed = true;
+                }
+                self.set.sleep_pinned = sp;
+                self.set.smart_discard = sd;
+            }
+            PROCLIM => {
+                let next = PROC_LIMITS[i.min(3)];
+                if self.set.proc_limit != next {
+                    self.set.proc_limit = next;
+                    self.ram_cache_changed = true;
+                }
+            }
+            GPUMODE => {
+                let next = v.min(1);
+                if self.set.gpu_mode != next {
+                    self.set.gpu_mode = next;
+                    self.ram_cache_changed = true;
+                }
             }
             BURN => self.set.burn_min = BURNS[i.min(3)],
             LANG => {
@@ -1967,6 +2015,8 @@ impl App {
                     self.set.ram_cache = !self.set.ram_cache;
                     self.ram_cache_changed = true;
                 }
+                12 => self.set.sleep_pinned = !self.set.sleep_pinned,
+                13 => self.set.smart_discard = !self.set.smart_discard,
                 _ => self.set.updates = !self.set.updates,
             },
             _ => match i {
