@@ -171,7 +171,7 @@ pub fn trim_process() {
     }
 }
 
-fn trim_pid(pid: u32) {
+pub fn trim_pid(pid: u32) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             let _ = EmptyWorkingSet(h);
@@ -2454,12 +2454,17 @@ pub(crate) fn format_renderer_hosts(hosts: &[String]) -> String {
 }
 
 /// Nama proses dan memori privatnya (angka yang sama dengan kolom Memory di Task Manager).
-pub fn memory_report(env: Option<&Env>) -> Vec<MemRow> {
+pub fn memory_report(env: Option<&Env>, vpn_pid: Option<u32>) -> Vec<MemRow> {
     let mut out = vec![MemRow {
         name: "Aplikasi Velora (Rust)".to_string(),
         bytes: private_bytes(std::process::id()).unwrap_or(0),
         hosts: Vec::new(),
     }];
+    if let Some(pid) = vpn_pid {
+        if let Some(b) = private_bytes(pid) {
+            out.push(MemRow { name: "Velora VPN".to_string(), bytes: b, hosts: Vec::new() });
+        }
+    }
     let Some(list) = env
         .and_then(|e| e.cast::<ICoreWebView2Environment8>().ok())
         .and_then(|e| unsafe { e.GetProcessInfos().ok() })

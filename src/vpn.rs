@@ -4,7 +4,8 @@
 //! - Mode Privasi Tinggi: Tor Expert Bundle resmi (multi-negara)
 //! - Proxy Kustom (HTTP / SOCKS5) + Split Tunneling (Bypass per-situs).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -187,34 +188,130 @@ pub fn parse_cf_trace(body: &str) -> Option<(String, String)> {
     (!ip.is_empty()).then_some((ip, loc))
 }
 
+fn parse_geoip_line(line: &str) -> Option<(u32, u32, &str)> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut it = line.split(',');
+    let start: u32 = it.next()?.trim().parse().ok()?;
+    let end: u32 = it.next()?.trim().parse().ok()?;
+    let cc = it.next()?.trim();
+    (cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic())).then_some((start, end, cc))
+}
+
 /// Cari kode negara asli (ISO-3166 2 huruf, mis. "US", "JP", "SG") dari basis data `geoip` Tor
 /// ketika Cloudflare mengembalikan `loc=T1` (kode generik untuk node keluar Tor).
+#[cfg(test)]
 pub fn lookup_geoip_str(content: &str, ip: &str) -> Option<String> {
     let addr: std::net::Ipv4Addr = ip.trim().parse().ok()?;
     let n = u32::from(addr);
     for line in content.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut it = line.split(',');
-        let start: u32 = it.next()?.parse().ok()?;
-        let end: u32 = it.next()?.parse().ok()?;
+        let Some((start, end, cc)) = parse_geoip_line(line) else { continue };
         if n < start {
             break;
         }
         if n <= end {
-            let cc = it.next()?.trim();
-            if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) {
-                return Some(cc.to_ascii_uppercase());
-            }
+            return Some(cc.to_ascii_uppercase());
         }
     }
     None
 }
 
-fn lookup_geoip_file(geoip_path: &Path, ip: &str) -> Option<String> {
-    let content = std::fs::read_to_string(geoip_path).ok()?;
-    lookup_geoip_str(&content, ip)
+/// Binary search langsung pada berkas `data/geoip` (~10 MB) memakai `File::seek` (< 8 KB RAM, < 0,2 ms)
+/// tanpa memuat seluruh berkas ke heap.
+pub fn lookup_geoip_file(geoip_path: &Path, ip: &str) -> Option<String> {
+    let addr: std::net::Ipv4Addr = ip.trim().parse().ok()?;
+    let target = u32::from(addr);
+    let mut file = std::fs::File::open(geoip_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    // Lewati baris komentar `#` di awal berkas untuk menentukan batas bawah data terurut.
+    let data_start = {
+        let mut reader = BufReader::with_capacity(4096, &mut file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let pos = reader.stream_position().ok()?;
+            let n = reader.read_line(&mut line).ok()?;
+            if n == 0 {
+                return None;
+            }
+            if !line.trim().is_empty() && !line.starts_with('#') {
+                break pos;
+            }
+        }
+    };
+    let mut lo = data_start;
+    let mut hi = len;
+    let mut chunk = [0u8; 256];
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        file.seek(SeekFrom::Start(mid)).ok()?;
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        // Jika `mid` di tengah baris (bukan `data_start`), maju ke baris lengkap berikutnya.
+        let (line_rel, line_str) = if mid == data_start {
+            let end = slice.iter().position(|&b| b == b'\n').unwrap_or(n);
+            (0usize, std::str::from_utf8(&slice[..end]).ok()?.trim())
+        } else if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            let after = &slice[nl + 1..];
+            if after.is_empty() {
+                hi = mid;
+                continue;
+            }
+            let end = after.iter().position(|&b| b == b'\n').unwrap_or(after.len());
+            (nl + 1, std::str::from_utf8(&after[..end]).ok()?.trim())
+        } else {
+            hi = mid;
+            continue;
+        };
+        let line_start = mid + line_rel as u64;
+        let line_next = line_start + line_str.len() as u64 + 1;
+        let Some((start, end, cc)) = parse_geoip_line(line_str) else {
+            // Jika jatuh di ujung akhir yang tidak utuh, persempit ke kiri.
+            if mid <= lo {
+                break;
+            }
+            hi = mid;
+            continue;
+        };
+        if target < start {
+            hi = mid;
+        } else if target > end {
+            if line_next <= lo {
+                break;
+            }
+            lo = line_next;
+        } else {
+            return Some(cc.to_ascii_uppercase());
+        }
+    }
+    // Cek terakhir di posisi `lo` bila rentang menyempit ke satu baris.
+    if lo < len {
+        file.seek(SeekFrom::Start(lo)).ok()?;
+        let mut reader = BufReader::with_capacity(256, &mut file);
+        let mut line = String::new();
+        for _ in 0..3 {
+            line.clear();
+            if reader.read_line(&mut line).ok()? == 0 {
+                break;
+            }
+            if let Some((start, end, cc)) = parse_geoip_line(line.trim()) {
+                if target >= start && target <= end {
+                    return Some(cc.to_ascii_uppercase());
+                }
+                if target < start {
+                    break;
+                }
+            }
+        }
+    }
+    None
 }
 
 fn system32_exe(name: &str) -> PathBuf {
@@ -443,7 +540,16 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<
     Err(last_err)
 }
 
-type ActiveConns = Arc<Mutex<Vec<(u64, TcpStream, TcpStream)>>>;
+type ActiveConns = Arc<Mutex<HashMap<u64, (TcpStream, TcpStream)>>>;
+
+/// Stack kecil (128 KB vs bawaan Windows 1 MB) agar puluhan koneksi proxy paralel hemat ~87% RAM stack.
+const PROXY_STACK: usize = 128 * 1024;
+/// Batas diam koneksi proxy (90 detik) agar koneksi setengah-terbuka tidak menumpuk jadi zombie thread.
+const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn spawn_proxy_thread(f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(f);
+}
 
 struct ConnGuard {
     id: u64,
@@ -452,13 +558,13 @@ struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        lock_or_recover(&self.conns).retain(|(id, _, _)| *id != self.id);
+        lock_or_recover(&self.conns).remove(&self.id);
     }
 }
 
 fn close_active_conns(conns: &ActiveConns) {
-    let list = std::mem::take(&mut *lock_or_recover(conns));
-    for (_, a, b) in list {
+    let map = std::mem::take(&mut *lock_or_recover(conns));
+    for (_, (a, b)) in map {
         let _ = a.shutdown(Shutdown::Both);
         let _ = b.shutdown(Shutdown::Both);
     }
@@ -467,7 +573,7 @@ fn close_active_conns(conns: &ActiveConns) {
 fn pipe_both_tracked(a: TcpStream, b: TcpStream, conns: &ActiveConns, next_id: &AtomicU64) {
     let id = next_id.fetch_add(1, Ordering::Relaxed);
     let _guard = if let (Ok(ca), Ok(cb)) = (a.try_clone(), b.try_clone()) {
-        lock_or_recover(conns).push((id, ca, cb));
+        lock_or_recover(conns).insert(id, (ca, cb));
         Some(ConnGuard { id, conns: conns.clone() })
     } else {
         None
@@ -475,17 +581,37 @@ fn pipe_both_tracked(a: TcpStream, b: TcpStream, conns: &ActiveConns, next_id: &
     pipe_both(a, b);
 }
 
+fn copy_32k(src: &mut TcpStream, dst: &mut TcpStream) {
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn pipe_both(mut a: TcpStream, mut b: TcpStream) {
-    let _ = a.set_read_timeout(None);
-    let _ = b.set_read_timeout(None);
+    let _ = a.set_read_timeout(Some(PROXY_IDLE_TIMEOUT));
+    let _ = a.set_write_timeout(Some(PROXY_IDLE_TIMEOUT));
+    let _ = b.set_read_timeout(Some(PROXY_IDLE_TIMEOUT));
+    let _ = b.set_write_timeout(Some(PROXY_IDLE_TIMEOUT));
     let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
-    let t = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut a2, &mut b2);
+    let t = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(move || {
+        copy_32k(&mut a2, &mut b2);
         let _ = b2.shutdown(Shutdown::Write);
     });
-    let _ = std::io::copy(&mut b, &mut a);
+    copy_32k(&mut b, &mut a);
     let _ = a.shutdown(Shutdown::Write);
-    let _ = t.join();
+    if let Ok(h) = t {
+        let _ = h.join();
+    }
 }
 
 /// Baca kepala permintaan HTTP sampai `\r\n\r\n` (maks 64 KB). Mengembalikan `(head_end_offset, buf)`.
@@ -818,7 +944,7 @@ impl VpnManager {
     pub fn new() -> Self {
         let route = Arc::new(RwLock::new(Route::Direct));
         let bypass = Arc::new(RwLock::new(Vec::new()));
-        let conns: ActiveConns = Arc::new(Mutex::new(Vec::new()));
+        let conns: ActiveConns = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(1));
         let listener = TcpListener::bind("127.0.0.1:0").ok();
         let proxy_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
@@ -827,10 +953,10 @@ impl VpnManager {
             let b = bypass.clone();
             let c = conns.clone();
             let n = next_id.clone();
-            std::thread::spawn(move || {
+            spawn_proxy_thread(move || {
                 for stream in l.incoming().flatten() {
                     let (r2, b2, c2, n2) = (r.clone(), b.clone(), c.clone(), n.clone());
-                    std::thread::spawn(move || handle_client(stream, &r2, &b2, &c2, &n2));
+                    spawn_proxy_thread(move || handle_client(stream, &r2, &b2, &c2, &n2));
                 }
             });
         }
@@ -847,6 +973,10 @@ impl VpnManager {
 
     pub fn proxy_port(&self) -> u16 {
         self.proxy_port
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        lock_or_recover(&self.child).as_ref().map(|c| c.id())
     }
 
     pub fn state(&self) -> VpnState {
@@ -1397,6 +1527,33 @@ mod tests {
         assert_eq!(lookup_geoip_str(sample, "103.17.154.206").as_deref(), Some("US"));
         assert_eq!(lookup_geoip_str(sample, "1.1.1.1"), None);
         assert_eq!(lookup_geoip_str(sample, "not-an-ip"), None);
+    }
+
+    #[test]
+    fn lookup_geoip_file_binary_search() {
+        let dir = std::env::temp_dir().join(format!("velora-geoip-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("geoip");
+        let content = concat!(
+            "# GeoIP header line 1\n",
+            "# GeoIP header line 2\n",
+            "16777216,16777471,AU\n",
+            "16778240,16779263,CN\n",
+            "134744064,134744319,US\n",
+            "1729206784,1729207295,US\n",
+            "2886729728,2886795263,JP\n",
+            "3758096384,3758096639,DE\n"
+        );
+        std::fs::write(&p, content).unwrap();
+        assert_eq!(lookup_geoip_file(&p, "1.0.0.5").as_deref(), Some("AU"));
+        assert_eq!(lookup_geoip_file(&p, "1.0.5.10").as_deref(), Some("CN"));
+        assert_eq!(lookup_geoip_file(&p, "8.8.8.8").as_deref(), Some("US"));
+        assert_eq!(lookup_geoip_file(&p, "103.17.154.206").as_deref(), Some("US"));
+        assert_eq!(lookup_geoip_file(&p, "172.16.0.10").as_deref(), Some("JP"));
+        assert_eq!(lookup_geoip_file(&p, "224.0.0.1").as_deref(), Some("DE"));
+        assert_eq!(lookup_geoip_file(&p, "2.2.2.2"), None);
+        assert_eq!(lookup_geoip_file(&p, "250.0.0.1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

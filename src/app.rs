@@ -515,6 +515,10 @@ pub struct App {
     /// Tooltip tab saat kursor diarahkan ke tab (id tab, kotak tab).
     pub(super) tab_tip: Option<(u64, RECT)>,
     minimized: bool,
+    min_at: Option<Instant>,
+    hist_saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hist_saved_at: Option<Instant>,
+    icons_all_loaded: bool,
     page_full: bool,
     user_full: bool,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
@@ -815,6 +819,10 @@ impl App {
             sugg_rx: None,
             tab_tip: None,
             minimized: false,
+            min_at: None,
+            hist_saving: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hist_saved_at: None,
+            icons_all_loaded: false,
             page_full: false,
             user_full: false,
             windowed: None,
@@ -895,9 +903,9 @@ impl App {
         }
         app.load_dls();
         app.load_exts();
-        app.load_icons();
+        app.load_icons(16);
         app.load_account();
-        app.mem = engine::memory_report(None);
+        app.mem = engine::memory_report(None, app.vpn.child_pid());
         app.set_edit_font();
         app.apply_mode();
         app
@@ -1175,9 +1183,15 @@ impl App {
                 if let Some(env) = &self.env {
                     engine::refresh_process_hosts(env);
                 }
-                self.mem = engine::memory_report(self.env.as_ref());
+                self.mem = engine::memory_report(self.env.as_ref(), self.vpn.child_pid());
             }
-            Page::History | Page::Bookmarks => self.rebuild_list_rows(),
+            Page::History => self.rebuild_list_rows(),
+            Page::Bookmarks => {
+                if !self.icons_all_loaded {
+                    self.load_icons(usize::MAX);
+                }
+                self.rebuild_list_rows();
+            }
             _ => {}
         }
         if let Some((li, ri, _)) = self.split_active() {
@@ -1577,6 +1591,7 @@ impl App {
         } else {
             self.vpn.stop();
             self.maybe_auto_clean_cache();
+            self.flush_history_sync();
             self.session_dirty = true;
             self.save_all();
             self.modals.push(Modal::Destroy);
@@ -2002,14 +2017,38 @@ impl App {
         self.save_all();
     }
 
+    /// Simpan `riwayat.json` secara sinkron (hanya saat aplikasi benar-benar keluar).
+    fn flush_history_sync(&mut self) {
+        if !self.private && self.history_dirty {
+            self.history_dirty =
+                !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
+            self.hist_saved_at = Some(Instant::now());
+        }
+    }
+
     fn save_all(&mut self) {
         if self.private {
             return;
         }
         self.save_place();
-        if self.history_dirty {
-            self.history_dirty =
-                !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
+        // Debounce 30 detik & tulis `riwayat.json` (bisa 5.000 entri) di background thread agar UI thread tidak pernah tersendat.
+        let hist_due = self.hist_saved_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+        if self.history_dirty
+            && hist_due
+            && self
+                .hist_saving
+                .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+                .is_ok()
+        {
+            self.history_dirty = false;
+            self.hist_saved_at = Some(Instant::now());
+            let dir = self.dir.clone();
+            let hist = self.history.clone();
+            let flag = self.hist_saving.clone();
+            std::thread::spawn(move || {
+                let _ = store::save(&dir, "riwayat.json", &hist);
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            });
         }
         if !self.session_dirty {
             return;
@@ -2039,18 +2078,29 @@ impl App {
         self.session_dirty = !ok;
     }
 
-    fn load_icons(&mut self) {
+    fn load_icons(&mut self, limit: usize) {
         if self.private {
             return;
         }
-        let hosts: std::collections::HashSet<String> = self.marks.iter().map(|b| host_of(&b.url).to_string()).collect();
-        for h in hosts {
-            if !self.icons.contains_key(&h) {
-                if let Some(img) = Image::from_file(&store::icon_file(&self.dir, &h)) {
-                    self.icons.insert(h, Rc::new(img));
+        let mut seen = std::collections::HashSet::new();
+        let mut loaded = 0usize;
+        for b in &self.marks {
+            if loaded >= limit {
+                self.icons_all_loaded = false;
+                return;
+            }
+            let h = host_of(&b.url);
+            if h.is_empty() || !seen.insert(h.to_string()) {
+                continue;
+            }
+            loaded += 1;
+            if !self.icons.contains_key(h) {
+                if let Some(img) = Image::from_file(&store::icon_file(&self.dir, h)) {
+                    self.icons.insert(h.to_string(), Rc::new(img));
                 }
             }
         }
+        self.icons_all_loaded = true;
     }
 
     fn visit(&mut self, i: usize) {
@@ -2393,6 +2443,7 @@ impl App {
                 self.cur().seen = Instant::now();
                 self.hide_suggest();
                 if min && !was_min {
+                    self.min_at = Some(Instant::now());
                     self.backbuf = None;
                     self.sidebuf = None;
                     self.partbuf = None;
@@ -2411,10 +2462,14 @@ impl App {
                         }
                     }
                     engine::trim_process();
+                    if let Some(pid) = self.vpn.child_pid() {
+                        engine::trim_pid(pid);
+                    }
                     self.trim_background_renderers(true, !any_av, self.set.gpu_mode == 0 && !any_av);
                     self.last_trim = Some(Instant::now());
                     self.trim_due = Some(Instant::now() + Duration::from_secs(2));
                 } else if !min && was_min {
+                    self.min_at = None;
                     if let Some(v) = &self.tabs[self.active].view {
                         v.set_low_memory(false);
                     }
@@ -2937,6 +2992,7 @@ impl App {
             Ev::ForceQuit => {
                 self.vpn.stop();
                 self.maybe_auto_clean_cache();
+                self.flush_history_sync();
                 self.session_dirty = true;
                 self.save_all();
                 self.modals.push(Modal::Destroy);
@@ -3496,7 +3552,7 @@ impl App {
                     }
                 }
                 let before = self.mem_total();
-                self.mem = engine::memory_report(self.env.as_ref());
+                self.mem = engine::memory_report(self.env.as_ref(), self.vpn.child_pid());
                 changed |= before != self.mem_total();
             }
         }
@@ -3520,18 +3576,19 @@ impl App {
         let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
         let split_pair = self.split_active().map(|(l, r, _)| (l, r));
         let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
+        let deep_min = self.minimized && self.min_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(60));
         let mut newly_slept = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if t.shown || t.audio || t.pip || t.downloads > 0 || t.loading {
+            if (!deep_min && t.shown) || t.audio || t.pip || t.downloads > 0 || t.loading {
                 t.seen = Instant::now();
                 continue;
             }
             let idle = t.seen.elapsed();
             let Some(v) = &mut t.view else { continue };
             if t.pinned {
-                // Tab tersemat tidak pernah dilepas (discard) diam-diam; bila sleep_pinned aktif, boleh ditidurkan (TrySuspend, tanpa reload).
-                if idle >= sleep {
-                    if self.set.sleep_pinned && !v.is_suspended() {
+                // Tab tersemat tidak pernah dilepas (discard) diam-diam; bila sleep_pinned aktif atau diminimize lama, boleh ditidurkan (TrySuspend, tanpa reload).
+                if deep_min || idle >= sleep {
+                    if (deep_min || self.set.sleep_pinned) && !v.is_suspended() {
                         v.suspend();
                         newly_slept = true;
                         changed = true;
@@ -3544,7 +3601,7 @@ impl App {
                 }
                 continue;
             }
-            if !v.is_suspended() && idle >= sleep {
+            if !v.is_suspended() && (deep_min || idle >= sleep) {
                 v.suspend();
                 newly_slept = true;
                 changed = true;

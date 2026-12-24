@@ -408,7 +408,12 @@ impl App {
         let split_both_web = split_pair.is_some_and(|(li, ri, _)| self.tabs[li].shown && self.tabs[ri].shown);
         let web = if split_pair.is_some() { split_both_web } else { self.tabs[self.active].shown };
         let top = self.chrome_h();
-        let h = if web && split_pair.is_none() { top } else { r.bottom };
+        let h = if web && split_pair.is_none() {
+            self.partbuf = None;
+            top
+        } else {
+            r.bottom
+        };
         if h == 0 {
             return;
         }
