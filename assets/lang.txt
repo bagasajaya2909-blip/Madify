@@ -617,3 +617,12 @@ Bersihkan riwayat lama (> 30 hari)|Auto-prune old history (> 30 days)|Limpiar hi
 Hapus otomatis riwayat kunjungan yang lebih lama dari 30 hari|Automatically remove browsing history older than 30 days|Elimina automáticamente el historial de más de 30 días|自动删除超过 30 天的浏览历史记录
 Dibisukan|Muted|Silenciada|已静音
 Tidak ada hasil yang cocok|No matching results|Sin resultados coincidentes|没有匹配的结果
+# Velora Browser 1.4.0 (IDM Refresh Download Address & Resume)
+Ganti tautan|Refresh link|Cambiar enlace|更换链接
+Ganti tautan unduhan|Refresh download address|Actualizar enlace de descarga|更换下载链接
+Tempel tautan baru untuk lanjut dari progres terakhir|Paste a new link to resume from your saved progress|Pega un nuevo enlace para continuar desde el progreso guardado|粘贴新链接以从当前进度继续下载
+Masukkan tautan HTTP/HTTPS yang valid.|Please enter a valid HTTP/HTTPS link.|Introduce un enlace HTTP/HTTPS válido.|请输入有效的 HTTP/HTTPS 链接。
+Unduhan sudah dibatalkan.|Download was already canceled.|La descarga ya se canceló.|下载已被取消。
+Jeda unduhan dulu sebelum mengganti tautan.|Pause the download first before refreshing the link.|Pausa la descarga antes de cambiar el enlace.|请先暂停下载再更换链接。
+Ukuran berkas di tautan baru tidak cocok|File size at the new link does not match|El tamaño del archivo en el nuevo enlace no coincide|新链接的文件大小不匹配
+Tautan baru tidak mendukung lanjut (Range)|The new link does not support resuming (Range)|El nuevo enlace no admite reanudación (Range)|新链接不支持断点续传（Range）

@@ -748,6 +748,7 @@ struct Shared {
     got: AtomicU64,
     active: AtomicU32,
     range_ok: AtomicBool,
+    need_verify: AtomicBool,
     paused: AtomicBool,
     canceled: AtomicBool,
     running_loop: AtomicBool,
@@ -790,6 +791,7 @@ impl Job {
             got: AtomicU64::new(0),
             active: AtomicU32::new(0),
             range_ok: AtomicBool::new(range_ok),
+            need_verify: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             canceled: AtomicBool::new(false),
             running_loop: AtomicBool::new(false),
@@ -827,6 +829,7 @@ impl Job {
             got: AtomicU64::new(got),
             active: AtomicU32::new(0),
             range_ok: AtomicBool::new(range_ok),
+            need_verify: AtomicBool::new(false),
             paused: AtomicBool::new(true),
             canceled: AtomicBool::new(false),
             running_loop: AtomicBool::new(false),
@@ -853,6 +856,30 @@ impl Job {
             *st = Status::Running;
         }
         self.spawn_runner();
+    }
+
+    /// Ganti tautan unduhan (ala IDM "Refresh Download Address") lalu lanjutkan dari progres `.part` tanpa mengulang dari 0%.
+    pub fn refresh_url(&self, new_url: String) -> Result<(), &'static str> {
+        let u = new_url.trim().to_string();
+        if (!u.starts_with("http://") && !u.starts_with("https://"))
+            || u.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err("Masukkan tautan HTTP/HTTPS yang valid.");
+        }
+        if self.shared.canceled.load(Ordering::Acquire) {
+            return Err("Unduhan sudah dibatalkan.");
+        }
+        if self.shared.running_loop.load(Ordering::Acquire) {
+            return Err("Jeda unduhan dulu sebelum mengganti tautan.");
+        }
+        *lock_or_recover(&self.shared.url) = u;
+        let target = lock_or_recover(&self.shared.path).clone();
+        save_sidecar(&self.shared, &target);
+        self.shared.need_verify.store(true, Ordering::Release);
+        self.shared.paused.store(false, Ordering::Release);
+        *lock_or_recover(&self.shared.status) = Status::Probing;
+        self.spawn_runner();
+        Ok(())
     }
 
     pub fn cancel(&self) {
@@ -938,6 +965,37 @@ fn save_sidecar(s: &Shared, target: &Path) {
 }
 
 fn run_job(s: &Arc<Shared>) {
+    // 0. Jika tautan baru saja diganti (Refresh Link), verifikasi ukuran & dukungan Range terlebih dahulu
+    //    agar berkas `.part` lama tetap aman dan dilanjutkan dari byte terakhir tanpa korup.
+    if s.need_verify.swap(false, Ordering::AcqRel) {
+        let cur_url = lock_or_recover(&s.url).clone();
+        *lock_or_recover(&s.status) = Status::Probing;
+        match probe_range(&cur_url, &s.cookie, &s.referer, 12_000) {
+            Ok(pr) => {
+                let old_total = s.total.load(Ordering::Relaxed);
+                if old_total > 0 && pr.total > 0 && pr.total != old_total {
+                    *lock_or_recover(&s.status) = Status::Error("Ukuran berkas di tautan baru tidak cocok".into());
+                    return;
+                }
+                if s.got.load(Ordering::Relaxed) > 0 && !pr.range_ok {
+                    *lock_or_recover(&s.status) = Status::Error("Tautan baru tidak mendukung lanjut (Range)".into());
+                    return;
+                }
+                *lock_or_recover(&s.url) = pr.final_url;
+                s.range_ok.store(pr.range_ok, Ordering::Relaxed);
+                if old_total == 0 && pr.total > 0 {
+                    s.total.store(pr.total, Ordering::Relaxed);
+                }
+                let target = lock_or_recover(&s.path).clone();
+                save_sidecar(s, &target);
+            }
+            Err(e) => {
+                *lock_or_recover(&s.status) = Status::Error(e);
+                return;
+            }
+        }
+    }
+
     // 1. Probe jika ukuran/Range belum diketahui.
     if s.total.load(Ordering::Relaxed) == 0 || lock_or_recover(&s.segs).is_empty() {
         let cur_url = lock_or_recover(&s.url).clone();
@@ -2244,6 +2302,109 @@ mod tests {
         assert_eq!(snap.got, 0);
         assert!(snap.segments.is_empty());
         assert!(!job.shared.range_ok.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_url_lanjut_dari_progres_tanpa_ulang() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicBool;
+        // Payload deterministik 64 KB
+        let payload: Vec<u8> = (0..65_536usize).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let fresh_saw_zero_range = Arc::new(AtomicBool::new(false));
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let p_srv = payload.clone();
+        let saw_zero = fresh_saw_zero_range.clone();
+        std::thread::spawn(move || {
+            for stream in srv.incoming().flatten() {
+                let p = p_srv.clone();
+                let sz_flag = saw_zero.clone();
+                std::thread::spawn(move || {
+                    let mut c = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                    });
+                    if path == "/wrongsize" {
+                        let body = b"small";
+                        let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = c.write_all(&body[..1]);
+                        return;
+                    }
+                    if path == "/fresh" {
+                        if let Some(r) = range.as_deref().and_then(|x| x.strip_prefix("bytes=")) {
+                            if let Some((a, b)) = r.split_once('-') {
+                                let start: usize = a.parse().unwrap_or(0);
+                                let end: usize = b.parse().unwrap_or(p.len() - 1).min(p.len() - 1);
+                                // Probe selalu 0-0; unduhan segmen lanjut harus mulai di >= 32768!
+                                if start == 0 && end > 0 {
+                                    sz_flag.store(true, Ordering::Relaxed);
+                                }
+                                let slice = &p[start..=end];
+                                let _ = write!(
+                                    c,
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    p.len(),
+                                    slice.len()
+                                );
+                                let _ = c.write_all(slice);
+                                return;
+                            }
+                        }
+                    }
+                    let _ = write!(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("velora-refresh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("arsip.bin");
+        // Simulasikan 50% pertama (0..32768) sudah selesai terunduh di `.part` + sidecar.
+        let mut part_bytes = vec![0u8; payload.len()];
+        part_bytes[..32_768].copy_from_slice(&payload[..32_768]);
+        std::fs::write(part_path(&target), &part_bytes).unwrap();
+        let sc = Sidecar {
+            url: format!("http://{addr}/expired"),
+            total: payload.len() as u64,
+            segments: vec![
+                Seg { start: 0, end: 32_767, done: 32_768, active: false },
+                Seg { start: 32_768, end: 65_535, done: 0, active: false },
+            ],
+        };
+        std::fs::write(sidecar_path(&target), serde_json::to_vec(&sc).unwrap()).unwrap();
+
+        let job = Job::from_saved(format!("http://{addr}/expired"), target.clone(), payload.len() as u64, 2);
+        assert_eq!(job.snapshot().got, 32_768);
+
+        // 1. Tautan baru dengan ukuran berbeda harus ditolak aman tanpa menghapus `.part`!
+        job.refresh_url(format!("http://{addr}/wrongsize")).unwrap();
+        for _ in 0..80 {
+            if matches!(job.snapshot().status, Status::Error(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(matches!(job.snapshot().status, Status::Error(_)));
+        assert!(part_path(&target).is_file());
+
+        // 2. Tautan baru yang valid melanjutkan tepat dari byte 32768 dan menghasilkan berkas utuh!
+        job.refresh_url(format!("http://{addr}/fresh")).unwrap();
+        for _ in 0..160 {
+            if job.snapshot().status == Status::Done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(job.snapshot().status, Status::Done);
+        assert!(!fresh_saw_zero_range.load(Ordering::Relaxed), "segmen awal tidak boleh diunduh ulang");
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

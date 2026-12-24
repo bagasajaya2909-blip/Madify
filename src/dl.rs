@@ -730,9 +730,35 @@ impl App {
                 self.dls.remove(i);
                 self.save_dls();
             }
+            6 if d.turbo.is_some() && !d.canceled && matches!(d.state, State::Paused | State::Stopped) => {
+                self.modals.push(Modal::RefreshDl(i));
+            }
             _ => {}
         }
         self.dl_poll();
+    }
+
+    /// Ganti tautan unduhan yang dijeda/gagal lalu lanjutkan dari progres `.part` tanpa mengulang dari 0%.
+    pub(super) fn dl_refresh_url(&mut self, i: usize, new_url: String) {
+        let u = new_url.trim().to_string();
+        let Some(d) = self.dls.get_mut(i) else { return };
+        let Some(job) = &d.turbo else { return };
+        match job.refresh_url(u.clone()) {
+            Ok(()) => {
+                d.url = u.clone();
+                d.host = host_of(&u).into();
+                d.err_msg.clear();
+                d.why = "";
+                d.marks.clear();
+                d.state = State::Run;
+                d.probing = true;
+                self.save_dls();
+                self.dl_poll();
+            }
+            Err(msg) => {
+                self.modals.push(Modal::Msg(tr(msg).into()));
+            }
+        }
     }
 
     /// Lebar pil unduhan di toolbar; 0 bila tidak ada unduhan pada sesi ini.
@@ -864,7 +890,7 @@ impl App {
             }
             self.card(&c, &r, 0.0);
             let d = &self.dls[i];
-            let (state, part, name, host, info, why, resumable, segs, conns, active_conns, is_yt, yt_tag, yt_subs) = (
+            let (state, part, name, host, info, why, resumable, has_turbo, canceled, segs, conns, active_conns, is_yt, yt_tag, yt_subs) = (
                 d.state,
                 d.part(),
                 d.name(),
@@ -872,6 +898,8 @@ impl App {
                 d.info(),
                 d.why,
                 d.can_resume,
+                d.turbo.is_some(),
+                d.canceled,
                 d.segments.clone(),
                 d.conns,
                 d.active_conns,
@@ -892,6 +920,9 @@ impl App {
                 acts.push(("\u{EA18}", "Tinjau", 5, true));
             } else if state == State::Stopped && resumable {
                 acts.push(("\u{E768}", "Lanjut", 1, true));
+            }
+            if has_turbo && !canceled && matches!(state, State::Paused | State::Stopped) && why != engine::DL_HELD {
+                acts.push(("\u{E72C}", "Ganti tautan", 6, false));
             }
             let mut end = r.right - s(16);
             for (g, label, what, main) in acts {

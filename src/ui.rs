@@ -108,8 +108,8 @@ enum Kind {
     Rename { edit: HWND, group: u8 },
     /// Dialog buat atau ganti nama ruang kerja (Workspace).
     WsEdit { edit: HWND, target: Option<usize> },
-    /// Dialog tambah tautan unduhan Turbo ala IDM.
-    AddDl { edit: HWND },
+    /// Dialog tambah atau ganti tautan unduhan Turbo ala IDM.
+    AddDl { edit: HWND, refresh_idx: Option<usize> },
     /// Dialog tambah domain ke daftar blokir iklan kustom.
     AddBlock { edit: HWND },
     /// Command Palette / Quick Tab Switcher.
@@ -2801,7 +2801,8 @@ impl App {
                 }
                 Modal::AskPerm(host, kind) => self.open_ask_perm(&host, &kind),
                 Modal::Msg(t) => self.open_ask(t, "Oke", None, false),
-                Modal::AddDl => self.open_add_dl(),
+                Modal::AddDl => self.open_add_dl(None),
+                Modal::RefreshDl(i) => self.open_add_dl(Some(i)),
                 Modal::ConfirmClose(id) => {
                     self.open_ask("Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?".into(), "Tutup tab", Some(Ev::ForceClose(id)), true)
                 }
@@ -3013,8 +3014,8 @@ impl App {
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
-    /// Dialog tambah tautan unduhan cepat (Turbo) ala IDM.
-    pub(super) fn open_add_dl(&mut self) {
+    /// Dialog tambah atau ganti tautan unduhan cepat (Turbo) ala IDM.
+    pub(super) fn open_add_dl(&mut self, refresh_idx: Option<usize>) {
         let (w, h) = (self.s(460), self.s(156));
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
@@ -3036,7 +3037,7 @@ impl App {
             let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
             let _ = SetWindowTheme(edit, theme, None);
         }
-        self.show_pop(Pop { kind: Kind::AddDl { edit }, sel: 1, tag: 0, w, h }, p);
+        self.show_pop(Pop { kind: Kind::AddDl { edit, refresh_idx }, sel: 1, tag: 0, w, h }, p);
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
@@ -3296,7 +3297,7 @@ impl App {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit } | Kind::AddBlock { edit } | Kind::Palette { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit, .. } | Kind::AddBlock { edit } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 Kind::AskPerm(_) => {
@@ -3422,13 +3423,17 @@ impl App {
             }
             return;
         }
-        if let Some(Kind::AddDl { edit }) = self.pop.as_ref().map(|p| &p.kind) {
-            let ed = *edit;
+        if let Some(Kind::AddDl { edit, refresh_idx }) = self.pop.as_ref().map(|p| &p.kind) {
+            let (ed, ridx) = (*edit, *refresh_idx);
             if at == 1 {
                 let url = win_text(ed);
                 self.close_pop();
                 if !url.trim().is_empty() {
-                    self.dl_add_url(url, String::new(), String::new(), None);
+                    if let Some(idx) = ridx {
+                        self.dl_refresh_url(idx, url);
+                    } else {
+                        self.dl_add_url(url, String::new(), String::new(), None);
+                    }
                 }
             } else {
                 self.close_pop();
@@ -3688,10 +3693,13 @@ impl App {
                     c.text(tr(if i == 1 { "Tambah" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
-            Kind::AddDl { .. } => {
+            Kind::AddDl { refresh_idx, .. } => {
+                let is_refresh = refresh_idx.is_some();
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
-                c.text(tr("Tambah unduhan Turbo"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
-                c.text(tr("Tautan berkas (HTTP/HTTPS)"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let title = if is_refresh { "Ganti tautan unduhan" } else { "Tambah unduhan Turbo" };
+                let sub = if is_refresh { "Tempel tautan baru untuk lanjut dari progres terakhir" } else { "Tautan berkas (HTTP/HTTPS)" };
+                c.text(tr(title), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
+                c.text(tr(sub), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
                 let box_r = rect(s(20), s(52), p.w - s(40), s(36));
                 c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
                 c.round(&box_r, s(10), op(k.field));
@@ -3706,7 +3714,8 @@ impl App {
                     } else {
                         c.round(rect_b, s(19), op(k.hover));
                     }
-                    c.text(tr(if i == 1 { "Unduh" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                    let ok = if is_refresh { "Lanjutkan" } else { "Unduh" };
+                    c.text(tr(if i == 1 { ok } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::Rename { .. } => {

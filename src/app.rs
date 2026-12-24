@@ -289,6 +289,7 @@ pub enum Modal {
     Meter,
     PickImage,
     AddDl,
+    RefreshDl(usize),
     Msg(String),
     ConfirmClose(u64),
     ConfirmQuit,
