@@ -571,7 +571,8 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
 /// - `ram_cache`: kecilkan cache disk/media/shader untuk mengurangi penulisan SSD
 /// - `proc_limit`: batasi jumlah proses renderer (0 = bawaan, 2/3/5 = berbagi proses agar hemat 100-250 MB RAM)
 /// - `gpu_mode`: 0 = Otomatis (GPU aktif saat butuh dengan cache program kecil 4 MB), 1 = Nonaktif (--disable-gpu)
-pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> String {
+/// - `proxy_port`: port router proxy lokal Velora VPN (`127.0.0.1:<port>`) agar VPN bisa ON/OFF & pindah negara live tanpa restart
+pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy_port: u16) -> String {
     let cache = if ram_cache {
         "--disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache"
     } else {
@@ -587,8 +588,13 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> St
     } else {
         " --gpu-program-cache-size-kb=4096"
     };
+    let proxy = if proxy_port > 0 {
+        format!(" --proxy-server=http://127.0.0.1:{proxy_port} --proxy-bypass-list=localhost;127.0.0.1;[::1]")
+    } else {
+        String::new()
+    };
     format!(
-        "{cache}{proc}{gpu} --process-per-site \
+        "{cache}{proc}{gpu}{proxy} --process-per-site \
          --js-flags=--optimize-for-size \
          --disable-background-networking --disable-component-update \
          --disable-domain-reliability --disable-sync --disable-breakpad \
@@ -597,7 +603,7 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> St
     )
 }
 
-pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mode: u8) -> Res<()> {
+pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy_port: u16) -> Res<()> {
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
@@ -611,11 +617,11 @@ pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mo
         let args = {
             #[cfg(debug_assertions)]
             {
-                std::env::var("VELORA_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode))
+                std::env::var("VELORA_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode, proxy_port))
             }
             #[cfg(not(debug_assertions))]
             {
-                chromium_args(ram_cache, proc_limit, gpu_mode)
+                chromium_args(ram_cache, proc_limit, gpu_mode, proxy_port)
             }
         };
         opts.set_additional_browser_arguments(args);
@@ -2505,23 +2511,26 @@ mod tests {
 
     #[test]
     fn chromium_args_ram_cache() {
-        let normal = chromium_args(false, 3, 0);
+        let normal = chromium_args(false, 3, 0, 18080);
         assert!(normal.contains("--disk-cache-size=104857600"));
         assert!(normal.contains("--media-cache-size=33554432"));
         assert!(!normal.contains("--disable-gpu-shader-disk-cache"));
         assert!(normal.contains("--renderer-process-limit=3"));
         assert!(normal.contains("--gpu-program-cache-size-kb=4096"));
         assert!(!normal.contains("--disable-gpu "));
+        assert!(normal.contains("--proxy-server=http://127.0.0.1:18080"));
+        assert!(normal.contains("--proxy-bypass-list=localhost;127.0.0.1;[::1]"));
         assert!(normal.contains("--process-per-site"));
         assert!(normal.contains("--js-flags=--optimize-for-size"));
         assert!(normal.contains("--disable-features="));
 
-        let ram = chromium_args(true, 0, 1);
+        let ram = chromium_args(true, 0, 1, 0);
         assert!(ram.contains("--disk-cache-size=1"));
         assert!(ram.contains("--media-cache-size=1"));
         assert!(ram.contains("--disable-gpu-shader-disk-cache"));
         assert!(!ram.contains("--renderer-process-limit="));
         assert!(ram.contains("--disable-gpu --disable-gpu-compositing"));
+        assert!(!ram.contains("--proxy-server="));
         assert!(!ram.contains("104857600"));
         assert!(ram.contains("--process-per-site"));
         assert!(ram.contains("--js-flags=--optimize-for-size"));

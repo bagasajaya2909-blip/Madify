@@ -112,6 +112,8 @@ enum Kind {
     AddDl { edit: HWND, refresh_idx: Option<usize> },
     /// Dialog tambah domain ke daftar blokir iklan kustom.
     AddBlock { edit: HWND },
+    /// Dialog atur proxy kustom (HTTP / SOCKS5) untuk Velora VPN.
+    VpnProxy { edit: HWND },
     /// Command Palette / Quick Tab Switcher.
     Palette { edit: HWND, items: Vec<Item> },
 }
@@ -225,10 +227,14 @@ impl App {
         if self.tabs.iter().any(|t| t.audio) { self.s(38) } else { 0 }
     }
 
+    fn vpn_w(&self) -> i32 {
+        self.s(90)
+    }
+
     pub(super) fn omni_rect(&self, w: i32) -> RECT {
         let x = self.s(166);
         let w = self.bar_w(w);
-        rect(x, self.s(47) - self.lift(), (w - x - self.s(162) - self.dl_pill_w(w) - self.ext_w() - self.audio_w()).max(self.s(60)), self.s(34))
+        rect(x, self.s(47) - self.lift(), (w - x - self.s(162) - self.dl_pill_w(w) - self.vpn_w() - self.ext_w() - self.audio_w()).max(self.s(60)), self.s(34))
     }
 
     pub(super) fn button(&mut self, c: &Canvas, r: RECT, glyph: &str, h: Hit, enabled: bool, color: Option<u32>) {
@@ -803,10 +809,11 @@ impl App {
 
         // Meter Api: isi pil mengikuti pemakaian memori
         let pw = self.dl_pill_w(w);
+        let vw = self.vpn_w();
         let ew = self.ext_w();
         let aw = self.audio_w();
         if aw > 0 {
-            let ax = w - s(152) - pw - ew - aw;
+            let ax = w - s(152) - pw - vw - ew - aw;
             let all_muted = self.tabs.iter().filter(|t| t.audio).all(|t| t.muted);
             self.button(
                 &c,
@@ -818,7 +825,7 @@ impl App {
             );
         }
         if ew > 0 {
-            let px = w - s(152) - pw - s(40);
+            let px = w - s(152) - pw - vw - s(40);
             let bar = self.ext_bar();
             let n = bar.len() as i32;
             for (idx, (i, on)) in bar.into_iter().enumerate() {
@@ -826,6 +833,45 @@ impl App {
                 self.paint_ext_pin(&c, rect(bx, y, s(34), s(34)), i, on);
             }
             self.button(&c, rect(px, y, s(34), s(34)), "\u{EA86}", Hit::Ext(0, super::ext::PUZZLE), true, None);
+        }
+        // Pil Velora VPN (ON/OFF & ganti negara live tanpa restart)
+        {
+            use crate::vpn::VpnState;
+            let vr = rect(w - s(152) - pw - vw, y + s(1), vw - s(8), s(32));
+            let g = self.glow(Hit::Vpn);
+            let st = self.vpn.state();
+            match st {
+                VpnState::Connected { ref loc, .. } => {
+                    c.round2(&inset(&vr, -(s(1) as f32 * g) as i32), s(16), ga, gb);
+                    let tag = if loc.is_empty() { "VPN".to_string() } else { format!("VPN · {loc}") };
+                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, 0xffffff, CENTER);
+                    c.text(&tag, &RECT { left: vr.left + s(25), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, 0xffffff, LEFT);
+                }
+                VpnState::Downloading | VpnState::Connecting(_) => {
+                    c.round(&vr, s(16), op(ac));
+                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
+                    let tag = match st {
+                        VpnState::Downloading => "VPN…".to_string(),
+                        VpnState::Connecting(p) => format!("VPN {p}%"),
+                        _ => "VPN…".to_string(),
+                    };
+                    c.text("\u{E774}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, ac, CENTER);
+                    c.text(&tag, &RECT { left: vr.left + s(25), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, ac, LEFT);
+                }
+                VpnState::Error(_) => {
+                    c.round(&vr, s(16), op(lerp(k.hover, 0xff6b6b, 0.55 + g * 0.35)));
+                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
+                    c.text("\u{E7BA}", &rect(vr.left + s(7), vr.top, s(18), s(32)), &self.fonts.tiny, 0xffa63a, CENTER);
+                    c.text("VPN !", &RECT { left: vr.left + s(26), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, 0xffa63a, LEFT);
+                }
+                VpnState::Off => {
+                    c.round(&vr, s(16), op(lerp(k.hover, ac, g * 0.6)));
+                    c.round(&inset(&vr, 1), s(15), op(lerp(k.field, k.hover, g)));
+                    c.text("\u{E774}", &rect(vr.left + s(11), vr.top, s(18), s(32)), &self.fonts.tiny, if g > 0.0 { ac } else { k.dim }, CENTER);
+                    c.text("VPN", &RECT { left: vr.left + s(32), top: vr.top, right: vr.right - s(6), bottom: vr.bottom }, &self.fonts.small, if g > 0.0 { k.text } else { k.dim }, LEFT);
+                }
+            }
+            self.hits.push((vr, Hit::Vpn));
         }
         if pw > 0 {
             self.paint_dl_pill(&c, rect(w - s(152) - pw, y + s(1), pw - s(8), s(32)));
@@ -2760,6 +2806,68 @@ impl App {
                         self.open_menu(v, 340, 15, Some(Hit::AudioCtl));
                     }
                 }
+                Modal::VpnMenu => {
+                    use crate::vpn::VpnState;
+                    let st = self.vpn.state();
+                    let header = match &st {
+                        VpnState::Connected { ip, loc } if !loc.is_empty() => trf("VPN Aktif · {} ({})", &[ip, loc]),
+                        VpnState::Connected { ip, .. } => trf("VPN Aktif · {}", &[ip]),
+                        VpnState::Connecting(p) => trf("Menghubungkan VPN… {}%", &[p]),
+                        VpnState::Downloading => tr("Mengunduh mesin VPN (~23 MB)…").into(),
+                        VpnState::Error(e) => trf("Galat VPN: {}", &[e]),
+                        VpnState::Off => tr("Velora VPN Nonaktif").into(),
+                    };
+                    let mut v = vec![
+                        Item { look: Look::Row, glyph: "\u{E774}", text: header, key: "", on: false, ev: None },
+                        item(
+                            if st.is_active() { "\u{E7E8}" } else { "\u{E774}" },
+                            if st.is_active() { "Matikan VPN" } else { "Nyalakan Velora VPN" },
+                            if st.is_active() { "ON" } else { "OFF" },
+                            Some(Ev::VpnToggle),
+                        ),
+                        sep(),
+                    ];
+                    let has_custom = !self.set.vpn_proxy.trim().is_empty();
+                    for (code, name) in crate::vpn::COUNTRIES {
+                        let chosen = !has_custom && self.set.vpn_country.eq_ignore_ascii_case(code);
+                        let key = match code {
+                            "" => "AUTO",
+                            "sg" => "SG",
+                            "jp" => "JP",
+                            "us" => "US",
+                            "nl" => "NL",
+                            "de" => "DE",
+                            "gb" => "GB",
+                            "fr" => "FR",
+                            "ca" => "CA",
+                            "ch" => "CH",
+                            _ => "",
+                        };
+                        v.push(Item {
+                            look: Look::Row,
+                            glyph: "\u{E774}",
+                            text: tr(name).into(),
+                            key: if chosen { "" } else { key },
+                            on: chosen,
+                            ev: Some(Ev::VpnCountry(code.into())),
+                        });
+                    }
+                    v.push(sep());
+                    v.push(Item {
+                        look: Look::Row,
+                        glyph: "\u{E703}",
+                        text: tr("Proxy kustom (HTTP / SOCKS5)…").into(),
+                        key: "",
+                        on: has_custom,
+                        ev: Some(Ev::VpnOpenProxy),
+                    });
+                    if has_custom {
+                        v.push(item("\u{E74D}", "Hapus proxy kustom", "", Some(Ev::VpnClearCustom)));
+                    }
+                    v.push(item("\u{E721}", "Cek IP saya", "", Some(Ev::OpenTab(0, "https://www.cloudflare.com/cdn-cgi/trace".into()))));
+                    self.open_menu(v, 340, 16, Some(Hit::Vpn));
+                }
+                Modal::VpnProxy => self.open_vpn_proxy(),
                 Modal::AddBlockDomain => self.open_add_block(),
                 Modal::Palette => self.open_palette(),
                 Modal::ExtMenu => {
@@ -3068,6 +3176,36 @@ impl App {
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
+    /// Dialog atur proxy kustom (HTTP / SOCKS5) untuk Velora VPN.
+    pub(super) fn open_vpn_proxy(&mut self) {
+        let (w, h) = (self.s(460), self.s(156));
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let p = POINT { x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2 };
+        let inst = HINSTANCE(unsafe { GetWindowLongPtrW(self.menu, GWLP_HINSTANCE) } as *mut _);
+        let edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("EDIT"), None,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                self.s(26), self.s(58), w - self.s(52), self.s(24),
+                Some(self.menu), None, Some(inst), None,
+            ).unwrap_or_default()
+        };
+        if edit.0.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.ui.0 .0 as usize)), Some(LPARAM(1)));
+            let theme = if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+            let _ = SetWindowTheme(edit, theme, None);
+            if !self.set.vpn_proxy.is_empty() {
+                let _ = SetWindowTextW(edit, &HSTRING::from(self.set.vpn_proxy.as_str()));
+            }
+        }
+        self.show_pop(Pop { kind: Kind::VpnProxy { edit }, sel: 1, tag: 0, w, h }, p);
+        let _ = unsafe { SetFocus(Some(edit)) };
+    }
+
     fn open_ask(&mut self, text: String, ok: &'static str, ev: Option<Ev>, cancel: bool) {
         let text = tr(&text).to_string();
         let w = self.s(430);
@@ -3222,7 +3360,8 @@ impl App {
             }
         }
         // 2. Perintah cepat
-        let cmds: [(&str, &str, &str, Ev); 17] = [
+        let cmds: [(&str, &str, &str, Ev); 18] = [
+            ("\u{E774}", "Velora VPN", "", Ev::VpnToggle),
             ("\u{F246}", "Split View", "Ctrl+Shift+S", Ev::Cmd(Cmd::Split)),
             ("\u{E718}", "Sematkan / lepas tab", "Alt+Shift+P", Ev::Cmd(Cmd::PinTab)),
             ("\u{E8BB}", "Tutup tab duplikat", "", Ev::Cmd(Cmd::CloseDupes)),
@@ -3272,7 +3411,7 @@ impl App {
     fn show_pop(&mut self, pop: Pop, p: POINT) {
         let (w, h) = (pop.w, pop.h);
         // Dialog dengan kotak EDIT jangan ditangkap tetikusnya, supaya kotaknya bisa diklik.
-        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::Palette { .. });
+        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. } | Kind::Palette { .. });
         self.hide_suggest();
         self.pop = Some(pop);
         unsafe {
@@ -3297,7 +3436,7 @@ impl App {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit, .. } | Kind::AddBlock { edit } | Kind::Palette { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::WsEdit { edit, .. } | Kind::AddDl { edit, .. } | Kind::AddBlock { edit } | Kind::VpnProxy { edit } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 Kind::AskPerm(_) => {
@@ -3328,7 +3467,7 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
-            Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } => {
+            Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
@@ -3453,6 +3592,19 @@ impl App {
             }
             return;
         }
+        if let Some(Kind::VpnProxy { edit }) = self.pop.as_ref().map(|p| &p.kind) {
+            let ed = *edit;
+            if at == 1 {
+                let raw = win_text(ed);
+                self.close_pop();
+                if !raw.trim().is_empty() {
+                    post(Ev::VpnCustom(raw));
+                }
+            } else {
+                self.close_pop();
+            }
+            return;
+        }
         if let Some(Kind::Rename { edit, group }) = self.pop.as_ref().map(|p| &p.kind) {
             let (ed, g) = (*edit, *group);
             if at == 1 {
@@ -3494,7 +3646,7 @@ impl App {
             VK_ESCAPE => return self.close_pop(),
             VK_RETURN => {
                 // Saat mengetik di dialog input, Enter selalu mengonfirmasi tombol utama (1) meski panah sempat tersentuh.
-                let sel = if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. }) {
+                let sel = if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. }) {
                     1
                 } else {
                     p.sel
@@ -3505,7 +3657,7 @@ impl App {
                 return;
             }
             VK_SPACE => {
-                if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::Palette { .. }) {
+                if matches!(p.kind, Kind::WsEdit { .. } | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. } | Kind::Palette { .. }) {
                     return;
                 }
                 let sel = p.sel;
@@ -3528,7 +3680,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AskPerm(_) | Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. } => p.sel = 1 - p.sel.clamp(0, 1),
                 Kind::Palette { items, .. } => {
                     let n = items.len() as i32;
                     if n > 0 {
@@ -3691,6 +3843,27 @@ impl App {
                         c.round(rect_b, s(19), op(k.hover));
                     }
                     c.text(tr(if i == 1 { "Tambah" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                }
+            }
+            Kind::VpnProxy { .. } => {
+                c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);
+                c.text(tr("Proxy kustom VPN"), &rect(s(20), s(14), p.w - s(40), s(26)), &self.fonts.title, k.text, LEFT);
+                c.text(tr("Contoh: socks5://127.0.0.1:1080 atau http://host:8080"), &rect(s(22), s(36), p.w - s(40), s(16)), &self.fonts.small, k.dim, LEFT);
+                let box_r = rect(s(20), s(52), p.w - s(40), s(36));
+                c.round(&inset(&box_r, -1), s(11), op(lerp(k.hover, self.ac(), 0.55)));
+                c.round(&box_r, s(10), op(k.field));
+                let b = self.ask_buttons(p);
+                for (i, rect_b) in b.iter().enumerate() {
+                    let on = p.sel == i as i32;
+                    if on {
+                        c.round2(&inset(rect_b, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                    }
+                    if i == 1 {
+                        c.round2(rect_b, s(19), ga, gb);
+                    } else {
+                        c.round(rect_b, s(19), op(k.hover));
+                    }
+                    c.text(tr(if i == 1 { "Hubungkan" } else { "Batal" }), rect_b, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
             }
             Kind::AddDl { refresh_idx, .. } => {

@@ -626,3 +626,36 @@ Unduhan sudah dibatalkan.|Download was already canceled.|La descarga ya se cance
 Jeda unduhan dulu sebelum mengganti tautan.|Pause the download first before refreshing the link.|Pausa la descarga antes de cambiar el enlace.|请先暂停下载再更换链接。
 Ukuran berkas di tautan baru tidak cocok|File size at the new link does not match|El tamaño del archivo en el nuevo enlace no coincide|新链接的文件大小不匹配
 Tautan baru tidak mendukung lanjut (Range)|The new link does not support resuming (Range)|El nuevo enlace no admite reanudación (Range)|新链接不支持断点续传（Range）
+# Velora Browser 1.5.0 (Velora VPN)
+Velora VPN|Velora VPN|Velora VPN|Velora VPN
+Velora VPN Nonaktif|Velora VPN Off|Velora VPN desactivada|Velora VPN 已关闭
+Mengunduh mesin VPN (~23 MB)…|Downloading VPN engine (~23 MB)…|Descargando motor VPN (~23 MB)…|正在下载 VPN 引擎（约 23 MB）…
+Menghubungkan VPN… {}%|Connecting VPN… {}%|Conectando VPN… {}%|正在连接 VPN… {}%
+VPN Aktif · {} ({})|VPN Active · {} ({})|VPN activa · {} ({})|VPN 已连接 · {} ({})
+VPN Aktif · {}|VPN Active · {}|VPN activa · {}|VPN 已连接 · {}
+Galat VPN: {}|VPN Error: {}|Error de VPN: {}|VPN 错误：{}
+Nyalakan Velora VPN|Turn on Velora VPN|Activar Velora VPN|开启 Velora VPN
+Matikan VPN|Turn off VPN|Desactivar VPN|关闭 VPN
+Proxy kustom (HTTP / SOCKS5)…|Custom proxy (HTTP / SOCKS5)…|Proxy personalizado (HTTP / SOCKS5)…|自定义代理 (HTTP / SOCKS5)…
+Hapus proxy kustom|Remove custom proxy|Eliminar proxy personalizado|移除自定义代理
+Cek IP saya|Check my IP|Comprobar mi IP|检查我的 IP
+Proxy kustom VPN|Custom VPN proxy|Proxy VPN personalizado|自定义 VPN 代理
+Contoh: socks5://127.0.0.1:1080 atau http://host:8080|Example: socks5://127.0.0.1:1080 or http://host:8080|Ejemplo: socks5://127.0.0.1:1080 o http://host:8080|示例：socks5://127.0.0.1:1080 或 http://host:8080
+Hubungkan|Connect|Conectar|连接
+Otomatis (Tercepat)|Automatic (Fastest)|Automático (Más rápido)|自动（最快）
+Singapura|Singapore|Singapur|新加坡
+Jepang|Japan|Japón|日本
+Amerika Serikat|United States|Estados Unidos|美国
+Belanda|Netherlands|Países Bajos|荷兰
+Jerman|Germany|Alemania|德国
+Inggris|United Kingdom|Reino Unido|英国
+Prancis|France|Francia|法国
+Kanada|Canada|Canadá|加拿大
+Swiss|Switzerland|Suiza|瑞士
+Router proxy lokal gagal dibuat|Failed to start local proxy router|No se pudo iniciar el enrutador proxy local|无法启动本地代理路由器
+Format proxy tidak valid. Contoh: socks5://127.0.0.1:1080 atau http://host:8080|Invalid proxy format. Example: socks5://127.0.0.1:1080 or http://host:8080|Formato de proxy no válido. Ejemplo: socks5://127.0.0.1:1080 o http://host:8080|代理格式无效。示例：socks5://127.0.0.1:1080 或 http://host:8080
+Skema proxy harus http:// atau socks5://|Proxy scheme must be http:// or socks5://|El esquema del proxy debe ser http:// o socks5://|代理协议必须是 http:// 或 socks5://
+Format IPv6 proxy tidak valid|Invalid IPv6 proxy format|Formato IPv6 de proxy no válido|无效的 IPv6 代理格式
+Sertakan nomor port, contoh: host:8080|Include a port number, e.g. host:8080|Incluye un número de puerto, ej.: host:8080|请包含端口号，例如 host:8080
+Nama host proxy kosong|Proxy host is empty|El host del proxy está vacío|代理主机名为空
+Nomor port proxy tidak valid|Invalid proxy port number|Número de puerto de proxy no válido|代理端口号无效

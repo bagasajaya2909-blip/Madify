@@ -252,6 +252,12 @@ pub enum Ev {
     BackupProfile(PathBuf),
     RestoreProfile(PathBuf),
     PickImportBookmarks,
+    /// Velora VPN: nyalakan/matikan, ganti negara, atau pakai proxy kustom (HTTP/SOCKS5) secara langsung.
+    VpnToggle,
+    VpnCountry(String),
+    VpnCustom(String),
+    VpnClearCustom,
+    VpnOpenProxy,
 }
 
 pub enum Modal {
@@ -272,6 +278,8 @@ pub enum Modal {
     ClosedMenu,
     ToolsMenu,
     AudioMenu,
+    VpnMenu,
+    VpnProxy,
     AddBlockDomain,
     Palette,
     ExtMenu,
@@ -307,7 +315,7 @@ enum Hit {
     Downloads, PickDns, Upgrade, NoNews, ShieldUpgrade, NoShieldNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize),
     CustomBlockDel(usize), AddCustomBlock, AudioCtl, Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media,
+    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media, Vpn,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -590,6 +598,8 @@ pub struct App {
     list_rows: Vec<usize>,
     /// Split View: (id tab kiri, id tab kanan, rasio kiri 0.25..0.75).
     split: Option<(u64, u64, f32)>,
+    /// Velora VPN: router proxy lokal + terowongan terenkripsi Tor / Proxy Kustom.
+    pub(super) vpn: crate::vpn::VpnManager,
 }
 
 pub fn post(ev: Ev) {
@@ -874,6 +884,7 @@ impl App {
             list_filter: String::new(),
             list_rows: Vec::new(),
             split: None,
+            vpn: crate::vpn::VpnManager::new(),
         };
         lang::set(app.set.lang);
         if !app.private {
@@ -1204,7 +1215,7 @@ impl App {
             }
         } else if !self.env_creating {
             self.env_creating = true;
-            if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache, self.set.proc_limit, self.set.gpu_mode) {
+            if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache, self.set.proc_limit, self.set.gpu_mode, self.vpn.proxy_port()) {
                 self.env_failed(&e);
             }
         }
@@ -1229,7 +1240,7 @@ impl App {
         self.env = None;
         self.env_creating = true;
         self.ram_cache_changed = false;
-        if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache, self.set.proc_limit, self.set.gpu_mode) {
+        if let Err(e) = engine::create_env(&self.dir, &self.dns_url(), self.set.ram_cache, self.set.proc_limit, self.set.gpu_mode, self.vpn.proxy_port()) {
             self.env_failed(&e);
         }
     }
@@ -1561,6 +1572,7 @@ impl App {
         if self.tabs.iter().any(|t| t.downloads > 0) {
             self.modals.push(Modal::ConfirmQuit);
         } else {
+            self.vpn.stop();
             self.maybe_auto_clean_cache();
             self.session_dirty = true;
             self.save_all();
@@ -2920,6 +2932,7 @@ impl App {
             Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::PickImportBookmarks => self.modals.push(Modal::PickImportBookmarks),
             Ev::ForceQuit => {
+                self.vpn.stop();
                 self.maybe_auto_clean_cache();
                 self.session_dirty = true;
                 self.save_all();
@@ -2990,6 +3003,40 @@ impl App {
                     }
                 }
             }
+            Ev::VpnToggle => {
+                if self.vpn.state().is_active() {
+                    self.vpn.stop();
+                } else if !self.set.vpn_proxy.trim().is_empty() {
+                    let raw = self.set.vpn_proxy.clone();
+                    if let Err(e) = self.vpn.start_custom(&raw, self.hwnd.0 as isize) {
+                        self.modals.push(Modal::Msg(tr(e).into()));
+                    }
+                } else {
+                    self.vpn.start_tor(self.dir.clone(), self.set.vpn_country.clone(), self.hwnd.0 as isize);
+                }
+            }
+            Ev::VpnCountry(cc) => {
+                self.set.vpn_country = cc.clone();
+                self.set.vpn_proxy.clear();
+                self.save_settings();
+                self.vpn.start_tor(self.dir.clone(), cc, self.hwnd.0 as isize);
+            }
+            Ev::VpnCustom(raw) => {
+                let cleaned = raw.trim().to_string();
+                match self.vpn.start_custom(&cleaned, self.hwnd.0 as isize) {
+                    Ok(()) => {
+                        self.set.vpn_proxy = cleaned;
+                        self.save_settings();
+                    }
+                    Err(e) => self.modals.push(Modal::Msg(tr(e).into())),
+                }
+            }
+            Ev::VpnClearCustom => {
+                self.set.vpn_proxy.clear();
+                self.save_settings();
+                self.vpn.stop();
+            }
+            Ev::VpnOpenProxy => self.modals.push(Modal::VpnProxy),
         }
         self.sync();
         self.drive();
@@ -3928,6 +3975,7 @@ impl App {
             Hit::DlQueue => self.cycle_dl_queue(),
             Hit::DlSort => self.toggle_dl_auto_sort(),
             Hit::Media => self.modals.push(Modal::MediaMenu),
+            Hit::Vpn => self.modals.push(Modal::VpnMenu),
             Hit::Workspace => self.modals.push(Modal::WsMenu),
             Hit::Nav(i) => {
                 self.section = i;
