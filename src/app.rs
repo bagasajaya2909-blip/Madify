@@ -436,7 +436,7 @@ impl Fonts {
     }
 }
 
-type ShieldUpdate = Result<(usize, std::collections::HashSet<String>), String>;
+type ShieldUpdate = Result<(usize, std::collections::HashSet<Box<str>>), String>;
 
 pub struct App {
     hwnd: HWND,
@@ -559,6 +559,7 @@ pub struct App {
     fetching: bool,
     upd: Option<std::sync::mpsc::Receiver<update::Msg>>,
     shield_rx: Option<std::sync::mpsc::Receiver<ShieldUpdate>>,
+    shield_load_rx: Option<std::sync::mpsc::Receiver<std::collections::HashSet<Box<str>>>>,
     shield_check_rx: Option<std::sync::mpsc::Receiver<bool>>,
     shield_checked: Option<Instant>,
     pub(super) shield_news: bool,
@@ -705,7 +706,20 @@ impl App {
         engine::set_allowlist(&allowlist);
         let custom_block: Vec<String> = load(&dir, "custom_block.json").unwrap_or_default();
         engine::set_custom_block(&custom_block);
-        engine::set_community_block(store::load_shield_hosts(&dir));
+        // Muat shield_hosts.txt (~55 rb domain) di thread latar agar jendela tampil seketika.
+        let shield_load_rx = if dir.join(store::SHIELD_FILE).is_file() {
+            let (stx, srx) = std::sync::mpsc::channel();
+            let sdir = dir.clone();
+            let shwnd = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let set = store::load_shield_hosts(&sdir);
+                let _ = stx.send(set);
+                let _ = unsafe { PostMessageW(Some(HWND(shwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+            });
+            Some(srx)
+        } else {
+            None
+        };
         let perms: Vec<store::SitePerm> = load(&dir, "permissions.json").unwrap_or_default();
         engine::set_site_perms(&perms);
         let dark_sites: Vec<String> = load(&dir, "dark_sites.json").unwrap_or_default();
@@ -828,6 +842,7 @@ impl App {
             fetching: false,
             upd: None,
             shield_rx: None,
+            shield_load_rx,
             shield_check_rx: None,
             shield_checked: None,
             shield_news: false,
@@ -1246,6 +1261,16 @@ impl App {
     }
 
     fn poll_shield_update(&mut self) {
+        if let Some(set) = self.shield_load_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.shield_load_rx = None;
+            let has = !set.is_empty();
+            engine::set_community_block(set);
+            if has && self.set.adblock {
+                for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                    v.attach_community_filter();
+                }
+            }
+        }
         if let Some(has_upd) = self.shield_check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.shield_check_rx = None;
             if has_upd && self.set.adblock {
@@ -1271,6 +1296,20 @@ impl App {
                 self.modals.push(Modal::Msg(trf("Gagal memperbarui daftar filter: {}", &[&e])));
             }
         }
+    }
+
+    /// Bersihkan cache disk & cache GPU tanpa keluar dari akun yang sedang login.
+    pub(super) fn clear_cache(&mut self) {
+        if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
+            v.clear_cache_only();
+        } else {
+            store::clear_offline_cache(&self.dir);
+        }
+        engine::trim_process();
+        let any_av = self.tabs.iter().any(|t| t.audio || t.pip);
+        let trim_gpu = self.set.gpu_mode == 0 && !self.visible_needs_gpu();
+        self.trim_background_renderers(false, !any_av, trim_gpu);
+        self.modals.push(Modal::Msg(tr("Cache dibersihkan. Semua akun tetap login.").into()));
     }
 
     /// Jalankan pekerjaan pembaruan di thread lain; hasilnya datang lewat WM_UPDATE.
@@ -2065,7 +2104,7 @@ impl App {
                     let img = img.map(Rc::new);
                     if let Some(m) = &img {
                         if !self.icons.contains_key(&host) {
-                            while self.icons.len() >= 200 {
+                            while self.icons.len() >= 96 {
                                 if let Some(old) = self.icon_order.pop_front() {
                                     self.icons.remove(&old);
                                 } else {
@@ -2076,13 +2115,13 @@ impl App {
                         }
                         self.icons.insert(host.clone(), m.clone());
                     }
-                    // Simpan logo situs agar bookmark tetap berlogo setelah Madify dibuka ulang.
-                    if !self.private && !bytes.is_empty() {
+                    // Simpan logo situs agar bookmark tetap berlogo setelah Velora dibuka ulang.
+                    if !self.private && !bytes.is_empty() && bytes.len() <= 65_536 {
                         if self.marks.iter().any(|b| host_of(&b.url) == host) {
                             let _ = std::fs::write(store::icon_file(&self.dir, &host), &bytes);
                         }
                         if !self.fav_bytes.contains_key(&host) {
-                            while self.fav_bytes.len() >= 60 {
+                            while self.fav_bytes.len() >= 24 {
                                 if let Some(old) = self.fav_order.pop_front() {
                                     self.fav_bytes.remove(&old);
                                 } else {
@@ -3604,6 +3643,7 @@ impl App {
     fn hide_suggest(&mut self) {
         self.sugg.clear();
         self.sugg_sel = -1;
+        *self.suggbuf.borrow_mut() = None;
         let _ = unsafe { ShowWindow(self.popup, SW_HIDE) };
     }
 

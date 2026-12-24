@@ -1046,17 +1046,34 @@ pub fn parse_filter_hosts(raw: &str) -> Vec<String> {
     out
 }
 
-/// Muat daftar domain Velora Shield dari disk ke HashSet (O(1) lookup).
-pub fn load_shield_hosts(dir: &Path) -> std::collections::HashSet<String> {
+/// Muat daftar domain Velora Shield dari disk ke HashSet<Box<str>> (O(1) lookup, hemat RAM).
+pub fn load_shield_hosts(dir: &Path) -> std::collections::HashSet<Box<str>> {
     let Ok(raw) = std::fs::read_to_string(dir.join(SHIELD_FILE)) else {
         return std::collections::HashSet::new();
     };
-    parse_filter_hosts(&raw).into_iter().collect()
+    parse_filter_hosts(&raw).into_iter().map(String::into_boxed_str).collect()
+}
+
+/// Hapus folder cache sementara WebView2 saat mesin tidak berjalan (cookie & login tetap utuh).
+pub fn clear_offline_cache(dir: &Path) {
+    let eb = dir.join("mesin").join("EBWebView");
+    let def = eb.join("Default");
+    for p in [
+        def.join("Cache"),
+        def.join("Code Cache"),
+        def.join("GPUCache"),
+        def.join("DawnWebGPUCache"),
+        def.join("DawnGraphiteCache"),
+        eb.join("GPUPersistentCache"),
+        eb.join("ShaderCache"),
+    ] {
+        let _ = std::fs::remove_dir_all(p);
+    }
 }
 
 /// Unduh & perbarui daftar filter komunitas ringan (~1–2 MB) secara atomik ke `shield_hosts.txt`.
-pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSet<String>), String> {
-    let mut set = std::collections::HashSet::new();
+pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSet<Box<str>>), String> {
+    let mut set: std::collections::HashSet<Box<str>> = std::collections::HashSet::new();
     let mut ok_sources = 0usize;
     let mut last_err = String::new();
     for &url in SHIELD_SOURCES {
@@ -1064,7 +1081,7 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
             Ok(bytes) => {
                 if let Ok(text) = std::str::from_utf8(&bytes) {
                     for dom in parse_filter_hosts(text) {
-                        set.insert(dom);
+                        set.insert(dom.into_boxed_str());
                     }
                     ok_sources += 1;
                 }
@@ -1076,7 +1093,7 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
         return Err(if last_err.is_empty() { "Daftar filter kosong".into() } else { last_err });
     }
     let rev = fetch_shield_remote_rev();
-    let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+    let mut sorted: Vec<&str> = set.iter().map(|s| s.as_ref()).collect();
     sorted.sort_unstable();
     let mut body = String::with_capacity(sorted.len() * 20);
     body.push_str("# Velora Shield community filter list (Peter Lowe + HaGeZi Light)\n");

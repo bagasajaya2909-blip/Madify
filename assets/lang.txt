@@ -599,3 +599,8 @@ Perbarui daftar blokir iklan & YouTube (~1–2 MB, langsung aktif tanpa restart)
 {} domain aktif · Pembaruan filter tersedia|{} domains active · Filter update available|{} dominios activos · Actualización disponible|已启用 {} 个域名 · 有可用更新
 # Velora Browser 1.1.2 (Compact Main Menu)
 Alat lainnya|More tools|Más herramientas|更多工具
+# Velora Browser 1.2.0 (Performance & Cache Optimization)
+Bersihkan cache (tetap login)|Clear cache (keep logins)|Limpiar caché (mantener sesiones)|清理缓存（保持登录）
+Hapus cache web & GPU tanpa keluar dari akun yang sedang login|Clear web & GPU cache without signing out of your accounts|Borra la caché web y GPU sin cerrar tus sesiones|清理网页和 GPU 缓存，不会退出已登录账号
+Bersihkan|Clear|Limpiar|清理
+Cache dibersihkan. Semua akun tetap login.|Cache cleared. All accounts stay signed in.|Caché limpiada. Todas tus sesiones siguen activas.|缓存已清理，所有账号保持登录状态。

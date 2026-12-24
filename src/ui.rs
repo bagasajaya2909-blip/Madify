@@ -1468,6 +1468,8 @@ impl App {
                 y += rh + gap;
                 self.toggle_row(&c, row(y), "\u{E950}", "Hemat tulis SSD (cache di RAM)", "Simpan cache di RAM untuk kurangi penulisan SSD (berlaku setelah mulai ulang)", 11);
                 y += rh + gap;
+                self.button_row(&c, row(y), "\u{E74D}", "Bersihkan cache (tetap login)", "Hapus cache web & GPU tanpa keluar dari akun yang sedang login", "Bersihkan", 15, false);
+                y += rh + gap;
                 if self.env.is_some() && self.ram_cache_changed {
                     self.button_row(&c, row(y), "\u{E72C}", "Mulai ulang mesin untuk menerapkan perubahan performa", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
                     y += rh + gap;
@@ -2083,6 +2085,7 @@ impl App {
                 12 => self.modals.push(Modal::PickBackupOpen),
                 13 => self.open_new("https://github.com/madriztra/Madify-Source"),
                 14 => self.start_shield_update(),
+                15 => self.clear_cache(),
                 _ => self.handle(Ev::Douse),
             },
         }
@@ -3214,6 +3217,7 @@ impl App {
         if self.pop.is_some() {
             let _ = unsafe { ReleaseCapture() };
         }
+        *self.popbuf.borrow_mut() = None;
         if let Some(p) = self.pop.take() {
             match &p.kind {
                 Kind::AddMark { title, url, .. } => unsafe {

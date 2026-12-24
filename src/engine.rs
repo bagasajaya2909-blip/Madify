@@ -36,8 +36,8 @@ thread_local! {
     static SITE_PERMS: RefCell<HashMap<(String, String), bool>> = RefCell::new(HashMap::new());
     /// Domain blokir iklan kustom buatan pengguna.
     static CUSTOM_BLOCK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// Daftar domain filter komunitas ringan (Velora Shield, O(1) lookup).
-    static COMMUNITY_BLOCK: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Daftar domain filter komunitas ringan (Velora Shield, O(1) lookup dengan Box<str> hemat RAM).
+    static COMMUNITY_BLOCK: RefCell<HashSet<Box<str>>> = RefCell::new(HashSet::new());
     /// Pengaturan privasi mesin: (tracking_level 0..=3, autofill, save_pass, status_bar).
     pub static PRIVACY: Cell<(u8, bool, bool, bool)> = const { Cell::new((2, true, true, true)) };
 }
@@ -46,7 +46,7 @@ pub fn set_custom_block(hosts: &[String]) {
     CUSTOM_BLOCK.with(|c| *c.borrow_mut() = hosts.to_vec());
 }
 
-pub fn set_community_block(hosts: HashSet<String>) {
+pub fn set_community_block(hosts: HashSet<Box<str>>) {
     COMMUNITY_BLOCK.with(|c| *c.borrow_mut() = hosts);
 }
 
@@ -657,6 +657,7 @@ pub struct View {
     ad_script: Rc<RefCell<Option<String>>>,
     ad_pending: Rc<Cell<bool>>,
     ad_filters: Cell<bool>,
+    community_filters: Cell<bool>,
     host: Rc<RefCell<String>>,
     is_ext: Rc<Cell<bool>>,
     is_ytdlp: Rc<Cell<bool>>,
@@ -735,6 +736,7 @@ impl View {
             ad_script: Rc::new(RefCell::new(None)),
             ad_pending: Rc::new(Cell::new(false)),
             ad_filters: Cell::new(false),
+            community_filters: Cell::new(false),
             host: Rc::new(RefCell::new(String::new())),
             is_ext: Rc::new(Cell::new(false)),
             is_ytdlp: Rc::new(Cell::new(false)),
@@ -1342,10 +1344,14 @@ impl View {
         if self.ad_filters.replace(true) {
             return;
         }
+        let has_community = community_block_len() > 0;
         unsafe {
-            for d in BLOCKED {
-                for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
-                    let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            // Bila daftar komunitas sudah aktif, pakai 3 wildcard subresource saja (pangkas 520+ panggilan COM per tab).
+            if !has_community {
+                for d in BLOCKED {
+                    for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
+                        let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                    }
                 }
             }
             for pat in [
@@ -1365,19 +1371,21 @@ impl View {
                 }
             }
         }
-        if community_block_len() > 0 {
+        if has_community {
             self.attach_community_filter();
         }
     }
     /// Aktifkan pencocokan subresource untuk daftar filter komunitas ringan (~1–2 MB) tanpa restart.
+    /// Sengaja tidak mencegat IMAGE/MEDIA agar pemutaran video YouTube & halaman gambar bebas antrean COM IPC.
     pub fn attach_community_filter(&self) {
+        if self.community_filters.replace(true) {
+            return;
+        }
         let star = HSTRING::from("*://*/*");
         unsafe {
             for ctx in [
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
             ] {
                 let _ = self.web.AddWebResourceRequestedFilter(&star, ctx);
@@ -1633,6 +1641,15 @@ impl View {
         unsafe {
             if let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) {
                 let _ = p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(()))));
+            }
+        }
+    }
+    /// Hapus hanya cache disk & cache Service Worker tanpa menyentuh cookie, LocalStorage, atau akun login.
+    pub fn clear_cache_only(&self) {
+        unsafe {
+            if let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) {
+                let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE;
+                let _ = p.ClearBrowsingData(kinds, &ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(()))));
             }
         }
     }
@@ -2236,6 +2253,7 @@ var mount=function(){try{if(!window.__mad_ad_on)return;var root=document.head||d
 _mnt=mount;
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
+ var _ytob=null,_ytpo=null;
  var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
   if(p&&p.classList.contains("ad-showing")){
    if(v){if(_wasMuted===null)_wasMuted=!!v.muted;v.muted=true;if(isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;}catch(e){}}}
@@ -2245,7 +2263,16 @@ if(yt){
   var enf=document.querySelector("ytd-enforcement-message-view-model");
   if(enf){var dlg=enf.closest("tp-yt-paper-dialog");if(dlg)dlg.remove();document.querySelectorAll("tp-yt-iron-overlay-backdrop").forEach(function(x){x.remove();});if(v&&v.paused){try{v.play();}catch(e){}}}
  }catch(e){}};
- _iv=setInterval(skip,250);
+ var hookYt=function(){try{
+  if(!window.__mad_ad_on)return;
+  var p=document.querySelector(".html5-video-player");
+  if(p&&!_ytob){_ytob=new MutationObserver(skip);_ytob.observe(p,{attributes:true,attributeFilter:["class"]});skip();}
+  var pc=document.querySelector("ytd-popup-container");
+  if(pc&&!_ytpo){_ytpo=new MutationObserver(skip);_ytpo.observe(pc,{childList:true,subtree:true});}
+ }catch(e){}};
+ hookYt();
+ _iv=setInterval(function(){if(document.hidden)return;if(!_ytob||!_ytpo)hookYt();if(document.querySelector(".ad-showing,.ytp-ad-overlay-close-button,ytd-enforcement-message-view-model"))skip();},1200);
+ _ob={disconnect:function(){try{if(_ytob)_ytob.disconnect();if(_ytpo)_ytpo.disconnect();}catch(e){}_ytob=null;_ytpo=null;}};
 }else{
  var sweep=function(){try{
   if(!window.__mad_ad_on)return;
