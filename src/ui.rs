@@ -2921,6 +2921,8 @@ impl App {
                     ];
                     if st.is_active() {
                         v.push(item("\u{E72C}", "Ganti IP baru", "", Some(Ev::VpnRotate)));
+                    } else if self.vpn.is_kill_switched() {
+                        v.push(item("\u{E7E8}", "Matikan Kill-Switch (Koneksi langsung)", "", Some(Ev::VpnOff)));
                     }
                     let tab = &self.tabs[self.active];
                     if tab.page == Page::Web {

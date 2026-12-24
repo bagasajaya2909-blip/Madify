@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -85,6 +85,8 @@ pub fn is_host_bypassed(host: &str, list: &[String]) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
     Direct,
+    /// Kill-Switch aktif: mesin VPN terhenti mendadak, trafik non-bypass diblokir (503) agar IP asli tidak bocor.
+    Blocked,
     HttpProxy { host: String, port: u16, auth_b64: Option<String> },
     Socks5 { host: String, port: u16, user: Option<String>, pass: Option<String> },
 }
@@ -521,9 +523,14 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<
     Err(last_err)
 }
 
-/// Stack kecil (128 KB vs bawaan Windows 1 MB) untuk handshake singkat & thread tunggal reactor.
+/// Stack kecil (128 KB vs bawaan Windows 1 MB) untuk pool handshake & thread tunggal reactor.
 const PROXY_STACK: usize = 128 * 1024;
 const REACTOR_BUF_CAP: usize = 64 * 1024;
+/// Pool tetap untuk handshake proxy agar lonjakan 50+ koneksi serentak tidak menelurkan puluhan OS thread baru.
+const HANDSHAKE_WORKERS: usize = 12;
+const HANDSHAKE_QUEUE: usize = 64;
+/// Batas atas tunnel aktif simultan pada reactor (mencegah kebocoran handle/DoS lokal).
+const MAX_ACTIVE_TUNNELS: usize = 512;
 
 fn spawn_proxy_thread(f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(f);
@@ -551,6 +558,7 @@ extern "system" {
 enum ReactorCmd {
     Add(TcpStream, TcpStream),
     CloseAll,
+    Shutdown,
 }
 
 /// Handle ringan ke 1 thread reactor `WSAPoll` yang menangani seluruh tunnel aktif
@@ -598,6 +606,11 @@ impl ReactorHandle {
         if self.tx.send(ReactorCmd::CloseAll).is_ok() {
             self.wake_now();
         }
+    }
+
+    fn shutdown(&self) {
+        let _ = self.tx.send(ReactorCmd::Shutdown);
+        self.wake_now();
     }
 }
 
@@ -709,15 +722,27 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
     loop {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                ReactorCmd::Add(a, b) => tunnels.push(Tunnel::new(a, b)),
+                ReactorCmd::Add(a, b) => {
+                    if tunnels.len() < MAX_ACTIVE_TUNNELS {
+                        tunnels.push(Tunnel::new(a, b));
+                    }
+                }
                 ReactorCmd::CloseAll => tunnels.clear(),
+                ReactorCmd::Shutdown => {
+                    tunnels.clear();
+                    return;
+                }
             }
         }
         if tunnels.is_empty() && wake_rx.is_none() {
             match rx.recv() {
-                Ok(ReactorCmd::Add(a, b)) => tunnels.push(Tunnel::new(a, b)),
+                Ok(ReactorCmd::Add(a, b)) => {
+                    if tunnels.len() < MAX_ACTIVE_TUNNELS {
+                        tunnels.push(Tunnel::new(a, b));
+                    }
+                }
                 Ok(ReactorCmd::CloseAll) => {}
-                Err(_) => return,
+                Ok(ReactorCmd::Shutdown) | Err(_) => return,
             }
             continue;
         }
@@ -1027,6 +1052,9 @@ fn handle_client(
             return;
         };
         match route {
+            Route::Blocked => {
+                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
             Route::Direct => match connect_timeout(&host, port, Duration::from_secs(15)) {
                 Ok(mut up) => {
                     if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
@@ -1079,6 +1107,9 @@ fn handle_client(
         }
     } else {
         match route {
+            Route::Blocked => {
+                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
             Route::HttpProxy { host: ph, port: pp, auth_b64 } => match connect_timeout(&ph, pp, Duration::from_secs(15)) {
                 Ok(mut up) => {
                     let head = match auth_b64 {
@@ -1139,6 +1170,7 @@ pub struct VpnManager {
     route: Arc<RwLock<Route>>,
     bypass: Arc<RwLock<Vec<String>>>,
     reactor: ReactorHandle,
+    alive: Arc<AtomicBool>,
     state: Arc<Mutex<VpnState>>,
     child: Arc<Mutex<Option<Child>>>,
     gen: Arc<AtomicU64>,
@@ -1149,16 +1181,36 @@ impl VpnManager {
         let route = Arc::new(RwLock::new(Route::Direct));
         let bypass = Arc::new(RwLock::new(Vec::new()));
         let reactor = ReactorHandle::start();
+        let alive = Arc::new(AtomicBool::new(true));
         let listener = TcpListener::bind("127.0.0.1:0").ok();
         let proxy_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
         if let Some(l) = listener {
-            let r = route.clone();
-            let b = bypass.clone();
-            let rx = reactor.clone();
+            // Bounded handshake worker pool (12 thread tetap, antrean maks 64) mencegah lonjakan OS thread saat buka situs berat.
+            let (job_tx, job_rx) = mpsc::sync_channel::<TcpStream>(HANDSHAKE_QUEUE);
+            let job_rx = Arc::new(Mutex::new(job_rx));
+            for _ in 0..HANDSHAKE_WORKERS {
+                let (rx_slot, r2, b2, reac) = (job_rx.clone(), route.clone(), bypass.clone(), reactor.clone());
+                spawn_proxy_thread(move || loop {
+                    let stream = match lock_or_recover(&rx_slot).recv() {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                    handle_client(stream, &r2, &b2, &reac);
+                });
+            }
+            let alive_accept = alive.clone();
             spawn_proxy_thread(move || {
                 for stream in l.incoming().flatten() {
-                    let (r2, b2, rx2) = (r.clone(), b.clone(), rx.clone());
-                    spawn_proxy_thread(move || handle_client(stream, &r2, &b2, &rx2));
+                    if !alive_accept.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match job_tx.try_send(stream) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(mut s)) => {
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => return,
+                    }
                 }
             });
         }
@@ -1167,6 +1219,7 @@ impl VpnManager {
             route,
             bypass,
             reactor,
+            alive,
             state: Arc::new(Mutex::new(VpnState::Off)),
             child: Arc::new(Mutex::new(None)),
             gen: Arc::new(AtomicU64::new(0)),
@@ -1183,6 +1236,39 @@ impl VpnManager {
 
     pub fn state(&self) -> VpnState {
         lock_or_recover(&self.state).clone()
+    }
+
+    /// Benar bila Kill-Switch sedang memblokir trafik non-bypass karena proses VPN mati mendadak.
+    pub fn is_kill_switched(&self) -> bool {
+        self.route.read().map(|g| *g == Route::Blocked).unwrap_or(false)
+    }
+
+    /// Watchdog berkala (dipanggil tiap 5 detik): jika proses VPN (`opera-proxy`/`usque`/`tor`)
+    /// mati mendadak saat sedang terhubung, aktifkan Kill-Switch (`Route::Blocked`) agar IP asli tidak bocor.
+    pub fn check_health(&self, hwnd: isize) -> bool {
+        if !matches!(self.state(), VpnState::Connected { .. }) {
+            return false;
+        }
+        let crashed = {
+            let mut g = lock_or_recover(&self.child);
+            match g.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(_)) => {
+                        *g = None;
+                        true
+                    }
+                    _ => false,
+                },
+                None => false,
+            }
+        };
+        if crashed {
+            self.set_route(Route::Blocked);
+            *lock_or_recover(&self.state) = VpnState::Error("Proses VPN terhenti (Kill-Switch aktif)".into());
+            Self::notify_ui(hwnd);
+            return true;
+        }
+        false
     }
 
     pub fn set_bypass(&self, hosts: &[String]) {
@@ -1671,7 +1757,15 @@ impl VpnManager {
 
 impl Drop for VpnManager {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.stop();
+        self.reactor.shutdown();
+        if self.proxy_port != 0 {
+            let _ = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.proxy_port)),
+                Duration::from_millis(50),
+            );
+        }
     }
 }
 
@@ -1839,6 +1933,46 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn kill_switch_blokir_trafik_saat_vpn_jatuh() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in origin.incoming().flatten() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nDIRECT_OK");
+            }
+        });
+        let mgr = VpnManager::new();
+        let lp = mgr.proxy_port();
+        let fetch = || {
+            let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+            let req = format!("GET http://127.0.0.1:{origin_port}/ks HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n");
+            c.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // Aktifkan Kill-Switch (Route::Blocked): trafik non-bypass harus ditolak 503, tidak bocor ke DIRECT_OK!
+        mgr.set_route(Route::Blocked);
+        assert!(mgr.is_kill_switched());
+        let resp = fetch();
+        assert!(resp.starts_with("HTTP/1.1 503"), "harus 503 saat Kill-Switch aktif, dapat: {resp}");
+        assert!(!resp.contains("DIRECT_OK"));
+
+        // Situs yang memang di-bypass tetap boleh langsung
+        mgr.set_bypass(&["127.0.0.1".into()]);
+        assert!(fetch().ends_with("DIRECT_OK"));
+        mgr.set_bypass(&[]);
+
+        // Matikan Kill-Switch lewat stop() -> kembali ke Direct normal
+        mgr.stop();
+        assert!(!mgr.is_kill_switched());
+        assert!(fetch().ends_with("DIRECT_OK"));
     }
 
     #[test]

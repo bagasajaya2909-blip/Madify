@@ -682,6 +682,7 @@ Obsidian Mesh|Obsidian Mesh|Malla Obsidiana|黑曜网格
 Frosted Dawn|Frosted Dawn|Alba Esmerilada|霜晨微光
 VPN Aktif|VPN On|VPN activa|VPN 已开启
 VPN Nonaktif|VPN Off|VPN apagada|VPN 已关闭
+Matikan Kill-Switch (Koneksi langsung)|Disable Kill-Switch (Direct connection)|Desactivar Kill-Switch (Conexión directa)|关闭断网保护（恢复直连）
 Alamat ini tidak ditemukan|This address could not be found|No se encontró esta dirección|找不到该地址
 Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, internet connection, or DNS setting|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
 Situs ini terlalu lama menjawab|This site took too long to respond|Este sitio tardó demasiado en responder|该网站响应超时

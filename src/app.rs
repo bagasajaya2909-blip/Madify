@@ -257,6 +257,7 @@ pub enum Ev {
     PickImportBookmarks,
     /// Velora VPN: nyalakan/matikan, ganti negara, atau pakai proxy kustom (HTTP/SOCKS5) secara langsung.
     VpnToggle,
+    VpnOff,
     VpnCountry(String),
     VpnCustom(String),
     VpnClearCustom,
@@ -3190,6 +3191,9 @@ impl App {
                     }
                 }
             }
+            Ev::VpnOff => {
+                self.vpn.stop();
+            }
             Ev::VpnCountry(cc) => {
                 let killed = self.disable_conflicting_proxy_exts();
                 let prof = crate::vpn::normalize_profile(&cc);
@@ -3649,6 +3653,7 @@ impl App {
         }
         self.save_tick = self.save_tick.wrapping_add(1);
         let mut changed = self.burn_out();
+        changed |= self.vpn.check_health(self.hwnd.0 as isize);
         if !self.minimized {
             self.mem_tick = self.mem_tick.wrapping_add(1);
             let on_mem_page = self.tabs[self.active].page == Page::Memory;
