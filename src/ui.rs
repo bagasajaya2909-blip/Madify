@@ -2308,7 +2308,7 @@ impl App {
                     let zoom = t.view.as_ref().filter(|_| t.page == Page::Web).map(|v| v.zoom_now());
                     let tile = |glyph, text: &str, c| Item { look: Look::Tile, ..cmd(glyph, text, "", c) };
                     let step = |glyph, text: &str, c| Item { look: Look::Zoom, ev: zoom.map(|_| Ev::Cmd(c)), ..item(glyph, text, "", None) };
-                    let mut v = vec![
+                    let v = vec![
                         Item { look: Look::Banner, ..item("", &info, "", None) },
                         tile("\u{E710}", "Tab baru", Cmd::NewTab),
                         tile("\u{ECAD}", "Tab Bara", Cmd::Burn),
@@ -2322,8 +2322,21 @@ impl App {
                         cmd("\u{E896}", "Unduhan", "Ctrl+J", Cmd::Downloads),
                         cmd("\u{EA86}", "Ekstensi", "", Cmd::Extensions),
                         cmd("\u{E721}", "Cari di halaman", "Ctrl+F", Cmd::Find),
-                        cmd("\u{E756}", "Command Palette", "Ctrl+Shift+P", Cmd::Palette),
+                        item("\u{E712}", "Alat lainnya", "›", Some(Ev::ToolsMenu)),
+                        sep(),
+                        cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
+                        item("\u{E771}", "Tema", "", Some(Ev::Section(0))),
+                        cmd("\u{E713}", "Pengaturan", "", Cmd::Settings),
+                        cmd("\u{E7E8}", "Keluar", "", Cmd::Quit),
+                    ];
+                    self.open_menu(v, 324, 1, Some(Hit::Menu));
+                }
+                Modal::ToolsMenu => {
+                    let mut v = vec![
+                        item("\u{E72B}", "Kembali", "", Some(Ev::MainMenu)),
+                        sep(),
                         cmd("\u{F246}", "Split View", "Ctrl+Shift+S", Cmd::Split),
+                        cmd("\u{E756}", "Command Palette", "Ctrl+Shift+P", Cmd::Palette),
                         cmd("\u{E7A7}", "Buka lagi tab tertutup", "Ctrl+Shift+T", Cmd::Reopen),
                     ];
                     if !self.closed.is_empty() {
@@ -2331,27 +2344,25 @@ impl App {
                             look: Look::Row,
                             glyph: "\u{E81C}",
                             text: trf("Tab baru ditutup ({})", &[&self.closed.len().min(10)]),
-                            key: "",
+                            key: "›",
                             on: false,
                             ev: Some(Ev::ClosedMenu),
                         });
                     }
                     v.extend([
-                        cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
-                        cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
+                        sep(),
                         cmd("\u{E8C1}", "Terjemahkan halaman", "Alt+T", Cmd::Translate),
+                        cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
+                        cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
+                        sep(),
                         cmd("\u{E722}", "Tangkapan layar", "Ctrl+Shift+X", Cmd::Screenshot),
                         cmd("\u{E8C8}", "Salin tangkapan layar", "Ctrl+Shift+C", Cmd::ShotCopy),
                         cmd("\u{E9A6}", "Tangkapan layar penuh", "", Cmd::ShotFull),
-                        cmd("\u{EC7A}", "Alat pengembang", "F12", Cmd::DevTools),
-                        cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
                         sep(),
-                        cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
-                        item("\u{E771}", "Tema", "", Some(Ev::Section(0))),
-                        cmd("\u{E713}", "Pengaturan", "", Cmd::Settings),
-                        cmd("\u{E7E8}", "Keluar", "", Cmd::Quit),
+                        cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
+                        cmd("\u{EC7A}", "Alat pengembang", "F12", Cmd::DevTools),
                     ]);
-                    self.open_menu(v, 324, 1, Some(Hit::Menu));
+                    self.open_menu(v, 324, 18, Some(Hit::Menu));
                 }
                 Modal::Meter => {
                     let n = self.sleepable();

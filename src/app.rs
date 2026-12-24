@@ -241,6 +241,8 @@ pub enum Ev {
     /// Pulihkan satu tab dari daftar tab yang baru ditutup & buka submenunya.
     ReopenClosed(usize),
     ClosedMenu,
+    ToolsMenu,
+    MainMenu,
     /// Bisukan semua tab yang sedang bersuara.
     MuteAllAudio,
     /// Hasil salin tangkapan layar ke papan klip.
@@ -268,6 +270,7 @@ pub enum Modal {
     ShieldMenu,
     MediaMenu,
     ClosedMenu,
+    ToolsMenu,
     AudioMenu,
     AddBlockDomain,
     Palette,
@@ -2512,6 +2515,8 @@ impl App {
                 }
             }
             Ev::ClosedMenu => self.modals.push(Modal::ClosedMenu),
+            Ev::ToolsMenu => self.modals.push(Modal::ToolsMenu),
+            Ev::MainMenu => self.modals.push(Modal::MainMenu),
             Ev::MuteAllAudio => {
                 let any_unmuted = self.tabs.iter().any(|t| t.audio && !t.muted);
                 for t in &mut self.tabs {

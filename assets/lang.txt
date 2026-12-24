@@ -597,3 +597,5 @@ Daftar filter Velora Shield siap diunduh|Velora Shield filter list ready to down
 Pembaruan filter Velora Shield tersedia|Velora Shield filter update available|Actualización de filtros Velora Shield disponible|Velora Shield 过滤列表有可用更新
 Perbarui daftar blokir iklan & YouTube (~1–2 MB, langsung aktif tanpa restart)|Update ad & YouTube blocklist (~1–2 MB, applies instantly without restart)|Actualiza la lista de anuncios y YouTube (~1–2 MB, se aplica al instante)|更新广告与 YouTube 过滤列表（约 1–2 MB，无需重启立即生效）
 {} domain aktif · Pembaruan filter tersedia|{} domains active · Filter update available|{} dominios activos · Actualización disponible|已启用 {} 个域名 · 有可用更新
+# Velora Browser 1.1.2 (Compact Main Menu)
+Alat lainnya|More tools|Más herramientas|更多工具
