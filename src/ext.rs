@@ -199,6 +199,23 @@ impl App {
         true
     }
 
+    /// Matikan sementara ekstensi proxy/VPN lain (yang memakai izin `proxy` seperti Urban VPN)
+    /// agar `chrome.proxy.settings` miliknya tidak menimpa router Velora VPN.
+    pub(super) fn disable_conflicting_proxy_exts(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        for e in &mut self.exts {
+            if !e.gone && e.on && e.info.wants().iter().any(|w| w == "proxy") {
+                e.on = false;
+                names.push(e.info.name.clone());
+            }
+        }
+        if !names.is_empty() {
+            self.save_exts();
+            self.sync_exts();
+        }
+        names
+    }
+
     fn ext_job(&mut self, f: impl FnOnce() -> Option<crx::Msg> + Send + 'static) {
         let (tx, hwnd) = (self.ext_tx.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {

@@ -1,6 +1,6 @@
 [package]
 name = "velora"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 description = "Velora Browser — a lightweight web browser for Windows, written in Rust (based on Madify)"
 repository = "https://github.com/bagasajaya2909-blip/Madify"

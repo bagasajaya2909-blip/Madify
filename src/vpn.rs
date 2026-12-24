@@ -140,6 +140,36 @@ pub fn parse_cf_trace(body: &str) -> Option<(String, String)> {
     (!ip.is_empty()).then_some((ip, loc))
 }
 
+/// Cari kode negara asli (ISO-3166 2 huruf, mis. "US", "JP", "SG") dari basis data `geoip` Tor
+/// ketika Cloudflare mengembalikan `loc=T1` (kode generik untuk node keluar Tor).
+pub fn lookup_geoip_str(content: &str, ip: &str) -> Option<String> {
+    let addr: std::net::Ipv4Addr = ip.trim().parse().ok()?;
+    let n = u32::from(addr);
+    for line in content.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split(',');
+        let start: u32 = it.next()?.parse().ok()?;
+        let end: u32 = it.next()?.parse().ok()?;
+        if n < start {
+            break;
+        }
+        if n <= end {
+            let cc = it.next()?.trim();
+            if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Some(cc.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_geoip_file(geoip_path: &Path, ip: &str) -> Option<String> {
+    let content = std::fs::read_to_string(geoip_path).ok()?;
+    lookup_geoip_str(&content, ip)
+}
+
 fn system32_exe(name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot").filter(|s| !s.is_empty()).unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(root).join("System32").join(name)
@@ -250,6 +280,38 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<
         }
     }
     Err(last_err)
+}
+
+type ActiveConns = Arc<Mutex<Vec<(u64, TcpStream, TcpStream)>>>;
+
+struct ConnGuard {
+    id: u64,
+    conns: ActiveConns,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        lock_or_recover(&self.conns).retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+fn close_active_conns(conns: &ActiveConns) {
+    let list = std::mem::take(&mut *lock_or_recover(conns));
+    for (_, a, b) in list {
+        let _ = a.shutdown(Shutdown::Both);
+        let _ = b.shutdown(Shutdown::Both);
+    }
+}
+
+fn pipe_both_tracked(a: TcpStream, b: TcpStream, conns: &ActiveConns, next_id: &AtomicU64) {
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let _guard = if let (Ok(ca), Ok(cb)) = (a.try_clone(), b.try_clone()) {
+        lock_or_recover(conns).push((id, ca, cb));
+        Some(ConnGuard { id, conns: conns.clone() })
+    } else {
+        None
+    };
+    pipe_both(a, b);
 }
 
 fn pipe_both(mut a: TcpStream, mut b: TcpStream) {
@@ -429,7 +491,7 @@ fn rewrite_origin_form(head_bytes: &[u8], rest_body: &[u8]) -> Option<(String, u
     Some((host, port, rebuilt))
 }
 
-fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
+fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>, conns: &ActiveConns, next_id: &AtomicU64) {
     let _ = client.set_nodelay(true);
     let Some((head_end, buf)) = read_http_head(&mut client) else { return };
     let first_line = std::str::from_utf8(&buf[..head_end]).ok().and_then(|s| s.lines().next()).unwrap_or("");
@@ -452,7 +514,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                     if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                         return;
                     }
-                    pipe_both(client, up);
+                    pipe_both_tracked(client, up, conns, next_id);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -471,7 +533,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                     if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                         return;
                     }
-                    pipe_both(client, up);
+                    pipe_both_tracked(client, up, conns, next_id);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -486,7 +548,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                         if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                             return;
                         }
-                        pipe_both(client, up);
+                        pipe_both_tracked(client, up, conns, next_id);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -506,7 +568,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
-                    pipe_both(client, up);
+                    pipe_both_tracked(client, up, conns, next_id);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -522,7 +584,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                         if up.write_all(&rebuilt).is_err() {
                             return;
                         }
-                        pipe_both(client, up);
+                        pipe_both_tracked(client, up, conns, next_id);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -539,7 +601,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
                         if up.write_all(&rebuilt).is_err() {
                             return;
                         }
-                        pipe_both(client, up);
+                        pipe_both_tracked(client, up, conns, next_id);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -554,6 +616,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>) {
 pub struct VpnManager {
     proxy_port: u16,
     route: Arc<RwLock<Route>>,
+    conns: ActiveConns,
     state: Arc<Mutex<VpnState>>,
     child: Arc<Mutex<Option<Child>>>,
     gen: Arc<AtomicU64>,
@@ -562,20 +625,25 @@ pub struct VpnManager {
 impl VpnManager {
     pub fn new() -> Self {
         let route = Arc::new(RwLock::new(Route::Direct));
+        let conns: ActiveConns = Arc::new(Mutex::new(Vec::new()));
+        let next_id = Arc::new(AtomicU64::new(1));
         let listener = TcpListener::bind("127.0.0.1:0").ok();
         let proxy_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
         if let Some(l) = listener {
             let r = route.clone();
+            let c = conns.clone();
+            let n = next_id.clone();
             std::thread::spawn(move || {
                 for stream in l.incoming().flatten() {
-                    let r2 = r.clone();
-                    std::thread::spawn(move || handle_client(stream, &r2));
+                    let (r2, c2, n2) = (r.clone(), c.clone(), n.clone());
+                    std::thread::spawn(move || handle_client(stream, &r2, &c2, &n2));
                 }
             });
         }
         Self {
             proxy_port,
             route,
+            conns,
             state: Arc::new(Mutex::new(VpnState::Off)),
             child: Arc::new(Mutex::new(None)),
             gen: Arc::new(AtomicU64::new(0)),
@@ -594,6 +662,8 @@ impl VpnManager {
         if let Ok(mut g) = self.route.write() {
             *g = next;
         }
+        // Putus segera koneksi keep-alive lama agar tab yang sudah terbuka langsung memakai rute baru tanpa restart.
+        close_active_conns(&self.conns);
     }
 
     fn kill_child(child_slot: &Mutex<Option<Child>>) {
@@ -654,6 +724,7 @@ impl VpnManager {
 
         let state_arc = self.state.clone();
         let route_arc = self.route.clone();
+        let conns_arc = self.conns.clone();
         let child_arc = self.child.clone();
         let gen_arc = self.gen.clone();
         let local_port = self.proxy_port;
@@ -757,10 +828,16 @@ impl VpnManager {
             if let Ok(mut g) = route_arc.write() {
                 *g = Route::HttpProxy { host: "127.0.0.1".into(), port: tor_port, auth_b64: None };
             }
+            close_active_conns(&conns_arc);
             *lock_or_recover(&state_arc) = VpnState::Connecting(99);
             Self::notify_ui(hwnd);
-            let (ip, loc) = Self::probe_exit_ip(local_port)
+            let (ip, raw_loc) = Self::probe_exit_ip(local_port)
                 .unwrap_or_else(|| ("Terhubung".into(), if cc.is_empty() { "VPN".into() } else { cc.to_ascii_uppercase() }));
+            let loc = if raw_loc.is_empty() || raw_loc.eq_ignore_ascii_case("T1") {
+                lookup_geoip_file(&geoip, &ip).unwrap_or_else(|| if cc.is_empty() { "VPN".into() } else { cc.to_ascii_uppercase() })
+            } else {
+                raw_loc
+            };
             if !is_stale() {
                 *lock_or_recover(&state_arc) = VpnState::Connected { ip, loc };
                 Self::notify_ui(hwnd);
@@ -850,6 +927,14 @@ mod tests {
         assert!(validate_tar_paths("../evil.exe\n").is_err());
         assert!(validate_tar_paths("/etc/passwd\n").is_err());
         assert!(validate_tar_paths("C:\\Windows\\evil.dll\n").is_err());
+    }
+
+    #[test]
+    fn lookup_geoip_cocok_dan_abaikan_komentar() {
+        let sample = "# header\n1729206784,1729207295,US\n2886729728,2886795263,JP\n";
+        assert_eq!(lookup_geoip_str(sample, "103.17.154.206").as_deref(), Some("US"));
+        assert_eq!(lookup_geoip_str(sample, "1.1.1.1"), None);
+        assert_eq!(lookup_geoip_str(sample, "not-an-ip"), None);
     }
 
     #[test]

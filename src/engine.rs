@@ -589,7 +589,9 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
         " --gpu-program-cache-size-kb=4096"
     };
     let proxy = if proxy_port > 0 {
-        format!(" --proxy-server=http://127.0.0.1:{proxy_port} --proxy-bypass-list=localhost;127.0.0.1;[::1]")
+        format!(
+            " --proxy-server=http://127.0.0.1:{proxy_port} --proxy-bypass-list=localhost;127.0.0.1;[::1] --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+        )
     } else {
         String::new()
     };
@@ -2520,6 +2522,7 @@ mod tests {
         assert!(!normal.contains("--disable-gpu "));
         assert!(normal.contains("--proxy-server=http://127.0.0.1:18080"));
         assert!(normal.contains("--proxy-bypass-list=localhost;127.0.0.1;[::1]"));
+        assert!(normal.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(normal.contains("--process-per-site"));
         assert!(normal.contains("--js-flags=--optimize-for-size"));
         assert!(normal.contains("--disable-features="));

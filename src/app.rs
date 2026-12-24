@@ -3006,27 +3006,41 @@ impl App {
             Ev::VpnToggle => {
                 if self.vpn.state().is_active() {
                     self.vpn.stop();
-                } else if !self.set.vpn_proxy.trim().is_empty() {
-                    let raw = self.set.vpn_proxy.clone();
-                    if let Err(e) = self.vpn.start_custom(&raw, self.hwnd.0 as isize) {
-                        self.modals.push(Modal::Msg(tr(e).into()));
-                    }
                 } else {
-                    self.vpn.start_tor(self.dir.clone(), self.set.vpn_country.clone(), self.hwnd.0 as isize);
+                    let killed = self.disable_conflicting_proxy_exts();
+                    if !self.set.vpn_proxy.trim().is_empty() {
+                        let raw = self.set.vpn_proxy.clone();
+                        if let Err(e) = self.vpn.start_custom(&raw, self.hwnd.0 as isize) {
+                            self.modals.push(Modal::Msg(tr(e).into()));
+                        }
+                    } else {
+                        self.vpn.start_tor(self.dir.clone(), self.set.vpn_country.clone(), self.hwnd.0 as isize);
+                    }
+                    if !killed.is_empty() {
+                        self.modals.push(Modal::Msg(trf("Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.", &[&killed.join(", ")])));
+                    }
                 }
             }
             Ev::VpnCountry(cc) => {
+                let killed = self.disable_conflicting_proxy_exts();
                 self.set.vpn_country = cc.clone();
                 self.set.vpn_proxy.clear();
                 self.save_settings();
                 self.vpn.start_tor(self.dir.clone(), cc, self.hwnd.0 as isize);
+                if !killed.is_empty() {
+                    self.modals.push(Modal::Msg(trf("Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.", &[&killed.join(", ")])));
+                }
             }
             Ev::VpnCustom(raw) => {
                 let cleaned = raw.trim().to_string();
+                let killed = self.disable_conflicting_proxy_exts();
                 match self.vpn.start_custom(&cleaned, self.hwnd.0 as isize) {
                     Ok(()) => {
                         self.set.vpn_proxy = cleaned;
                         self.save_settings();
+                        if !killed.is_empty() {
+                            self.modals.push(Modal::Msg(trf("Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.", &[&killed.join(", ")])));
+                        }
                     }
                     Err(e) => self.modals.push(Modal::Msg(tr(e).into())),
                 }

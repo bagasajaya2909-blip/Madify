@@ -659,3 +659,4 @@ Format IPv6 proxy tidak valid|Invalid IPv6 proxy format|Formato IPv6 de proxy no
 Sertakan nomor port, contoh: host:8080|Include a port number, e.g. host:8080|Incluye un número de puerto, ej.: host:8080|请包含端口号，例如 host:8080
 Nama host proxy kosong|Proxy host is empty|El host del proxy está vacío|代理主机名为空
 Nomor port proxy tidak valid|Invalid proxy port number|Número de puerto de proxy no válido|代理端口号无效
+Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.|Proxy extension ({}) was automatically disabled to avoid conflicting with Velora VPN.|La extensión de proxy ({}) se desactivó automáticamente para no interferir con Velora VPN.|已自动停用代理扩展（{}），以避免与 Velora VPN 冲突。
