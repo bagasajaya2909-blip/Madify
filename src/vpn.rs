@@ -4,13 +4,14 @@
 //! - Mode Privasi Tinggi: Tor Expert Bundle resmi (multi-negara)
 //! - Proxy Kustom (HTTP / SOCKS5) + Split Tunneling (Bypass per-situs).
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::windows::io::AsRawSocket;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -520,77 +521,301 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<
     Err(last_err)
 }
 
-type ActiveConns = Arc<Mutex<HashMap<u64, (TcpStream, TcpStream)>>>;
-
-/// Stack kecil (128 KB vs bawaan Windows 1 MB) agar puluhan koneksi proxy paralel hemat ~87% RAM stack.
+/// Stack kecil (128 KB vs bawaan Windows 1 MB) untuk handshake singkat & thread tunggal reactor.
 const PROXY_STACK: usize = 128 * 1024;
-/// Batas diam koneksi proxy (90 detik) agar koneksi setengah-terbuka tidak menumpuk jadi zombie thread.
-const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const REACTOR_BUF_CAP: usize = 64 * 1024;
 
 fn spawn_proxy_thread(f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(f);
 }
 
-struct ConnGuard {
-    id: u64,
-    conns: ActiveConns,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WsaPollFd {
+    fd: usize,
+    events: i16,
+    revents: i16,
 }
 
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        lock_or_recover(&self.conns).remove(&self.id);
+const POLLERR: i16 = 0x0001;
+const POLLHUP: i16 = 0x0002;
+const POLLNVAL: i16 = 0x0004;
+const POLLWRNORM: i16 = 0x0010;
+const POLLRDNORM: i16 = 0x0100;
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAPoll(fdarray: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32;
+}
+
+enum ReactorCmd {
+    Add(TcpStream, TcpStream),
+    CloseAll,
+}
+
+/// Handle ringan ke 1 thread reactor `WSAPoll` yang menangani seluruh tunnel aktif
+/// tanpa membuat thread baru per koneksi & tanpa memutus WebSocket/SSE jangka panjang.
+#[derive(Clone)]
+struct ReactorHandle {
+    tx: mpsc::Sender<ReactorCmd>,
+    wake: Arc<Mutex<Option<TcpStream>>>,
+}
+
+impl ReactorHandle {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let pair = (|| -> std::io::Result<(TcpStream, TcpStream)> {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            let addr = l.local_addr()?;
+            let wtx = TcpStream::connect(addr)?;
+            let (wrx, _) = l.accept()?;
+            let _ = wtx.set_nodelay(true);
+            let _ = wtx.set_nonblocking(true);
+            let _ = wrx.set_nonblocking(true);
+            Ok((wtx, wrx))
+        })();
+        let (wtx, wrx) = match pair {
+            Ok((a, b)) => (Some(a), Some(b)),
+            Err(_) => (None, None),
+        };
+        spawn_proxy_thread(move || run_reactor(rx, wrx));
+        Self { tx, wake: Arc::new(Mutex::new(wtx)) }
     }
-}
 
-fn close_active_conns(conns: &ActiveConns) {
-    let map = std::mem::take(&mut *lock_or_recover(conns));
-    for (_, (a, b)) in map {
-        let _ = a.shutdown(Shutdown::Both);
-        let _ = b.shutdown(Shutdown::Both);
+    fn wake_now(&self) {
+        if let Some(ref mut s) = *lock_or_recover(&self.wake) {
+            let _ = s.write(&[1u8]);
+        }
     }
-}
 
-fn pipe_both_tracked(a: TcpStream, b: TcpStream, conns: &ActiveConns, next_id: &AtomicU64) {
-    let id = next_id.fetch_add(1, Ordering::Relaxed);
-    let _guard = if let (Ok(ca), Ok(cb)) = (a.try_clone(), b.try_clone()) {
-        lock_or_recover(conns).insert(id, (ca, cb));
-        Some(ConnGuard { id, conns: conns.clone() })
-    } else {
-        None
-    };
-    pipe_both(a, b);
-}
+    fn add(&self, a: TcpStream, b: TcpStream) {
+        if self.tx.send(ReactorCmd::Add(a, b)).is_ok() {
+            self.wake_now();
+        }
+    }
 
-fn copy_32k(src: &mut TcpStream, dst: &mut TcpStream) {
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if dst.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+    fn close_all(&self) {
+        if self.tx.send(ReactorCmd::CloseAll).is_ok() {
+            self.wake_now();
         }
     }
 }
 
-fn pipe_both(mut a: TcpStream, mut b: TcpStream) {
-    let _ = a.set_read_timeout(Some(PROXY_IDLE_TIMEOUT));
-    let _ = a.set_write_timeout(Some(PROXY_IDLE_TIMEOUT));
-    let _ = b.set_read_timeout(Some(PROXY_IDLE_TIMEOUT));
-    let _ = b.set_write_timeout(Some(PROXY_IDLE_TIMEOUT));
-    let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
-    let t = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(move || {
-        copy_32k(&mut a2, &mut b2);
-        let _ = b2.shutdown(Shutdown::Write);
-    });
-    copy_32k(&mut b, &mut a);
-    let _ = a.shutdown(Shutdown::Write);
-    if let Ok(h) = t {
-        let _ = h.join();
+struct Tunnel {
+    a: TcpStream,
+    b: TcpStream,
+    a_to_b: Vec<u8>,
+    a_to_b_off: usize,
+    b_to_a: Vec<u8>,
+    b_to_a_off: usize,
+    a_eof: bool,
+    b_eof: bool,
+    a_shut: bool,
+    b_shut: bool,
+    dead: bool,
+}
+
+impl Tunnel {
+    fn new(a: TcpStream, b: TcpStream) -> Self {
+        let _ = a.set_read_timeout(None);
+        let _ = a.set_write_timeout(None);
+        let _ = b.set_read_timeout(None);
+        let _ = b.set_write_timeout(None);
+        let _ = a.set_nodelay(true);
+        let _ = b.set_nodelay(true);
+        let _ = a.set_nonblocking(true);
+        let _ = b.set_nonblocking(true);
+        Self {
+            a,
+            b,
+            a_to_b: Vec::new(),
+            a_to_b_off: 0,
+            b_to_a: Vec::new(),
+            b_to_a_off: 0,
+            a_eof: false,
+            b_eof: false,
+            a_shut: false,
+            b_shut: false,
+            dead: false,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.dead || (self.a_eof && self.b_shut && self.b_eof && self.a_shut)
+    }
+}
+
+fn flush_buf(dst: &mut TcpStream, buf: &mut Vec<u8>, off: &mut usize, src_eof: bool, dst_shut: &mut bool, dead: &mut bool) {
+    while *off < buf.len() {
+        match dst.write(&buf[*off..]) {
+            Ok(0) => {
+                *dead = true;
+                return;
+            }
+            Ok(n) => *off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *dead = true;
+                return;
+            }
+        }
+    }
+    if *off >= buf.len() {
+        buf.clear();
+        *off = 0;
+        if buf.capacity() > REACTOR_BUF_CAP {
+            buf.shrink_to(0);
+        }
+    }
+    if src_eof && buf.is_empty() && !*dst_shut {
+        let _ = dst.shutdown(Shutdown::Write);
+        *dst_shut = true;
+    }
+}
+
+fn read_into(
+    src: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    off: &mut usize,
+    src_eof: &mut bool,
+    dead: &mut bool,
+    tmp: &mut [u8],
+) {
+    while !*src_eof && (buf.len() - *off) < REACTOR_BUF_CAP {
+        match src.read(tmp) {
+            Ok(0) => {
+                *src_eof = true;
+                break;
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *dead = true;
+                break;
+            }
+        }
+    }
+}
+
+fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
+    let mut tunnels: Vec<Tunnel> = Vec::new();
+    let mut pollfds: Vec<WsaPollFd> = Vec::new();
+    let mut owners: Vec<(usize, bool)> = Vec::new();
+    let mut tmp = vec![0u8; 32 * 1024];
+    let mut wake_drain = [0u8; 64];
+
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                ReactorCmd::Add(a, b) => tunnels.push(Tunnel::new(a, b)),
+                ReactorCmd::CloseAll => tunnels.clear(),
+            }
+        }
+        if tunnels.is_empty() && wake_rx.is_none() {
+            match rx.recv() {
+                Ok(ReactorCmd::Add(a, b)) => tunnels.push(Tunnel::new(a, b)),
+                Ok(ReactorCmd::CloseAll) => {}
+                Err(_) => return,
+            }
+            continue;
+        }
+        pollfds.clear();
+        owners.clear();
+        let has_wake = if let Some(ref w) = wake_rx {
+            pollfds.push(WsaPollFd { fd: w.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 });
+            true
+        } else {
+            false
+        };
+        for (idx, t) in tunnels.iter().enumerate() {
+            let mut ev_a = 0i16;
+            if !t.a_eof && (t.a_to_b.len() - t.a_to_b_off) < REACTOR_BUF_CAP {
+                ev_a |= POLLRDNORM;
+            }
+            if t.b_to_a_off < t.b_to_a.len() {
+                ev_a |= POLLWRNORM;
+            }
+            if ev_a != 0 {
+                pollfds.push(WsaPollFd { fd: t.a.as_raw_socket() as usize, events: ev_a, revents: 0 });
+                owners.push((idx, false));
+            }
+            let mut ev_b = 0i16;
+            if !t.b_eof && (t.b_to_a.len() - t.b_to_a_off) < REACTOR_BUF_CAP {
+                ev_b |= POLLRDNORM;
+            }
+            if t.a_to_b_off < t.a_to_b.len() {
+                ev_b |= POLLWRNORM;
+            }
+            if ev_b != 0 {
+                pollfds.push(WsaPollFd { fd: t.b.as_raw_socket() as usize, events: ev_b, revents: 0 });
+                owners.push((idx, true));
+            }
+        }
+        let timeout = if has_wake { -1 } else { 15 };
+        let rc = unsafe { WSAPoll(pollfds.as_mut_ptr(), pollfds.len() as u32, timeout) };
+        if rc < 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let start_idx = if has_wake {
+            if pollfds[0].revents & POLLRDNORM != 0 {
+                if let Some(ref mut w) = wake_rx {
+                    while let Ok(n) = w.read(&mut wake_drain) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            1
+        } else {
+            0
+        };
+        for (slot, &(tidx, is_b)) in pollfds[start_idx..].iter().zip(owners.iter()) {
+            let rev = slot.revents;
+            if rev == 0 {
+                continue;
+            }
+            let t = &mut tunnels[tidx];
+            if t.dead {
+                continue;
+            }
+            if rev & POLLNVAL != 0 {
+                t.dead = true;
+                continue;
+            }
+            if !is_b {
+                if rev & (POLLRDNORM | POLLHUP | POLLERR) != 0 {
+                    read_into(&mut t.a, &mut t.a_to_b, &mut t.a_to_b_off, &mut t.a_eof, &mut t.dead, &mut tmp);
+                    if !t.dead {
+                        flush_buf(&mut t.b, &mut t.a_to_b, &mut t.a_to_b_off, t.a_eof, &mut t.b_shut, &mut t.dead);
+                    }
+                }
+                if !t.dead && (rev & POLLWRNORM != 0) {
+                    flush_buf(&mut t.a, &mut t.b_to_a, &mut t.b_to_a_off, t.b_eof, &mut t.a_shut, &mut t.dead);
+                }
+            } else {
+                if rev & (POLLRDNORM | POLLHUP | POLLERR) != 0 {
+                    read_into(&mut t.b, &mut t.b_to_a, &mut t.b_to_a_off, &mut t.b_eof, &mut t.dead, &mut tmp);
+                    if !t.dead {
+                        flush_buf(&mut t.a, &mut t.b_to_a, &mut t.b_to_a_off, t.b_eof, &mut t.a_shut, &mut t.dead);
+                    }
+                }
+                if !t.dead && (rev & POLLWRNORM != 0) {
+                    flush_buf(&mut t.b, &mut t.a_to_b, &mut t.a_to_b_off, t.a_eof, &mut t.b_shut, &mut t.dead);
+                }
+            }
+        }
+        let mut i = 0;
+        while i < tunnels.len() {
+            if tunnels[i].done() {
+                tunnels.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
@@ -776,8 +1001,7 @@ fn handle_client(
     mut client: TcpStream,
     route_lock: &RwLock<Route>,
     bypass_lock: &RwLock<Vec<String>>,
-    conns: &ActiveConns,
-    next_id: &AtomicU64,
+    reactor: &ReactorHandle,
 ) {
     let _ = client.set_nodelay(true);
     let Some((head_end, buf)) = read_http_head(&mut client) else { return };
@@ -811,7 +1035,7 @@ fn handle_client(
                     if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                         return;
                     }
-                    pipe_both_tracked(client, up, conns, next_id);
+                    reactor.add(client, up);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -830,7 +1054,7 @@ fn handle_client(
                     if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                         return;
                     }
-                    pipe_both_tracked(client, up, conns, next_id);
+                    reactor.add(client, up);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -845,7 +1069,7 @@ fn handle_client(
                         if buf.len() > head_end && up.write_all(&buf[head_end..]).is_err() {
                             return;
                         }
-                        pipe_both_tracked(client, up, conns, next_id);
+                        reactor.add(client, up);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -865,7 +1089,7 @@ fn handle_client(
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
-                    pipe_both_tracked(client, up, conns, next_id);
+                    reactor.add(client, up);
                 }
                 Err(_) => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -881,7 +1105,7 @@ fn handle_client(
                         if up.write_all(&rebuilt).is_err() {
                             return;
                         }
-                        pipe_both_tracked(client, up, conns, next_id);
+                        reactor.add(client, up);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -898,7 +1122,7 @@ fn handle_client(
                         if up.write_all(&rebuilt).is_err() {
                             return;
                         }
-                        pipe_both_tracked(client, up, conns, next_id);
+                        reactor.add(client, up);
                     }
                     Err(_) => {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -914,7 +1138,7 @@ pub struct VpnManager {
     proxy_port: u16,
     route: Arc<RwLock<Route>>,
     bypass: Arc<RwLock<Vec<String>>>,
-    conns: ActiveConns,
+    reactor: ReactorHandle,
     state: Arc<Mutex<VpnState>>,
     child: Arc<Mutex<Option<Child>>>,
     gen: Arc<AtomicU64>,
@@ -924,19 +1148,17 @@ impl VpnManager {
     pub fn new() -> Self {
         let route = Arc::new(RwLock::new(Route::Direct));
         let bypass = Arc::new(RwLock::new(Vec::new()));
-        let conns: ActiveConns = Arc::new(Mutex::new(HashMap::new()));
-        let next_id = Arc::new(AtomicU64::new(1));
+        let reactor = ReactorHandle::start();
         let listener = TcpListener::bind("127.0.0.1:0").ok();
         let proxy_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
         if let Some(l) = listener {
             let r = route.clone();
             let b = bypass.clone();
-            let c = conns.clone();
-            let n = next_id.clone();
+            let rx = reactor.clone();
             spawn_proxy_thread(move || {
                 for stream in l.incoming().flatten() {
-                    let (r2, b2, c2, n2) = (r.clone(), b.clone(), c.clone(), n.clone());
-                    spawn_proxy_thread(move || handle_client(stream, &r2, &b2, &c2, &n2));
+                    let (r2, b2, rx2) = (r.clone(), b.clone(), rx.clone());
+                    spawn_proxy_thread(move || handle_client(stream, &r2, &b2, &rx2));
                 }
             });
         }
@@ -944,7 +1166,7 @@ impl VpnManager {
             proxy_port,
             route,
             bypass,
-            conns,
+            reactor,
             state: Arc::new(Mutex::new(VpnState::Off)),
             child: Arc::new(Mutex::new(None)),
             gen: Arc::new(AtomicU64::new(0)),
@@ -967,7 +1189,7 @@ impl VpnManager {
         if let Ok(mut g) = self.bypass.write() {
             *g = hosts.to_vec();
         }
-        close_active_conns(&self.conns);
+        self.reactor.close_all();
     }
 
     fn set_route(&self, next: Route) {
@@ -975,7 +1197,7 @@ impl VpnManager {
             *g = next;
         }
         // Putus segera koneksi keep-alive lama agar tab yang sudah terbuka langsung memakai rute baru tanpa restart.
-        close_active_conns(&self.conns);
+        self.reactor.close_all();
     }
 
     fn kill_child(child_slot: &Mutex<Option<Child>>) {
@@ -1091,7 +1313,7 @@ impl VpnManager {
 
         let state_arc = self.state.clone();
         let route_arc = self.route.clone();
-        let conns_arc = self.conns.clone();
+        let reactor = self.reactor.clone();
         let child_arc = self.child.clone();
         let gen_arc = self.gen.clone();
         let local_port = self.proxy_port;
@@ -1157,7 +1379,7 @@ impl VpnManager {
             if let Ok(mut g) = route_arc.write() {
                 *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
             }
-            close_active_conns(&conns_arc);
+            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(90);
             Self::notify_ui(hwnd);
             let fallback_loc = match region.as_str() {
@@ -1192,7 +1414,7 @@ impl VpnManager {
 
         let state_arc = self.state.clone();
         let route_arc = self.route.clone();
-        let conns_arc = self.conns.clone();
+        let reactor = self.reactor.clone();
         let child_arc = self.child.clone();
         let gen_arc = self.gen.clone();
         let local_port = self.proxy_port;
@@ -1258,7 +1480,7 @@ impl VpnManager {
             if let Ok(mut g) = route_arc.write() {
                 *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
             }
-            close_active_conns(&conns_arc);
+            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(85);
             Self::notify_ui(hwnd);
             let res = Self::probe_exit_ip(local_port);
@@ -1296,7 +1518,7 @@ impl VpnManager {
 
         let state_arc = self.state.clone();
         let route_arc = self.route.clone();
-        let conns_arc = self.conns.clone();
+        let reactor = self.reactor.clone();
         let child_arc = self.child.clone();
         let gen_arc = self.gen.clone();
         let local_port = self.proxy_port;
@@ -1400,7 +1622,7 @@ impl VpnManager {
             if let Ok(mut g) = route_arc.write() {
                 *g = Route::HttpProxy { host: "127.0.0.1".into(), port: tor_port, auth_b64: None };
             }
-            close_active_conns(&conns_arc);
+            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(99);
             Self::notify_ui(hwnd);
             let (ip, raw_loc) = Self::probe_exit_ip(local_port)
@@ -1600,6 +1822,23 @@ mod tests {
         // Switch LIVE kembali ke Direct
         mgr.stop();
         assert!(fetch().ends_with("DIRECT_OK"));
+
+        // Uji multiplex paralel (16 koneksi bersamaan melalui 1 thread reactor WSAPoll)
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+                    let req = format!("GET http://127.0.0.1:{origin_port}/p HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n");
+                    c.write_all(req.as_bytes()).unwrap();
+                    let mut out = String::new();
+                    c.read_to_string(&mut out).unwrap();
+                    assert!(out.ends_with("DIRECT_OK"));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     #[test]

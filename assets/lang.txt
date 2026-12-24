@@ -673,6 +673,9 @@ Privasi · Tor (Jepang)|Privacy · Tor (Japan)|Privacidad · Tor (Japón)|隐私
 Privasi · Tor (Jerman)|Privacy · Tor (Germany)|Privacidad · Tor (Alemania)|隐私 · Tor（德国）
 Privasi · Tor (Inggris)|Privacy · Tor (UK)|Privacidad · Tor (Reino Unido)|隐私 · Tor（英国）
 Privasi · Tor (Swiss)|Privacy · Tor (Switzerland)|Privacidad · Tor (Suiza)|隐私 · Tor（瑞士）
+# Velora Browser 1.8.0 (WSAPoll Reactor, GPU/V8 Caps, Discard Tab & Zero-Alloc Shield)
+Lepas|Unload|Descargar|释放
+Lepas memori tab|Unload tab from RAM|Liberar pestaña de la RAM|从内存中释放标签页
 Alamat ini tidak ditemukan|This address could not be found|No se encontró esta dirección|找不到该地址
 Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, internet connection, or DNS setting|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
 Situs ini terlalu lama menjawab|This site took too long to respond|Este sitio tardó demasiado en responder|该网站响应超时

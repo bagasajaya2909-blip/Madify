@@ -60,16 +60,25 @@ fn is_custom_blocked(url: &str) -> bool {
 }
 
 fn is_community_blocked(url: &str) -> bool {
-    let host = host_of(url).to_ascii_lowercase();
-    if host.is_empty() {
+    let raw = host_of(url);
+    if raw.is_empty() || raw.len() > 255 {
         return false;
     }
+    // Zero-allocation ASCII lowercase di stack buffer (menghindari ribuan alokasi String/menit di XHR/script).
+    let mut buf = [0u8; 256];
+    let len = raw.len();
+    for (dst, &b) in buf[..len].iter_mut().zip(raw.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let Ok(host) = std::str::from_utf8(&buf[..len]) else {
+        return false;
+    };
     COMMUNITY_BLOCK.with(|set| {
         let s = set.borrow();
         if s.is_empty() {
             return false;
         }
-        let mut tail = host.as_str();
+        let mut tail = host;
         loop {
             if s.contains(tail) {
                 return true;
@@ -586,7 +595,7 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
     let gpu = if gpu_mode == 1 {
         " --disable-gpu --disable-gpu-compositing"
     } else {
-        " --gpu-program-cache-size-kb=4096"
+        " --gpu-program-cache-size-kb=4096 --force-gpu-mem-available-mb=128"
     };
     let proxy = if proxy_port > 0 {
         format!(
@@ -597,7 +606,7 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
     };
     format!(
         "{cache}{proc}{gpu}{proxy} --process-per-site \
-         --js-flags=--optimize-for-size \
+         --js-flags=\"--optimize-for-size --max-old-space-size=512\" \
          --disable-background-networking --disable-component-update \
          --disable-domain-reliability --disable-sync --disable-breakpad \
          --no-first-run --metrics-recording-only \
@@ -2521,12 +2530,13 @@ mod tests {
         assert!(!normal.contains("--disable-gpu-shader-disk-cache"));
         assert!(normal.contains("--renderer-process-limit=3"));
         assert!(normal.contains("--gpu-program-cache-size-kb=4096"));
+        assert!(normal.contains("--force-gpu-mem-available-mb=128"));
         assert!(!normal.contains("--disable-gpu "));
         assert!(normal.contains("--proxy-server=http://127.0.0.1:18080"));
         assert!(normal.contains("--proxy-bypass-list=localhost;127.0.0.1;[::1]"));
         assert!(normal.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(normal.contains("--process-per-site"));
-        assert!(normal.contains("--js-flags=--optimize-for-size"));
+        assert!(normal.contains("--js-flags=\"--optimize-for-size --max-old-space-size=512\""));
         assert!(normal.contains("--disable-features="));
 
         let ram = chromium_args(true, 0, 1, 0);
@@ -2538,7 +2548,7 @@ mod tests {
         assert!(!ram.contains("--proxy-server="));
         assert!(!ram.contains("104857600"));
         assert!(ram.contains("--process-per-site"));
-        assert!(ram.contains("--js-flags=--optimize-for-size"));
+        assert!(ram.contains("--js-flags=\"--optimize-for-size --max-old-space-size=512\""));
         assert!(ram.contains("--disable-features="));
 
         assert!(super::is_gpu_heavy_host("www.youtube.com"));

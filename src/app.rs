@@ -197,8 +197,11 @@ pub enum Ev {
     OpenBurnUrl(String),
     /// Hasil simpan tangkapan layar PNG (path, berhasil).
     ShotSaved(PathBuf, bool),
-    /// Tidurkan tab latar yang berbagi proses renderer pada baris `madify://memory`.
+    /// Tidurkan atau lepas tab latar yang berbagi proses renderer pada baris `velora://memory`.
     MemSleep(usize),
+    MemDiscard(usize),
+    /// Lepas 1 tab latar dari RAM (0 MB, judul & ikon tetap di tab bar).
+    DiscardTab(u64),
     Ext(ExtEv),
     ExtMsg,
     /// Cari di halaman & filter riwayat/bookmark.
@@ -319,7 +322,7 @@ enum Hit {
     Downloads, PickDns, Upgrade, NoNews, ShieldUpgrade, NoShieldNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize),
     CustomBlockDel(usize), AddCustomBlock, AudioCtl, Splitter, SplitSwap, SplitClose, Palette,
-    ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media, Vpn,
+    ZoomReset, MemSleep(usize), MemDiscard(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media, Vpn,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1022,6 +1025,24 @@ impl App {
                 let h = host_of(&t.url).to_ascii_lowercase();
                 !h.is_empty() && row.hosts.iter().any(|rh| rh == &h)
             }
+        })
+    }
+    pub(super) fn mem_row_can_discard(&self, i: usize) -> bool {
+        let Some(row) = self.mem.get(i) else { return false };
+        if row.hosts.is_empty() {
+            return false;
+        }
+        let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+        self.tabs.iter().enumerate().any(|(idx, t)| {
+            idx != self.active
+                && !split_pair.is_some_and(|(l, r)| idx == l || idx == r)
+                && !t.shown
+                && t.view.is_some()
+                && t.downloads == 0
+                && {
+                    let h = host_of(&t.url).to_ascii_lowercase();
+                    !h.is_empty() && row.hosts.iter().any(|rh| rh == &h)
+                }
         })
     }
     /// Pemakaian memori terhadap batas, 0 sampai 1.
@@ -3077,6 +3098,53 @@ impl App {
                     }
                 }
             }
+            Ev::MemDiscard(i) => {
+                let hosts = self.mem.get(i).map(|m| m.hosts.clone()).unwrap_or_default();
+                let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+                if !hosts.is_empty() {
+                    let mut dropped = false;
+                    for (idx, t) in self.tabs.iter_mut().enumerate() {
+                        if idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r) || t.shown || t.downloads > 0 || t.view.is_none() {
+                            continue;
+                        }
+                        let h = host_of(&t.url).to_ascii_lowercase();
+                        if hosts.iter().any(|rh| rh == &h) {
+                            t.view = None;
+                            t.back = false;
+                            t.fwd = false;
+                            t.audio = false;
+                            t.pip = false;
+                            dropped = true;
+                        }
+                    }
+                    if dropped {
+                        let trim_gpu = self.set.gpu_mode == 0 && !self.visible_needs_gpu();
+                        self.trim_background_renderers(false, false, trim_gpu);
+                        self.trim_due = Some(Instant::now() + Duration::from_secs(1));
+                        self.mem = engine::memory_report(self.env.as_ref(), self.vpn.child_pid());
+                    }
+                }
+            }
+            Ev::DiscardTab(id) => {
+                let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+                if let Some(idx) = self.index(id) {
+                    if idx != self.active
+                        && !split_pair.is_some_and(|(l, r)| idx == l || idx == r)
+                        && !self.tabs[idx].shown
+                        && self.tabs[idx].downloads == 0
+                        && self.tabs[idx].view.is_some()
+                    {
+                        self.tabs[idx].view = None;
+                        self.tabs[idx].back = false;
+                        self.tabs[idx].fwd = false;
+                        self.tabs[idx].audio = false;
+                        self.tabs[idx].pip = false;
+                        let trim_gpu = self.set.gpu_mode == 0 && !self.visible_needs_gpu();
+                        self.trim_background_renderers(false, false, trim_gpu);
+                        self.trim_due = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                }
+            }
             Ev::VpnToggle => {
                 if self.vpn.state().is_active() {
                     self.vpn.stop();
@@ -3673,6 +3741,21 @@ impl App {
             self.trim_due = None;
             if over {
                 engine::trim_process();
+                // Saat RAM lewat batas, minta GC ringan (moderate) pada tab aktif juga agar SPA berat melepaskan sampah JS/Skia tanpa reload.
+                if pressure_trim && !self.minimized {
+                    if let Some(v) = &self.tabs[self.active].view {
+                        v.purge_memory(false);
+                    }
+                    if let Some((li, ri, _)) = self.split_active() {
+                        for idx in [li, ri] {
+                            if idx != self.active {
+                                if let Some(v) = &self.tabs[idx].view {
+                                    v.purge_memory(false);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let any_av = self.tabs.iter().any(|t| t.audio || t.pip);
             let trim_aux = !any_av && (self.minimized || over);
@@ -4083,6 +4166,7 @@ impl App {
             Hit::Palette => self.modals.push(Modal::Palette),
             Hit::ZoomReset => self.command(Cmd::ZoomReset),
             Hit::MemSleep(i) => self.handle(Ev::MemSleep(i)),
+            Hit::MemDiscard(i) => self.handle(Ev::MemDiscard(i)),
             Hit::AddDl => self.modals.push(Modal::AddDl),
             Hit::DlTurbo => self.cycle_dl_turbo(),
             Hit::DlLimit => self.cycle_dl_limit(),

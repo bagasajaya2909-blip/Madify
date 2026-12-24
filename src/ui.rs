@@ -2253,6 +2253,11 @@ impl App {
             if page == Page::Memory {
                 self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else if !self.mem[i].hosts.is_empty() { "\u{E774}" } else { "\u{E950}" });
                 l += s(48);
+                if self.mem_row_can_discard(i) {
+                    let bw = c.text_width(tr("Lepas"), &self.fonts.semi) + s(44);
+                    self.pill(&c, rect(end - bw, cy - s(16), bw, s(32)), "\u{E74D}", "Lepas", Hit::MemDiscard(i), false);
+                    end -= bw + s(8);
+                }
                 if self.mem_row_can_sleep(i) {
                     let bw = c.text_width(tr("Tidurkan"), &self.fonts.semi) + s(46);
                     self.pill(&c, rect(end - bw, cy - s(16), bw, s(32)), "\u{E708}", "Tidurkan", Hit::MemSleep(i), false);
@@ -2512,6 +2517,17 @@ impl App {
                     v.push(cmd("\u{E8FD}", side, "", Cmd::SideTabs));
                     let pinned = self.index(id).is_some_and(|i| self.tabs[i].pinned);
                     v.push(item(if pinned { "\u{E77A}" } else { "\u{E718}" }, if pinned { "Lepas sematan" } else { "Sematkan tab" }, "Alt+Shift+P", Some(Ev::Pin(id))));
+                    let split_pair = self.split_active().map(|(l, r, _)| (l, r));
+                    let can_discard = self.index(id).is_some_and(|i| {
+                        i != self.active
+                            && !split_pair.is_some_and(|(l, r)| i == l || i == r)
+                            && self.tabs[i].page == Page::Web
+                            && self.tabs[i].view.is_some()
+                            && self.tabs[i].downloads == 0
+                    });
+                    if can_discard {
+                        v.push(item("\u{E74D}", "Lepas memori tab", "", Some(Ev::DiscardTab(id))));
+                    }
                     if self.split_active().is_some() {
                         v.push(item("\u{E8AB}", "Tukar kiri–kanan", "", Some(Ev::SwapSplit)));
                         v.push(item("\u{E711}", "Tutup Split View", "", Some(Ev::ExitSplit)));
