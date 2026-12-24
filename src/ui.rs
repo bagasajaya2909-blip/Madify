@@ -507,7 +507,7 @@ impl App {
         let base = if self.private { lerp(k.bar, 0x4a2a86, 0.45) } else { k.bar };
         c.fill(&rect(0, 0, w, h), base);
 
-        // kartu pemberitahuan versi baru
+        // kartu pemberitahuan versi baru atau pembaruan filter Velora Shield
         if let Some(v) = self.news.as_ref().map(|n| n.version.clone()) {
             let r = rect(s(10), h - s(NOTICE) + s(4), w - s(20), s(NOTICE - 12));
             c.round2(&r, s(16), ga, gb);
@@ -522,6 +522,29 @@ impl App {
             let l = r.left + s(62);
             c.text(&trf("Velora {} sudah tersedia", &[&v]), &RECT { left: l, top: r.top + s(8), right: b.left - s(10), bottom: r.top + s(29) }, &self.fonts.bold, k.text, LEFT);
             let sub = tr("Velora dibuka ulang setelah diperbarui, tab kamu tetap ada");
+            c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
+        } else if self.shield_news {
+            let r = rect(s(10), h - s(NOTICE) + s(4), w - s(20), s(NOTICE - 12));
+            c.round2(&r, s(16), ga, gb);
+            c.round(&inset(&r, s(1)), s(15), op(lerp(k.field, ga & 0xffffff, 0.10)));
+            let ic = rect(r.left + s(16), r.top + s(11), s(32), s(32));
+            c.round2(&ic, s(16), 0x48 << 24 | ga & 0xffffff, 0x48 << 24 | gb & 0xffffff);
+            c.text("\u{EA18}", &ic, &self.fonts.icon, ac, CENTER);
+            let close = rect(r.right - s(42), r.top + s(11), s(32), s(32));
+            self.button(&c, close, "\u{E8BB}", Hit::NoShieldNews, true, Some(k.dim));
+            let busy = self.shield_rx.is_some();
+            let label = if busy { "Mengunduh…" } else { "Perbarui" };
+            let bw = c.text_width(tr(label), &self.fonts.semi) + s(62);
+            let b = rect(close.left - s(8) - bw, r.top + s(9), bw, s(36));
+            self.pill(&c, b, "\u{E896}", label, Hit::ShieldUpgrade, !busy);
+            let l = r.left + s(62);
+            let title = if engine::community_block_len() == 0 {
+                tr("Daftar filter Velora Shield siap diunduh")
+            } else {
+                tr("Pembaruan filter Velora Shield tersedia")
+            };
+            c.text(title, &RECT { left: l, top: r.top + s(8), right: b.left - s(10), bottom: r.top + s(29) }, &self.fonts.bold, k.text, LEFT);
+            let sub = tr("Perbarui daftar blokir iklan & YouTube (~1–2 MB, langsung aktif tanpa restart)");
             c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
         }
 
@@ -1458,13 +1481,15 @@ impl App {
                     let shield_n = engine::community_block_len();
                     let shield_sub = if self.shield_rx.is_some() {
                         tr("Sedang mengunduh daftar filter komunitas…").to_string()
+                    } else if shield_n > 0 && self.shield_news {
+                        trf("{} domain aktif · Pembaruan filter tersedia", &[&shield_n])
                     } else if shield_n > 0 {
                         trf("{} domain filter komunitas aktif (~1–2 MB)", &[&shield_n])
                     } else {
                         tr("Unduh daftar filter ringan (~1–2 MB) untuk blokir iklan membandel tanpa ekstensi").to_string()
                     };
                     let btn_lbl = if self.shield_rx.is_some() { "Mengunduh…" } else { "Perbarui" };
-                    self.button_row(&c, row(y), "\u{E83D}", "Daftar filter Velora Shield", &shield_sub, btn_lbl, 14, shield_n == 0);
+                    self.button_row(&c, row(y), "\u{E83D}", "Daftar filter Velora Shield", &shield_sub, btn_lbl, 14, shield_n == 0 || self.shield_news);
                     y += rh + gap;
                 }
                 self.toggle_row(&c, row(y), "\u{E72E}", "Selalu gunakan HTTPS", "Otomatis tingkatkan tautan http:// ke https:// kecuali alamat lokal", 6);

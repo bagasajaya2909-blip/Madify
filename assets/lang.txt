@@ -592,3 +592,8 @@ Sedang mengunduh daftar filter komunitas…|Downloading community filter list…
 Unduh daftar filter ringan (~1–2 MB) untuk blokir iklan membandel tanpa ekstensi|Download lightweight filter list (~1–2 MB) to block stubborn ads without extensions|Descarga una lista ligera (~1–2 MB) para bloquear anuncios persistentes sin extensiones|下载轻量过滤列表（约 1–2 MB），无需扩展即可拦截顽固广告
 Velora Shield diperbarui ({} domain aktif).|Velora Shield updated ({} domains active).|Velora Shield actualizado ({} dominios activos).|Velora Shield 已更新（{} 个域名生效）。
 Gagal memperbarui daftar filter: {}|Failed to update filter list: {}|Error al actualizar la lista de filtros: {}|更新过滤列表失败：{}
+# Velora Browser 1.1.1 (Velora Shield Update Notice)
+Daftar filter Velora Shield siap diunduh|Velora Shield filter list ready to download|Lista de filtros Velora Shield lista para descargar|Velora Shield 过滤列表已就绪，可立即下载
+Pembaruan filter Velora Shield tersedia|Velora Shield filter update available|Actualización de filtros Velora Shield disponible|Velora Shield 过滤列表有可用更新
+Perbarui daftar blokir iklan & YouTube (~1–2 MB, langsung aktif tanpa restart)|Update ad & YouTube blocklist (~1–2 MB, applies instantly without restart)|Actualiza la lista de anuncios y YouTube (~1–2 MB, se aplica al instante)|更新广告与 YouTube 过滤列表（约 1–2 MB，无需重启立即生效）
+{} domain aktif · Pembaruan filter tersedia|{} domains active · Filter update available|{} dominios activos · Actualización disponible|已启用 {} 个域名 · 有可用更新

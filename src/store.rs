@@ -937,6 +937,55 @@ const SHIELD_SOURCES: &[&str] = &[
     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt",
 ];
 
+/// Endpoint ringan (~1 KB) untuk mengecek revisi terbaru daftar HaGeZi Light tanpa mengunduh seluruh berkas.
+const SHIELD_REV_API: &str = "https://api.github.com/repos/hagezi/dns-blocklists/commits?path=domains/light.txt&per_page=1";
+
+/// Baca revisi `# rev: <sha>` dari tajuk berkas `shield_hosts.txt`.
+pub fn parse_shield_rev(raw: &str) -> Option<String> {
+    for line in raw.lines().take(5) {
+        if let Some(rest) = line.trim().strip_prefix("# rev:") {
+            let rev = rest.trim();
+            if !rev.is_empty() && rev.len() <= 64 {
+                return Some(rev.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Ambil SHA commit terbaru dari respons JSON GitHub Commits API.
+pub fn parse_github_commit_sha(raw: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let sha = v.as_array()?.first()?.get("sha")?.as_str()?.trim();
+    (!sha.is_empty() && sha.len() <= 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_string())
+}
+
+fn fetch_shield_remote_rev() -> Option<String> {
+    let raw = crate::google::http_max("GET", SHIELD_REV_API, "Accept: application/vnd.github+json", &[], 64_000).ok()?;
+    parse_github_commit_sha(&raw)
+}
+
+/// Cek ringan apakah ada pembaruan daftar filter Velora Shield:
+/// - `true` bila belum pernah diunduh, atau revisi HaGeZi Light di GitHub lebih baru dari yang tersimpan,
+///   atau berkas lokal sudah berumur >= 7 hari saat API tidak terjangkau.
+pub fn check_shield_update(dir: &Path) -> bool {
+    let path = dir.join(SHIELD_FILE);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return true; // belum pernah diunduh
+    };
+    let age_secs = meta.modified().ok().and_then(|m| m.elapsed().ok()).map_or(u64::MAX, |d| d.as_secs());
+    // Jangan ganggu bila baru diperbarui < 12 jam yang lalu.
+    if age_secs < 12 * 3600 {
+        return false;
+    }
+    let local_rev = std::fs::read_to_string(&path).ok().and_then(|s| parse_shield_rev(&s));
+    if let Some(remote_rev) = fetch_shield_remote_rev() {
+        return local_rev.as_deref() != Some(remote_rev.as_str());
+    }
+    // Fallback offline/rate-limit: ingatkan bila daftar sudah lebih dari 7 hari.
+    age_secs >= 7 * 24 * 3600
+}
+
 /// Domain inti yang tidak pernah boleh masuk daftar blokir komunitas.
 const SHIELD_SAFE: &[&str] = &[
     "youtube.com",
@@ -1026,10 +1075,16 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
     if ok_sources == 0 || set.is_empty() {
         return Err(if last_err.is_empty() { "Daftar filter kosong".into() } else { last_err });
     }
+    let rev = fetch_shield_remote_rev();
     let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     let mut body = String::with_capacity(sorted.len() * 20);
     body.push_str("# Velora Shield community filter list (Peter Lowe + HaGeZi Light)\n");
+    if let Some(r) = &rev {
+        body.push_str("# rev: ");
+        body.push_str(r);
+        body.push('\n');
+    }
     for d in &sorted {
         body.push_str(d);
         body.push('\n');
@@ -1344,5 +1399,9 @@ mod tests {
             "# comment\n! adblock comment\n0.0.0.0 ads.bad.test\n127.0.0.1 track.bad.test # note\n||pop.bad.test^\nyoutube.com\nlocalhost\nnot a host\n",
         );
         assert_eq!(parsed, vec!["ads.bad.test", "track.bad.test", "pop.bad.test"]);
+        assert_eq!(parse_shield_rev("# Velora Shield\n# rev: deadbeef1234\nads.test\n").as_deref(), Some("deadbeef1234"));
+        assert_eq!(parse_shield_rev("ads.test\n"), None);
+        assert_eq!(parse_github_commit_sha(br#"[{"sha":"0123abcd"}] "#).as_deref(), Some("0123abcd"));
+        assert_eq!(parse_github_commit_sha(br#"[{"sha":"not-hex!"}]"#), None);
     }
 }

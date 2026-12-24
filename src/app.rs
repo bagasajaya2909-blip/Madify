@@ -300,7 +300,7 @@ enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Menu, Omni,
     Mark(usize), Wall, Row(usize), RowDel(usize), RowEdit(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8), Workspace,
-    Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
+    Downloads, PickDns, Upgrade, NoNews, ShieldUpgrade, NoShieldNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
     FindPrev, FindNext, FindCase, FindClose, FindBox, AllowDel(usize), PermDel(usize),
     CustomBlockDel(usize), AddCustomBlock, AudioCtl, Splitter, SplitSwap, SplitClose, Palette,
     ZoomReset, MemSleep(usize), AddDl, DlTurbo, DlLimit, DlQueue, DlSort, Media,
@@ -556,6 +556,9 @@ pub struct App {
     fetching: bool,
     upd: Option<std::sync::mpsc::Receiver<update::Msg>>,
     shield_rx: Option<std::sync::mpsc::Receiver<ShieldUpdate>>,
+    shield_check_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    shield_checked: Option<Instant>,
+    pub(super) shield_news: bool,
     asked: Option<Instant>,
     exts: Vec<ext::Ext>,
     ext_pop: Option<ext::ExtPop>,
@@ -822,6 +825,9 @@ impl App {
             fetching: false,
             upd: None,
             shield_rx: None,
+            shield_check_rx: None,
+            shield_checked: None,
+            shield_news: false,
             asked: None,
             exts: vec![],
             ext_pop: None,
@@ -1014,7 +1020,7 @@ impl App {
         } else {
             self.s(88) - self.lift()
                 + if self.set.bookmark_bar && !self.marks.is_empty() { self.s(32) } else { 0 }
-                + if self.news.is_some() { self.s(NOTICE) } else { 0 }
+                + if self.news.is_some() || self.shield_news { self.s(NOTICE) } else { 0 }
                 + if self.find_bar_visible() { self.s(42) } else { 0 }
         }
     }
@@ -1202,6 +1208,24 @@ impl App {
 
     // ---- pembaruan ----
 
+    /// Cek ringan di latar belakang apakah ada pembaruan daftar filter Velora Shield (tiap 12 jam).
+    fn ask_shield_update(&mut self) {
+        let due = self.shield_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600));
+        if self.private || !self.set.adblock || !due || self.shield_rx.is_some() || self.shield_check_rx.is_some() {
+            return;
+        }
+        self.shield_checked = Some(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shield_check_rx = Some(rx);
+        let dir = self.dir.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let has_upd = store::check_shield_update(&dir);
+            let _ = tx.send(has_upd);
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
     /// Unduh & perbarui daftar filter komunitas Velora Shield (~1–2 MB) di latar belakang.
     pub(super) fn start_shield_update(&mut self) {
         if self.shield_rx.is_some() {
@@ -1219,12 +1243,19 @@ impl App {
     }
 
     fn poll_shield_update(&mut self) {
+        if let Some(has_upd) = self.shield_check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.shield_check_rx = None;
+            if has_upd && self.set.adblock {
+                self.shield_news = true;
+            }
+        }
         let Some(res) = self.shield_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
         };
         self.shield_rx = None;
         match res {
             Ok((count, set)) => {
+                self.shield_news = false;
                 engine::set_community_block(set);
                 if self.set.adblock {
                     for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
@@ -2303,6 +2334,7 @@ impl App {
             }
             Ev::Tick => {
                 self.ask_update();
+                self.ask_shield_update();
                 self.refresh_exts();
                 paint = self.tick();
             }
@@ -3715,6 +3747,8 @@ impl App {
             Hit::Downloads => self.open_page(Page::Downloads),
             Hit::Upgrade => self.upgrade(),
             Hit::NoNews => self.news = None,
+            Hit::ShieldUpgrade => self.start_shield_update(),
+            Hit::NoShieldNews => self.shield_news = false,
             Hit::PickDns => self.handle(Ev::Section(7)),
             Hit::Dl(i, what) => self.dl_act(i, what),
             Hit::Ext(i, what) => self.ext_act(i, what),
