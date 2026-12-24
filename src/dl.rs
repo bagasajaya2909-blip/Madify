@@ -775,9 +775,23 @@ impl App {
         let w = s(860).min(area.right - s(40));
         let x = (area.right - w) / 2;
         let rh = s(104);
-        let n = self.dls.len();
-        self.scroll_max = (s(204) + n as i32 * rh - (area.bottom - area.top)).max(0);
-        let y0 = area.top + s(20) - self.scroll;
+        let filter_h = if self.list_filter_visible() { s(54) } else { 0 };
+        let q = self.list_filter.trim().to_lowercase();
+        let shown: Vec<usize> = (0..self.dls.len())
+            .rev()
+            .filter(|&i| {
+                if q.is_empty() {
+                    return true;
+                }
+                let d = &self.dls[i];
+                d.name().to_lowercase().contains(&q)
+                    || d.host.to_lowercase().contains(&q)
+                    || d.url.to_lowercase().contains(&q)
+            })
+            .collect();
+        let n = shown.len();
+        self.scroll_max = (filter_h + s(204) + n as i32 * rh - (area.bottom - area.top)).max(0);
+        let y0 = area.top + filter_h + s(20) - self.scroll;
         let run = self.dls.iter().filter(|d| d.state == State::Run).count();
         let queued = self.dls.iter().filter(|d| d.state == State::Queued).count();
         let sub = if run > 0 && queued > 0 {
@@ -837,15 +851,15 @@ impl App {
 
         let y1 = y0 + s(160);
         if n == 0 {
-            self.empty(&c, rect(x, y1, w, s(160)), "\u{E896}", tr("Belum ada unduhan"));
+            let msg = if self.dls.is_empty() { tr("Belum ada unduhan") } else { tr("Tidak ada hasil yang cocok") };
+            self.empty(&c, rect(x, y1, w, s(160)), "\u{E896}", msg);
         }
-        for at in 0..n {
-            let i = n - 1 - at; // terbaru di atas
+        for (at, &i) in shown.iter().enumerate() {
             let r = rect(x, y1 + at as i32 * rh, w, rh - s(10));
             if r.top > area.bottom {
                 break;
             }
-            if r.bottom < area.top {
+            if r.bottom < area.top + filter_h {
                 continue;
             }
             self.card(&c, &r, 0.0);
@@ -957,6 +971,17 @@ impl App {
                 }
                 let pct = format!("{:.1}%", part * 100.0);
                 c.text(&pct, &RECT { left: r.right - s(90), top: r.top + s(54), right: r.right - s(18), bottom: r.top + s(73) }, &self.fonts.semi, k.text, RIGHT);
+            }
+        }
+        // Bilah pencarian cepat Unduhan tetap di puncak halaman.
+        if self.list_filter_visible() {
+            c.fill(&rect(area.left, area.top, area.right - area.left, filter_h + s(4)), k.page);
+            let fbox = rect(x, area.top + s(10), w, s(38));
+            c.round(&fbox, s(13), op(k.field));
+            c.text("\u{E721}", &rect(fbox.left + s(10), fbox.top, s(24), s(38)), &self.fonts.icon, k.dim, CENTER);
+            self.hits.push((fbox, Hit::FindBox));
+            if !self.list_filter.is_empty() {
+                self.button(&c, rect(fbox.right - s(34), fbox.top + s(4), s(30), s(30)), "\u{E711}", Hit::FindClose, true, Some(k.dim));
             }
         }
     }

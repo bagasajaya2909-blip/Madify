@@ -68,7 +68,7 @@ pub enum Cmd {
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader, Translate,
-    PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot, ShotCopy, ShotFull,
+    PinTab, Find, FindNext, FindPrev, Split, Palette, DevTools, Screenshot, ShotCopy, ShotFull, CloseDupes,
 }
 
 pub enum ExtEv {
@@ -499,6 +499,10 @@ pub struct App {
     shown_url: (u64, String),
     sugg: Vec<Bookmark>,
     sugg_sel: i32,
+    sugg_gen: u64,
+    sugg_rx: Option<std::sync::mpsc::Receiver<(u64, String, Vec<String>)>>,
+    /// Tooltip tab saat kursor diarahkan ke tab (id tab, kotak tab).
+    pub(super) tab_tip: Option<(u64, RECT)>,
     minimized: bool,
     page_full: bool,
     user_full: bool,
@@ -519,8 +523,8 @@ pub struct App {
     pop: Option<ui::Pop>,
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
-    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Kawah Hidup, pembaruan, tab vertikal, HTTPS-Only, strip tracking, autofill, simpan sandi, pratinjau tautan, cache di RAM, tidur tab pin, lepas tab cerdas.
-    tog: [f32; 14],
+    /// Posisi sakelar 0..1: blokir iklan, bar bookmark, pulihkan tab, Aurora Hidup, pembaruan, tab vertikal, HTTPS-Only, strip tracking, autofill, simpan sandi, pratinjau tautan, cache di RAM, tidur tab pin, lepas tab cerdas, saran pencarian, auto cache, auto riwayat.
+    tog: [f32; 17],
     side_scroll: i32,
     /// Lebar tombol "Pasang di Madify" di kotak alamat.
     offer_w: i32,
@@ -732,16 +736,18 @@ impl App {
         let tog = [
             set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs,
             set.https_only, set.strip_tracking, set.autofill, set.save_pass, set.status_bar, set.ram_cache,
-            set.sleep_pinned, set.smart_discard,
+            set.sleep_pinned, set.smart_discard, set.search_suggest, set.auto_clean_cache, set.auto_prune_history,
         ]
         .map(|b| b as u8 as f32);
         let google_ready = crate::google::config(&dir).is_some();
         let wall_custom_ok = set.wallpaper.strip_prefix("file:").is_some_and(|n| store::wall_file(&dir, n).is_some());
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (dl_tx, dl_rx) = std::sync::mpsc::channel();
+        let mut history: Vec<Visit> = if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() };
+        let history_dirty = !private && set.auto_prune_history && store::prune_old_history(&mut history, 30);
         let mut app = Self {
             hwnd, edit, find_edit, popup, private, set, marks,
-            history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
+            history,
             allowlist,
             custom_block,
             perms,
@@ -749,7 +755,7 @@ impl App {
             dark_sites,
             zooms,
             dir,
-            history_dirty: false,
+            history_dirty,
             session_dirty: true,
             mem_tick: 0,
             save_tick: 0,
@@ -792,6 +798,9 @@ impl App {
             shown_url: (0, "\0".into()),
             sugg: vec![],
             sugg_sel: -1,
+            sugg_gen: 0,
+            sugg_rx: None,
+            tab_tip: None,
             minimized: false,
             page_full: false,
             user_full: false,
@@ -1030,7 +1039,7 @@ impl App {
         !self.bar_hidden() && self.find_open && self.tabs[self.active].page == Page::Web
     }
     pub(super) fn list_filter_visible(&self) -> bool {
-        !self.bar_hidden() && matches!(self.tabs[self.active].page, Page::History | Page::Bookmarks) && self.split_active().is_none()
+        !self.bar_hidden() && matches!(self.tabs[self.active].page, Page::History | Page::Bookmarks | Page::Downloads) && self.split_active().is_none()
     }
     fn chrome_h(&self) -> i32 {
         if self.bar_hidden() {
@@ -1277,6 +1286,20 @@ impl App {
                 self.shield_news = true;
             }
         }
+        if let Some((gen, orig_q, items)) = self.sugg_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sugg_rx = None;
+            if gen == self.sugg_gen && self.typed && self.edit_text() == orig_q && !items.is_empty() {
+                for term in items {
+                    if !self.sugg.iter().any(|b| b.title.eq_ignore_ascii_case(&term)) {
+                        self.sugg.push(Bookmark { url: format!("velora-search:{term}"), title: term });
+                    }
+                    if self.sugg.len() >= 8 {
+                        break;
+                    }
+                }
+                self.show_suggest();
+            }
+        }
         let Some(res) = self.shield_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
         };
@@ -1493,10 +1516,51 @@ impl App {
         }
     }
 
+    fn maybe_auto_clean_cache(&self) {
+        if !self.private && self.set.auto_clean_cache {
+            if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
+                v.clear_cache_only();
+            }
+            store::clear_offline_cache(&self.dir);
+        }
+    }
+
+    fn close_duplicate_tabs(&mut self) {
+        let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        // Prioritaskan tab aktif & tab Pin agar tidak pernah ikut tertutup.
+        let active_id = self.tabs[self.active].id;
+        for t in &self.tabs {
+            if t.page == Page::Web && !t.url.is_empty() && (t.id == active_id || t.pinned || t.downloads > 0) {
+                seen.insert(norm(&t.url));
+            }
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|t| {
+            if t.page != Page::Web || t.url.is_empty() || t.id == active_id || t.pinned || t.downloads > 0 {
+                return true;
+            }
+            seen.insert(norm(&t.url))
+        });
+        let removed = before.saturating_sub(self.tabs.len());
+        self.active = self.index(active_id).unwrap_or(0);
+        if self.split.is_some_and(|(l, r, _)| self.index(l).is_none() || self.index(r).is_none()) {
+            self.split = None;
+        }
+        if removed > 0 {
+            self.session_dirty = true;
+            self.trim_due = Some(Instant::now() + Duration::from_secs(2));
+            self.modals.push(Modal::Msg(trf("{} tab duplikat ditutup.", &[&removed])));
+        } else {
+            self.modals.push(Modal::Msg(tr("Tidak ada tab duplikat.").into()));
+        }
+    }
+
     fn quit(&mut self) {
         if self.tabs.iter().any(|t| t.downloads > 0) {
             self.modals.push(Modal::ConfirmQuit);
         } else {
+            self.maybe_auto_clean_cache();
             self.session_dirty = true;
             self.save_all();
             self.modals.push(Modal::Destroy);
@@ -2394,7 +2458,10 @@ impl App {
             Ev::MouseDown(x, y, b) => self.mouse_down(x, y, b),
             Ev::MouseUp(x, y) => self.mouse_up(x, y),
             Ev::MouseMove(x, y, left) => paint = self.mouse_move(x, y, left),
-            Ev::MouseLeave => paint = self.hover.take().is_some(),
+            Ev::MouseLeave => {
+                paint = self.hover.take().is_some();
+                self.hide_tab_tip();
+            }
             Ev::Pip(id, on, off) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].pip = on;
@@ -2584,8 +2651,9 @@ impl App {
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
                 self.typed = true;
+                self.hide_tab_tip();
                 let q = self.edit_text();
-                self.sugg = suggest(&q, &self.marks, &self.history, 7);
+                self.sugg = suggest(&q, &self.marks, &self.history, 6);
                 if let Some(ans) = store::eval_math(&q) {
                     self.sugg.insert(0, Bookmark { url: format!("velora-copy:{ans}"), title: format!("= {ans}") });
                     self.sugg.truncate(7);
@@ -2594,22 +2662,56 @@ impl App {
                     self.sugg.insert(0, Bookmark { url, title: format!("{label}: {term}") });
                     self.sugg.truncate(7);
                 }
+                self.sugg_gen = self.sugg_gen.wrapping_add(1);
+                let qt = q.trim();
+                let low = qt.to_ascii_lowercase();
+                let want_live = !self.private
+                    && self.set.search_suggest
+                    && qt.chars().count() >= 2
+                    && !qt.contains("://")
+                    && !qt.starts_with('=')
+                    && !qt.starts_with('!')
+                    && !low.starts_with("velora:")
+                    && !low.starts_with("madify:")
+                    && !qt.contains('.');
+                if want_live {
+                    let gen = self.sugg_gen;
+                    let q_owned = q.clone();
+                    let eng = self.set.engine;
+                    let hwnd = self.hwnd.0 as isize;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.sugg_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(180));
+                        let items = store::fetch_search_suggestions(&q_owned, eng);
+                        if !items.is_empty() && tx.send((gen, q_owned, items)).is_ok() {
+                            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+                        }
+                    });
+                } else {
+                    self.sugg_rx = None;
+                }
                 self.sugg_sel = -1;
                 self.show_suggest();
                 paint = false;
             }
             Ev::UrlEnter => {
                 let t = self.edit_text();
-                let picked_copy = (self.sugg_sel >= 0)
-                    .then(|| self.sugg.get(self.sugg_sel as usize))
-                    .flatten()
+                let picked_sugg = (self.sugg_sel >= 0).then(|| self.sugg.get(self.sugg_sel as usize)).flatten();
+                let picked_copy = picked_sugg
                     .and_then(|b| b.url.strip_prefix("velora-copy:"))
                     .map(str::to_string)
                     .or_else(|| t.trim().starts_with('=').then(|| store::eval_math(&t)).flatten());
+                let picked_search = picked_sugg
+                    .and_then(|b| b.url.strip_prefix("velora-search:"))
+                    .map(str::to_string);
                 if let Some(ans) = picked_copy {
                     let _ = crate::shell::copy_text(self.hwnd, &ans);
                     self.set_edit(&ans);
                     self.hide_suggest();
+                } else if let Some(term) = picked_search {
+                    let u = store::search_url(&term, self.set.engine);
+                    self.navigate(&u);
                 } else if !t.trim().is_empty() && !self.typed_dns(&t) {
                     let u = store::resolve(&t, self.set.engine);
                     self.navigate(&u);
@@ -2633,7 +2735,11 @@ impl App {
                     let n = self.sugg.len() as i32;
                     self.sugg_sel = if self.sugg_sel < 0 && d < 0 { n - 1 } else { (self.sugg_sel + d).rem_euclid(n) };
                     let raw = &self.sugg[self.sugg_sel as usize].url;
-                    let u = raw.strip_prefix("velora-copy:").unwrap_or(raw).to_string();
+                    let u = raw
+                        .strip_prefix("velora-copy:")
+                        .or_else(|| raw.strip_prefix("velora-search:"))
+                        .unwrap_or(raw)
+                        .to_string();
                     self.set_edit(&u);
                     let pos = u.encode_utf16().count();
                     unsafe {
@@ -2652,6 +2758,9 @@ impl App {
                         let _ = crate::shell::copy_text(self.hwnd, ans);
                         self.set_edit(ans);
                         self.hide_suggest();
+                    } else if let Some(term) = u.strip_prefix("velora-search:") {
+                        let url = store::search_url(term, self.set.engine);
+                        self.navigate(&url);
                     } else {
                         self.navigate(&u);
                     }
@@ -2810,6 +2919,7 @@ impl App {
             Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::PickImportBookmarks => self.modals.push(Modal::PickImportBookmarks),
             Ev::ForceQuit => {
+                self.maybe_auto_clean_cache();
                 self.session_dirty = true;
                 self.save_all();
                 self.modals.push(Modal::Destroy);
@@ -3134,6 +3244,7 @@ impl App {
                 }
             }
             Cmd::Palette => self.modals.push(Modal::Palette),
+            Cmd::CloseDupes => self.close_duplicate_tabs(),
             Cmd::Pip | Cmd::Reader | Cmd::Translate | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::DevTools | Cmd::Screenshot | Cmd::ShotCopy | Cmd::ShotFull => {
                 let dark = self.dark;
                 let url = self.tabs[self.active].url.clone();
@@ -3624,6 +3735,7 @@ impl App {
     }
 
     fn show_suggest(&mut self) {
+        self.tab_tip = None;
         if self.sugg.is_empty() {
             self.hide_suggest();
             return;
@@ -3643,8 +3755,39 @@ impl App {
     fn hide_suggest(&mut self) {
         self.sugg.clear();
         self.sugg_sel = -1;
+        self.tab_tip = None;
         *self.suggbuf.borrow_mut() = None;
         let _ = unsafe { ShowWindow(self.popup, SW_HIDE) };
+    }
+
+    fn show_tab_tip(&mut self, id: u64, r: RECT) {
+        if !self.sugg.is_empty() || self.pop.is_some() || self.dragging_tab {
+            return;
+        }
+        if self.tab_tip.is_some_and(|(cur, _)| cur == id) {
+            return;
+        }
+        self.tab_tip = Some((id, r));
+        let (tw, th) = (self.s(300), self.s(58));
+        let mut pt = if self.set.side_tabs {
+            POINT { x: r.right + self.s(6), y: r.top }
+        } else {
+            POINT { x: r.left, y: r.bottom + self.s(6) }
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let x = pt.x.min(sw - tw - self.s(8)).max(self.s(8));
+            let _ = SetWindowPos(self.popup, Some(HWND_TOP), x, pt.y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(Some(self.popup), None, false);
+        }
+    }
+
+    fn hide_tab_tip(&mut self) {
+        if self.tab_tip.take().is_some() && self.sugg.is_empty() {
+            *self.suggbuf.borrow_mut() = None;
+            let _ = unsafe { ShowWindow(self.popup, SW_HIDE) };
+        }
     }
 
     // ---- tetikus ----
@@ -3654,6 +3797,7 @@ impl App {
     }
 
     fn mouse_down(&mut self, x: i32, y: i32, button: u8) {
+        self.hide_tab_tip();
         if self.pop.is_some() {
             self.close_pop();
         }
@@ -3947,6 +4091,13 @@ impl App {
         let h = self.find(x, y);
         let changed = h != self.hover;
         self.hover = h;
+        if let Some(Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id)) = h {
+            if let Some((r, _)) = self.hits.iter().rev().find(|(_, hit)| *hit == Hit::Tab(id)).copied() {
+                self.show_tab_tip(id, r);
+            }
+        } else {
+            self.hide_tab_tip();
+        }
         changed
     }
 

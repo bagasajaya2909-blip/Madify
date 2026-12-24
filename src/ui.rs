@@ -156,7 +156,7 @@ impl App {
 
     // ---- animasi ----
 
-    fn toggles(&self) -> [bool; 14] {
+    fn toggles(&self) -> [bool; 17] {
         [
             self.set.adblock,
             self.set.bookmark_bar,
@@ -172,6 +172,9 @@ impl App {
             self.set.ram_cache,
             self.set.sleep_pinned,
             self.set.smart_discard,
+            self.set.search_suggest,
+            self.set.auto_clean_cache,
+            self.set.auto_prune_history,
         ]
     }
 
@@ -1470,6 +1473,8 @@ impl App {
                 y += rh + gap;
                 self.button_row(&c, row(y), "\u{E74D}", "Bersihkan cache (tetap login)", "Hapus cache web & GPU tanpa keluar dari akun yang sedang login", "Bersihkan", 15, false);
                 y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E74D}", "Bersihkan cache otomatis saat keluar", "Hapus cache web & GPU tiap Velora ditutup (semua akun tetap login)", 15);
+                y += rh + gap;
                 if self.env.is_some() && self.ram_cache_changed {
                     self.button_row(&c, row(y), "\u{E72C}", "Mulai ulang mesin untuk menerapkan perubahan performa", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
                     y += rh + gap;
@@ -1514,6 +1519,10 @@ impl App {
                 self.toggle_row(&c, row(y), "\u{E8D7}", "Simpan kata sandi bawaan", "Tawarkan penyimpanan kata sandi di mesin WebView2", 9);
                 y += rh + gap;
                 self.toggle_row(&c, row(y), "\u{E774}", "Pratinjau tautan aman", "Tampilkan alamat tujuan di pojok kiri bawah saat kursor di atas tautan", 10);
+                y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E721}", "Saran pencarian otomatis", "Tampilkan saran kata kunci saat mengetik di kotak alamat", 14);
+                y += rh + gap;
+                self.toggle_row(&c, row(y), "\u{E81C}", "Bersihkan riwayat lama (> 30 hari)", "Hapus otomatis riwayat kunjungan yang lebih lama dari 30 hari", 16);
                 y += rh + gap;
                 {
                     let list = self.custom_block.clone();
@@ -2060,6 +2069,14 @@ impl App {
                 }
                 12 => self.set.sleep_pinned = !self.set.sleep_pinned,
                 13 => self.set.smart_discard = !self.set.smart_discard,
+                14 => self.set.search_suggest = !self.set.search_suggest,
+                15 => self.set.auto_clean_cache = !self.set.auto_clean_cache,
+                16 => {
+                    self.set.auto_prune_history = !self.set.auto_prune_history;
+                    if self.set.auto_prune_history && !self.private && store::prune_old_history(&mut self.history, 30) {
+                        self.history_dirty = true;
+                    }
+                }
                 _ => self.set.updates = !self.set.updates,
             },
             _ => match i {
@@ -2274,22 +2291,75 @@ impl App {
         let k = self.col();
         let c = Canvas::new(buf.dc);
         c.fill(&r, k.field);
+        if self.sugg.is_empty() {
+            if let Some((id, _)) = self.tab_tip {
+                if let Some(i) = self.index(id) {
+                    let t = &self.tabs[i];
+                    let (ga, gb) = self.grad();
+                    c.round2(&r, self.s(10), 0x70 << 24 | ga & 0xffffff, 0x70 << 24 | gb & 0xffffff);
+                    c.round(&inset(&r, self.s(1)), self.s(9), op(k.field));
+                    let pad = self.s(12);
+                    let w = r.right - pad * 2;
+                    c.text(t.label(), &rect(pad, self.s(8), w, self.s(22)), &self.fonts.bold, k.text, LEFT);
+                    let mut tags: Vec<&str> = Vec::new();
+                    if t.pinned {
+                        tags.push("Pin");
+                    }
+                    if t.page == Page::Web && t.view.as_ref().is_none_or(|v| v.is_suspended()) && !t.creating {
+                        tags.push(tr("Tidur"));
+                    }
+                    if t.muted {
+                        tags.push(tr("Dibisukan"));
+                    } else if t.audio {
+                        tags.push("Audio");
+                    }
+                    let host = if t.page == Page::Web {
+                        let h = host_of(&t.url);
+                        if h.is_empty() { t.address() } else { h }
+                    } else {
+                        t.address()
+                    };
+                    let sub = if tags.is_empty() {
+                        host.to_string()
+                    } else if host.is_empty() {
+                        tags.join(" · ")
+                    } else {
+                        format!("{host}  ·  {}", tags.join(" · "))
+                    };
+                    c.text(&sub, &rect(pad, self.s(31), w, self.s(18)), &self.fonts.small, k.dim, LEFT);
+                }
+            }
+            buf.copy_to(dc, 0, 0);
+            return;
+        }
         let h = self.s(40);
+        let eng_name = ENGINES[self.set.engine.min(ENGINES.len() - 1)].0;
         for (i, b) in self.sugg.iter().enumerate() {
             let y = i as i32 * h;
             if i as i32 == self.sugg_sel {
                 c.round(&rect(self.s(4), y + self.s(2), r.right - self.s(8), h - self.s(4)), self.s(8), op(k.hover));
             }
             let is_copy = b.url.starts_with("velora-copy:");
+            let is_search = b.url.starts_with("velora-search:");
             if is_copy {
                 c.text("\u{E8EF}", &rect(self.s(10), y + self.s(10), self.s(20), self.s(20)), &self.fonts.icon, self.ac(), CENTER);
+            } else if is_search {
+                c.text("\u{E721}", &rect(self.s(10), y + self.s(10), self.s(20), self.s(20)), &self.fonts.icon, self.ac(), CENTER);
             } else {
                 self.badge(&c, &b.url, &b.title, self.s(12), y + self.s(12), self.s(16), self.icons.get(host_of(&b.url)));
             }
             let x = self.s(38);
             let w = r.right - x - self.s(10);
             c.text(&b.title, &rect(x, y + self.s(3), w, self.s(18)), &self.fonts.ui, k.text, LEFT);
-            let sub = if is_copy { tr("Salin hasil") } else { &b.url };
+            let search_sub;
+            let sub = if is_copy {
+                tr("Salin hasil")
+            } else if is_search {
+                search_sub = trf("Cari di {}", &[&eng_name]);
+                &search_sub
+            } else {
+                &b.url
+            };
             c.text(sub, &rect(x, y + self.s(20), w, self.s(16)), &self.fonts.small, k.dim, LEFT);
         }
         buf.copy_to(dc, 0, 0);
@@ -2403,6 +2473,7 @@ impl App {
                     }
                     v.push(sep());
                     v.push(item("\u{E711}", "Tutup tab", "Ctrl+W", Some(Ev::ForceClose(id))));
+                    v.push(cmd("\u{E8BB}", "Tutup tab duplikat", "", Cmd::CloseDupes));
                     v.push(item("\u{E8BB}", "Tutup tab lainnya", "", Some(Ev::CloseOthers(id))));
                     self.open_menu(v, 260, 3, None);
                 }
@@ -3150,9 +3221,10 @@ impl App {
             }
         }
         // 2. Perintah cepat
-        let cmds: [(&str, &str, &str, Ev); 16] = [
+        let cmds: [(&str, &str, &str, Ev); 17] = [
             ("\u{F246}", "Split View", "Ctrl+Shift+S", Ev::Cmd(Cmd::Split)),
             ("\u{E718}", "Sematkan / lepas tab", "Alt+Shift+P", Ev::Cmd(Cmd::PinTab)),
+            ("\u{E8BB}", "Tutup tab duplikat", "", Ev::Cmd(Cmd::CloseDupes)),
             ("\u{E721}", "Cari di halaman", "Ctrl+F", Ev::Cmd(Cmd::Find)),
             ("\u{E736}", "Mode Baca", "", Ev::Cmd(Cmd::Reader)),
             ("\u{E8C1}", "Terjemahkan halaman", "Alt+T", Ev::Cmd(Cmd::Translate)),

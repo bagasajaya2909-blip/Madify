@@ -604,3 +604,16 @@ Bersihkan cache (tetap login)|Clear cache (keep logins)|Limpiar caché (mantener
 Hapus cache web & GPU tanpa keluar dari akun yang sedang login|Clear web & GPU cache without signing out of your accounts|Borra la caché web y GPU sin cerrar tus sesiones|清理网页和 GPU 缓存，不会退出已登录账号
 Bersihkan|Clear|Limpiar|清理
 Cache dibersihkan. Semua akun tetap login.|Cache cleared. All accounts stay signed in.|Caché limpiada. Todas tus sesiones siguen activas.|缓存已清理，所有账号保持登录状态。
+# Velora Browser 1.3.0 (Search Autocomplete, Tab Tooltip, Close Duplicates, Auto-Clean)
+Saran pencarian otomatis|Live search suggestions|Sugerencias de búsqueda en vivo|实时搜索建议
+Tampilkan saran kata kunci saat mengetik di kotak alamat|Show live search suggestions as you type in the address bar|Muestra sugerencias de búsqueda al escribir en la barra de direcciones|在地址栏输入时显示实时搜索建议
+Cari di {}|Search on {}|Buscar en {}|在 {} 中搜索
+Tutup tab duplikat|Close duplicate tabs|Cerrar pestañas duplicadas|关闭重复标签页
+{} tab duplikat ditutup.|Closed {} duplicate tabs.|Se cerraron {} pestañas duplicadas.|已关闭 {} 个重复标签页。
+Tidak ada tab duplikat.|No duplicate tabs found.|No hay pestañas duplicadas.|没有重复标签页。
+Bersihkan cache otomatis saat keluar|Auto-clear cache on exit|Limpiar caché al salir|退出时自动清理缓存
+Hapus cache web & GPU tiap Velora ditutup (semua akun tetap login)|Clear web & GPU cache every time Velora closes (accounts stay signed in)|Borra caché web y GPU al cerrar Velora (las sesiones siguen activas)|每次关闭 Velora 时自动清理网页与 GPU 缓存（保持账号登录）
+Bersihkan riwayat lama (> 30 hari)|Auto-prune old history (> 30 days)|Limpiar historial antiguo (> 30 días)|自动清理 30 天前的历史记录
+Hapus otomatis riwayat kunjungan yang lebih lama dari 30 hari|Automatically remove browsing history older than 30 days|Elimina automáticamente el historial de más de 30 días|自动删除超过 30 天的浏览历史记录
+Dibisukan|Muted|Silenciada|已静音
+Tidak ada hasil yang cocok|No matching results|Sin resultados coincidentes|没有匹配的结果

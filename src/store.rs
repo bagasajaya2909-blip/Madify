@@ -80,6 +80,12 @@ pub struct Settings {
     pub sleep_pinned: bool,
     /// Saat RAM lewat batas, lepas 1 tab biasa paling lama menganggur secara otomatis (tab Pin tetap aman).
     pub smart_discard: bool,
+    /// Tampilkan saran kata kunci pencarian secara real-time saat mengetik di kotak alamat.
+    pub search_suggest: bool,
+    /// Otomatis bersihkan cache web & GPU saat Velora ditutup (tetap login).
+    pub auto_clean_cache: bool,
+    /// Otomatis hapus riwayat kunjungan yang lebih lama dari 30 hari.
+    pub auto_prune_history: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +126,9 @@ impl Default for Settings {
             gpu_mode: 0,
             sleep_pinned: true,
             smart_discard: true,
+            search_suggest: true,
+            auto_clean_cache: false,
+            auto_prune_history: true,
         }
     }
 }
@@ -619,6 +628,55 @@ pub fn clean_domain(raw: &str) -> Option<String> {
 pub fn search_url(query: &str, engine: usize) -> String {
     let base = ENGINES.get(engine).unwrap_or(&ENGINES[0]).1;
     format!("{base}{}", encode_query(query.trim()))
+}
+
+/// Urai respons OpenSearch JSON `[query, ["s1", "s2", ...]]` (Google & DuckDuckGo Suggest).
+pub fn parse_search_suggestions(raw: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.as_array().and_then(|a| a.get(1)).and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let t = s.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Ambil saran pencarian real-time sesuai mesin pencari (DuckDuckGo atau Google Suggest).
+pub fn fetch_search_suggestions(q: &str, engine: usize) -> Vec<String> {
+    let q = q.trim();
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let enc = encode_query(q);
+    let url = if engine == 1 {
+        format!("https://duckduckgo.com/ac/?q={enc}&type=list")
+    } else {
+        format!("https://suggestqueries.google.com/complete/search?client=firefox&q={enc}")
+    };
+    match crate::google::http_max("GET", &url, "", &[], 64_000) {
+        Ok(raw) => parse_search_suggestions(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Hapus riwayat kunjungan yang lebih lama dari `max_days` hari. Mengembalikan `true` jika ada yang dihapus.
+pub fn prune_old_history(history: &mut Vec<Visit>, max_days: u64) -> bool {
+    let cutoff = now().saturating_sub(max_days.saturating_mul(86_400));
+    let before = history.len();
+    history.retain(|v| v.time >= cutoff);
+    history.len() != before
 }
 
 /// Domain iklan, pelacak, dan popunder pihak ketiga (terurut alfabetis untuk pencarian biner O(log N)).
@@ -1420,5 +1478,16 @@ mod tests {
         assert_eq!(parse_shield_rev("ads.test\n"), None);
         assert_eq!(parse_github_commit_sha(br#"[{"sha":"0123abcd"}] "#).as_deref(), Some("0123abcd"));
         assert_eq!(parse_github_commit_sha(br#"[{"sha":"not-hex!"}]"#), None);
+        assert_eq!(
+            parse_search_suggestions(br#"["rust",["rust lang","rust tutorial","RUST LANG",""]]"#),
+            vec!["rust lang", "rust tutorial"]
+        );
+        let mut h = vec![
+            Visit { url: "https://old.test".into(), title: "Old".into(), time: now().saturating_sub(40 * 86_400) },
+            Visit { url: "https://new.test".into(), title: "New".into(), time: now() },
+        ];
+        assert!(prune_old_history(&mut h, 30));
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].url, "https://new.test");
     }
 }
