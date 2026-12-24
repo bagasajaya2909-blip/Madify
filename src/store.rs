@@ -626,12 +626,16 @@ pub const BLOCKED: &[&str] = &[
     "2mdn.net",
     "33across.com",
     "3lift.com",
+    "a-ads.com",
     "a-mo.net",
     "aaxads.com",
+    "acscdn.com",
     "ad-delivery.net",
+    "ad-maven.com",
     "ad-score.com",
     "adblade.com",
     "adbrn.com",
+    "adcash.com",
     "adcolony.com",
     "addthis.com",
     "adeventtracker.spotify.com",
@@ -652,6 +656,7 @@ pub const BLOCKED: &[&str] = &[
     "adnxs.com",
     "adocean.pl",
     "adpushup.com",
+    "adreactor.com",
     "adrecover.com",
     "adriver.ru",
     "adroll.com",
@@ -665,9 +670,11 @@ pub const BLOCKED: &[&str] = &[
     "adsafeprotected.com",
     "adscale.de",
     "adservice.google.com",
+    "adskom.com",
     "adsniper.ru",
     "adsrvr.org",
     "adsterra.com",
+    "adsterratech.com",
     "adsymptotic.com",
     "adtelligent.com",
     "adthrive.com",
@@ -675,6 +682,7 @@ pub const BLOCKED: &[&str] = &[
     "advertising.com",
     "adyoulike.com",
     "agkn.com",
+    "alwingulla.com",
     "amazon-adsystem.com",
     "amplitude.com",
     "analytics.google.com",
@@ -683,6 +691,7 @@ pub const BLOCKED: &[&str] = &[
     "analytics.tiktok.com",
     "analytics.yahoo.com",
     "aniview.com",
+    "anyclip.com",
     "app-measurement.com",
     "appboycdn.com",
     "applovin.com",
@@ -693,6 +702,7 @@ pub const BLOCKED: &[&str] = &[
     "bidr.io",
     "bidswitch.net",
     "bidvertiser.com",
+    "bitmedia.io",
     "bluekai.com",
     "bounceexchange.com",
     "branch.io",
@@ -704,9 +714,11 @@ pub const BLOCKED: &[&str] = &[
     "chartbeat.com",
     "chartboost.com",
     "clarity.ms",
+    "clickadilla.com",
     "clickadu.com",
     "clicktale.net",
     "clksite.com",
+    "coinzilla.com",
     "comscore.com",
     "connatix.com",
     "contextweb.com",
@@ -716,6 +728,7 @@ pub const BLOCKED: &[&str] = &[
     "criteo.net",
     "crwdcntrl.net",
     "cxense.com",
+    "dable.io",
     "demdex.net",
     "districtm.io",
     "dotomi.com",
@@ -724,17 +737,24 @@ pub const BLOCKED: &[&str] = &[
     "dynatrace.com",
     "e-planning.net",
     "emxdgt.com",
+    "evadav.com",
     "everesttech.net",
     "exdynsrv.com",
     "exoclick.com",
     "exosrv.com",
     "eyeota.net",
     "ezoic.net",
+    "ezojs.com",
     "flashtalking.com",
     "footprintdns.com",
+    "freestar.com",
     "fullstory.com",
     "fyber.com",
+    "galaksion.com",
     "gemius.pl",
+    "geniee.co.jp",
+    "genieessp.com",
+    "gliacloud.com",
     "go-mpulse.net",
     "google-analytics.com",
     "googleadservices.com",
@@ -743,6 +763,9 @@ pub const BLOCKED: &[&str] = &[
     "googletagservices.com",
     "gumgum.com",
     "heapanalytics.com",
+    "highcpmgate.com",
+    "highperformanceformat.com",
+    "hilltopads.com",
     "hilltopads.net",
     "histats.com",
     "hotjar.com",
@@ -778,6 +801,7 @@ pub const BLOCKED: &[&str] = &[
     "mgid.net",
     "mixpanel.com",
     "moatads.com",
+    "monetag.com",
     "mookie1.com",
     "mopub.com",
     "mouseflow.com",
@@ -798,21 +822,28 @@ pub const BLOCKED: &[&str] = &[
     "pixel.advertising.com",
     "pixel.facebook.com",
     "pixel.spotify.com",
+    "playwire.com",
     "popads.net",
     "popcash.net",
     "popunder.net",
     "primis.tech",
+    "profitablecpmrate.com",
     "propellerads.com",
     "pubmatic.com",
     "pubnative.net",
+    "push.house",
     "pushwoosh.com",
     "quantcast.com",
     "quantserve.com",
+    "realsrv.com",
     "revcontent.com",
     "revcontent.net",
+    "revenuehits.com",
     "rhythmone.com",
     "richaudience.com",
+    "richpush.co",
     "rlcdn.com",
+    "rollerads.com",
     "rubiconproject.com",
     "s-onetag.com",
     "scorecardresearch.com",
@@ -820,6 +851,7 @@ pub const BLOCKED: &[&str] = &[
     "segment.com",
     "segment.io",
     "serving-sys.com",
+    "setupad.com",
     "sharethis.com",
     "sharethrough.com",
     "simpli.fi",
@@ -838,10 +870,13 @@ pub const BLOCKED: &[&str] = &[
     "static.ads-twitter.com",
     "stats.wp.com",
     "stickyadstv.com",
+    "syndication.exdynsrv.com",
+    "syndication.realsrv.com",
     "taboola.com",
     "tapad.com",
     "teads.tv",
     "thetradedesk.com",
+    "topcreativeformat.com",
     "trafficfactory.biz",
     "trafficjunky.com",
     "trafficstars.com",
@@ -854,6 +889,7 @@ pub const BLOCKED: &[&str] = &[
     "undertone.com",
     "unityads.unity3d.com",
     "unrulymedia.com",
+    "valueimpression.com",
     "vidazoo.com",
     "viglink.com",
     "vungle.com",
@@ -862,6 +898,7 @@ pub const BLOCKED: &[&str] = &[
     "yieldmo.com",
     "zedo.com",
     "zemanta.com",
+    "zeropark.com",
 ];
 
 /// Berkas logo situs yang disimpan (favicon), supaya bookmark tetap berlogo setelah dibuka ulang.
@@ -872,7 +909,144 @@ pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
     folder.join(format!("{safe}.png"))
 }
 
+/// Pola URL iklan pihak pertama & endpoint popunder (YouTube ad_break/pagead, skrip popunder).
+pub fn is_ad_url_pattern(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    const PATS: &[&str] = &[
+        "youtube.com/pagead/",
+        "youtube.com/api/stats/ads",
+        "youtube.com/youtubei/v1/player/ad_break",
+        "youtube.com/ptracking",
+        "youtube.com/get_midroll_info",
+        "googlevideo.com/ptracking",
+        "/pagead/js/adsbygoogle",
+        "/afu.php?",
+        "/popunder.js",
+        "/popads.js",
+        "popunder=",
+    ];
+    PATS.iter().any(|p| low.contains(p))
+}
+
+/// Berkas daftar domain filter komunitas ringan (Velora Shield).
+pub const SHIELD_FILE: &str = "shield_hosts.txt";
+
+/// Sumber daftar filter komunitas ringan (~1-2 MB total, minim false positive).
+const SHIELD_SOURCES: &[&str] = &[
+    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext",
+    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt",
+];
+
+/// Domain inti yang tidak pernah boleh masuk daftar blokir komunitas.
+const SHIELD_SAFE: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "accounts.google.com",
+    "mail.google.com",
+    "github.com",
+    "githubusercontent.com",
+    "cloudflare.com",
+    "microsoft.com",
+    "windows.com",
+    "whatsapp.com",
+    "localhost",
+];
+
+/// Urai daftar domain iklan dari format plain, hosts (`0.0.0.0 dom`), atau AdBlock (`||dom^`).
+pub fn parse_filter_hosts(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with('!') || s.starts_with(';') || s.starts_with('/') {
+            continue;
+        }
+        if let Some((head, _)) = s.split_once('#') {
+            s = head.trim();
+        }
+        // Format hosts: `0.0.0.0 domain.com` atau `127.0.0.1 domain.com`
+        if let Some(rest) = s.strip_prefix("0.0.0.0").or_else(|| s.strip_prefix("127.0.0.1")) {
+            s = rest.trim();
+        }
+        // Format AdBlock: `||domain.com^`
+        if let Some(rest) = s.strip_prefix("||") {
+            s = rest.trim_end_matches('^').trim_end_matches('$');
+        }
+        // Ambil token pertama saja bila ada komentar/kolom tambahan
+        if let Some(first) = s.split_whitespace().next() {
+            s = first;
+        }
+        let dom = s.trim_matches('.').to_ascii_lowercase();
+        if dom.len() < 4 || dom.len() > 253 || !dom.contains('.') {
+            continue;
+        }
+        if !dom.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-') {
+            continue;
+        }
+        if dom.starts_with('-') || dom.ends_with('-') || dom.contains("..") {
+            continue;
+        }
+        if SHIELD_SAFE.iter().any(|&safe| dom == safe) {
+            continue;
+        }
+        out.push(dom);
+    }
+    out
+}
+
+/// Muat daftar domain Velora Shield dari disk ke HashSet (O(1) lookup).
+pub fn load_shield_hosts(dir: &Path) -> std::collections::HashSet<String> {
+    let Ok(raw) = std::fs::read_to_string(dir.join(SHIELD_FILE)) else {
+        return std::collections::HashSet::new();
+    };
+    parse_filter_hosts(&raw).into_iter().collect()
+}
+
+/// Unduh & perbarui daftar filter komunitas ringan (~1–2 MB) secara atomik ke `shield_hosts.txt`.
+pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSet<String>), String> {
+    let mut set = std::collections::HashSet::new();
+    let mut ok_sources = 0usize;
+    let mut last_err = String::new();
+    for &url in SHIELD_SOURCES {
+        match crate::google::http_max("GET", url, "", &[], 8_000_000) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    for dom in parse_filter_hosts(text) {
+                        set.insert(dom);
+                    }
+                    ok_sources += 1;
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    if ok_sources == 0 || set.is_empty() {
+        return Err(if last_err.is_empty() { "Daftar filter kosong".into() } else { last_err });
+    }
+    let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut body = String::with_capacity(sorted.len() * 20);
+    body.push_str("# Velora Shield community filter list (Peter Lowe + HaGeZi Light)\n");
+    for d in &sorted {
+        body.push_str(d);
+        body.push('\n');
+    }
+    let tmp = dir.join(format!("{SHIELD_FILE}.tmp"));
+    let dst = dir.join(SHIELD_FILE);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&dst);
+    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    Ok((set.len(), set))
+}
+
 pub fn is_blocked(url: &str) -> bool {
+    if is_ad_url_pattern(url) {
+        return true;
+    }
     let host = host_of(url).to_ascii_lowercase();
     if host.is_empty() {
         return false;
@@ -1153,5 +1327,22 @@ mod tests {
         assert_eq!(strip_tracking_url("HTTP://example.com/p?a=1&FBCLID=abc&b=2#sec"), "HTTP://example.com/p?a=1&b=2#sec");
         assert_eq!(strip_tracking_url("HtTpS://example.com/?gclid=1"), "HtTpS://example.com/");
         assert_eq!(strip_tracking_url("ftp://example.com/?utm_source=x"), "ftp://example.com/?utm_source=x");
+    }
+
+    #[test]
+    fn velora_shield_terurut_dan_parser() {
+        // Pastikan BLOCKED selalu terurut ketat untuk pencarian biner O(log N).
+        for w in BLOCKED.windows(2) {
+            assert!(w[0] < w[1], "BLOCKED tidak terurut: {} >= {}", w[0], w[1]);
+        }
+        assert!(is_blocked("https://www.youtube.com/youtubei/v1/player/ad_break?key=x"));
+        assert!(is_blocked("https://www.youtube.com/pagead/interaction/"));
+        assert!(is_blocked("https://cdn.monetag.com/script.js"));
+        assert!(!is_blocked("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+
+        let parsed = parse_filter_hosts(
+            "# comment\n! adblock comment\n0.0.0.0 ads.bad.test\n127.0.0.1 track.bad.test # note\n||pop.bad.test^\nyoutube.com\nlocalhost\nnot a host\n",
+        );
+        assert_eq!(parsed, vec!["ads.bad.test", "track.bad.test", "pop.bad.test"]);
     }
 }

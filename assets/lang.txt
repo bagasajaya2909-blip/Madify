@@ -585,3 +585,10 @@ Berbasis Madify oleh madriztra (Lisensi MIT)|Based on Madify by madriztra (MIT L
 Sumber asli: Madify|Original source: Madify|Código original: Madify|原始项目：Madify
 Dibangun di atas kode sumber terbuka Madify oleh madriztra (MIT)|Built upon the open-source Madify browser by madriztra (MIT)|Construido sobre el navegador abierto Madify de madriztra (MIT)|基于 madriztra 开源的 Madify 浏览器构建（MIT）
 Buka GitHub|Open GitHub|Abrir GitHub|打开 GitHub
+# Velora Browser 1.1.0 (Velora Shield)
+Daftar filter Velora Shield|Velora Shield filter list|Lista de filtros Velora Shield|Velora Shield 过滤列表
+Sedang mengunduh daftar filter komunitas…|Downloading community filter list…|Descargando lista de filtros comunitarios…|正在下载社区过滤列表…
+{} domain filter komunitas aktif (~1–2 MB)|{} community filter domains active (~1–2 MB)|{} dominios de filtro comunitario activos (~1–2 MB)|已启用 {} 个社区过滤域名（约 1–2 MB）
+Unduh daftar filter ringan (~1–2 MB) untuk blokir iklan membandel tanpa ekstensi|Download lightweight filter list (~1–2 MB) to block stubborn ads without extensions|Descarga una lista ligera (~1–2 MB) para bloquear anuncios persistentes sin extensiones|下载轻量过滤列表（约 1–2 MB），无需扩展即可拦截顽固广告
+Velora Shield diperbarui ({} domain aktif).|Velora Shield updated ({} domains active).|Velora Shield actualizado ({} dominios activos).|Velora Shield 已更新（{} 个域名生效）。
+Gagal memperbarui daftar filter: {}|Failed to update filter list: {}|Error al actualizar la lista de filtros: {}|更新过滤列表失败：{}

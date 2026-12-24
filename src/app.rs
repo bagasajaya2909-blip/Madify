@@ -433,6 +433,8 @@ impl Fonts {
     }
 }
 
+type ShieldUpdate = Result<(usize, std::collections::HashSet<String>), String>;
+
 pub struct App {
     hwnd: HWND,
     pub edit: HWND,
@@ -553,6 +555,7 @@ pub struct App {
     news: Option<update::News>,
     fetching: bool,
     upd: Option<std::sync::mpsc::Receiver<update::Msg>>,
+    shield_rx: Option<std::sync::mpsc::Receiver<ShieldUpdate>>,
     asked: Option<Instant>,
     exts: Vec<ext::Ext>,
     ext_pop: Option<ext::ExtPop>,
@@ -696,6 +699,7 @@ impl App {
         engine::set_allowlist(&allowlist);
         let custom_block: Vec<String> = load(&dir, "custom_block.json").unwrap_or_default();
         engine::set_custom_block(&custom_block);
+        engine::set_community_block(store::load_shield_hosts(&dir));
         let perms: Vec<store::SitePerm> = load(&dir, "permissions.json").unwrap_or_default();
         engine::set_site_perms(&perms);
         let dark_sites: Vec<String> = load(&dir, "dark_sites.json").unwrap_or_default();
@@ -817,6 +821,7 @@ impl App {
             news: None,
             fetching: false,
             upd: None,
+            shield_rx: None,
             asked: None,
             exts: vec![],
             ext_pop: None,
@@ -1196,6 +1201,43 @@ impl App {
     }
 
     // ---- pembaruan ----
+
+    /// Unduh & perbarui daftar filter komunitas Velora Shield (~1–2 MB) di latar belakang.
+    pub(super) fn start_shield_update(&mut self) {
+        if self.shield_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shield_rx = Some(rx);
+        let dir = self.dir.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = store::update_shield_list(&dir);
+            let _ = tx.send(res);
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    fn poll_shield_update(&mut self) {
+        let Some(res) = self.shield_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.shield_rx = None;
+        match res {
+            Ok((count, set)) => {
+                engine::set_community_block(set);
+                if self.set.adblock {
+                    for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                        v.attach_community_filter();
+                    }
+                }
+                self.modals.push(Modal::Msg(trf("Velora Shield diperbarui ({} domain aktif).", &[&count])));
+            }
+            Err(e) => {
+                self.modals.push(Modal::Msg(trf("Gagal memperbarui daftar filter: {}", &[&e])));
+            }
+        }
+    }
 
     /// Jalankan pekerjaan pembaruan di thread lain; hasilnya datang lewat WM_UPDATE.
     fn update_job(&mut self, f: impl FnOnce() -> Option<update::Msg> + Send + 'static) {
@@ -2264,7 +2306,10 @@ impl App {
                 self.refresh_exts();
                 paint = self.tick();
             }
-            Ev::Update => self.update_msg(),
+            Ev::Update => {
+                self.update_msg();
+                self.poll_shield_update();
+            }
             Ev::SceneReady => {
                 if let Some((key, w, h, px)) = self.painting.take().and_then(|r| r.try_recv().ok()) {
                     let dc = unsafe { GetDC(Some(self.hwnd)) };

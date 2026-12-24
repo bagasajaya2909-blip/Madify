@@ -36,6 +36,8 @@ thread_local! {
     static SITE_PERMS: RefCell<HashMap<(String, String), bool>> = RefCell::new(HashMap::new());
     /// Domain blokir iklan kustom buatan pengguna.
     static CUSTOM_BLOCK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Daftar domain filter komunitas ringan (Velora Shield, O(1) lookup).
+    static COMMUNITY_BLOCK: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Pengaturan privasi mesin: (tracking_level 0..=3, autofill, save_pass, status_bar).
     pub static PRIVACY: Cell<(u8, bool, bool, bool)> = const { Cell::new((2, true, true, true)) };
 }
@@ -44,9 +46,44 @@ pub fn set_custom_block(hosts: &[String]) {
     CUSTOM_BLOCK.with(|c| *c.borrow_mut() = hosts.to_vec());
 }
 
+pub fn set_community_block(hosts: HashSet<String>) {
+    COMMUNITY_BLOCK.with(|c| *c.borrow_mut() = hosts);
+}
+
+pub fn community_block_len() -> usize {
+    COMMUNITY_BLOCK.with(|c| c.borrow().len())
+}
+
 fn is_custom_blocked(url: &str) -> bool {
     let h = host_of(url);
     CUSTOM_BLOCK.with(|c| is_allowed(h, &c.borrow()))
+}
+
+fn is_community_blocked(url: &str) -> bool {
+    let host = host_of(url).to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    COMMUNITY_BLOCK.with(|set| {
+        let s = set.borrow();
+        if s.is_empty() {
+            return false;
+        }
+        let mut tail = host.as_str();
+        loop {
+            if s.contains(tail) {
+                return true;
+            }
+            match tail.split_once('.') {
+                Some((_, next)) => tail = next,
+                None => return false,
+            }
+        }
+    })
+}
+
+fn is_ad_target(url: &str) -> bool {
+    is_blocked(url) || is_custom_blocked(url) || is_community_blocked(url)
 }
 
 /// Permintaan izin situs WebView2 yang sedang menunggu keputusan pengguna di dialog Madify.
@@ -790,11 +827,17 @@ impl View {
                 })),
                 t,
             )?;
+            let host_nw = self.host.clone();
             web.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |_, a| {
                     let Some(a) = a else { return Ok(()) };
                     if !flag(|p| a.IsUserInitiated(p)) {
                         return a.SetHandled(true); // pop-up tanpa klik: blokir
+                    }
+                    let uri = read(|p| a.Uri(p));
+                    if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) && is_ad_target(&uri) {
+                        BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                        return a.SetHandled(true); // pop-under/tab iklan nyasar diblokir sebelum terbuka
                     }
                     // Jendela berukuran khusus (mis. login Google) butuh window.opener,
                     // jadi biarkan WebView2 membukanya sebagai jendela sungguhan.
@@ -802,7 +845,7 @@ impl View {
                         return Ok(());
                     }
                     a.SetHandled(true)?;
-                    post(Ev::OpenTab(id, read(|p| a.Uri(p))));
+                    post(Ev::OpenTab(id, uri));
                     Ok(())
                 })),
                 t,
@@ -994,7 +1037,7 @@ impl View {
                         }
                         let req = a.Request()?;
                         let uri = read(|p| req.Uri(p));
-                        if is_blocked(&uri) || is_custom_blocked(&uri) {
+                        if is_ad_target(&uri) {
                             let r = env.CreateWebResourceResponse(
                                 None,
                                 403,
@@ -1305,11 +1348,39 @@ impl View {
                     let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                 }
             }
+            for pat in [
+                "*://*.youtube.com/pagead/*",
+                "*://*.youtube.com/api/stats/ads*",
+                "*://*.youtube.com/youtubei/v1/player/ad_break*",
+                "*://*.youtube.com/ptracking*",
+                "*://*.youtube.com/get_midroll_info*",
+                "*://*.googlevideo.com/ptracking*",
+            ] {
+                let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(pat), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            }
             let custom: Vec<String> = CUSTOM_BLOCK.with(|c| c.borrow().clone());
             for d in &custom {
                 for p in [format!("*://{d}/*"), format!("*://*.{d}/*")] {
                     let _ = self.web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                 }
+            }
+        }
+        if community_block_len() > 0 {
+            self.attach_community_filter();
+        }
+    }
+    /// Aktifkan pencocokan subresource untuk daftar filter komunitas ringan (~1–2 MB) tanpa restart.
+    pub fn attach_community_filter(&self) {
+        let star = HSTRING::from("*://*/*");
+        unsafe {
+            for ctx in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+            ] {
+                let _ = self.web.AddWebResourceRequestedFilter(&star, ctx);
             }
         }
     }
@@ -2138,32 +2209,77 @@ try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()
 const ADCLEAN: &str = r#"(()=>{try{
 if(window.__mad_ad_on)return;
 window.__mad_ad_on=1;
-var _iv=0,_ob=null,_dm=null,_mnt=null;
+var _iv=0,_ob=null,_dm=null,_mnt=null,_wasMuted=null;
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
+var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office)\.com$|\.so$|\.id$/.test(h);
+// Anti-popunder: blokir window.open ke jaringan iklan/popunder membandel (aman untuk OAuth login).
+try{
+ var WO=window.open,POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|\/afu\.php|\/popunder|popunder=/i;
+ window.open=function(u){try{if(typeof u==="string"&&POP.test(u))return{closed:true,focus:function(){},close:function(){}};}catch(e){}return WO.apply(this,arguments);};
+}catch(e){}
 if(yt){
- var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
- var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.playerResponse);};
+ var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;delete o.adBreakParams;delete o.adSafetyReason;if(o.playerResponse)scrub(o.playerResponse);return o;};
+ var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.adBreakParams||r.playerResponse);};
  try{var _y;Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _y;},set:function(v){try{scrub(v);}catch(e){}_y=v;}});}catch(e){}
+ try{var _d;Object.defineProperty(window,"ytInitialData",{configurable:true,get:function(){return _d;},set:function(v){try{scrub(v);}catch(e){}_d=v;}});}catch(e){}
  try{var JP=JSON.parse;JSON.parse=function(){var r=JP.apply(this,arguments);try{if(has(r))scrub(r);}catch(e){}return r;};}catch(e){}
  try{var RJ=Response.prototype.json;Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(has(r))scrub(r);}catch(e){}return r;});};}catch(e){}
+ try{var YAD=/\/(youtubei\/v1\/player\/ad_break|pagead\/|api\/stats\/ads|ptracking|get_midroll_info)/i,YF=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(YAD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return YF.apply(this,arguments);};}catch(e){}
 }
 if(sp){
  try{var AD=/\/(ads|ad-logic|gabo-receiver-service|slots)\b/i,F=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(AD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return F.apply(this,arguments);};}catch(e){}
 }
-var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"]{display:none!important}';
-if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block{display:none!important}';
+var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"],[id*="ScriptRoot"],.mgbox,[id^="taboola-"],.trc_related_container,.OUTBRAIN,.ob-widget,[class*="rc-wc"],.ads-floating,.floating-ads,.sticky-ads,.parallax-ad,.billboard-ad,.banner-ads,.iklan,#iklan,[id*="ads-sticky"],[class*="ads-sticky"],.fc-ab-root,.fc-dialog-overlay,#adblock-notice,.adblock-modal,.adb-overlay{display:none!important}';
+if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block,ytd-enforcement-message-view-model,yt-mealbar-promo-renderer,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model){display:none!important}';
 if(sp)css+=' [data-testid="ad-slot-container"],[data-testid="hpto-container"],.ad-container,[aria-label="Advertisement"]{display:none!important}';
 var mount=function(){try{if(!window.__mad_ad_on)return;var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 _mnt=mount;
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
  var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
-  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
-  var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
+  if(p&&p.classList.contains("ad-showing")){
+   if(v){if(_wasMuted===null)_wasMuted=!!v.muted;v.muted=true;if(isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;}catch(e){}}}
+   var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();
+  }else if(v&&_wasMuted!==null){try{v.muted=_wasMuted;}catch(e){}_wasMuted=null;}
+  var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();
+  var enf=document.querySelector("ytd-enforcement-message-view-model");
+  if(enf){var dlg=enf.closest("tp-yt-paper-dialog");if(dlg)dlg.remove();document.querySelectorAll("tp-yt-iron-overlay-backdrop").forEach(function(x){x.remove();});if(v&&v.paused){try{v.play();}catch(e){}}}
+ }catch(e){}};
  _iv=setInterval(skip,250);
 }else{
- var obs=function(){try{if(!window.__mad_ad_on||!document.documentElement)return;var q=false;_ob=new MutationObserver(function(){if(!q&&!document.getElementById("mad-ad-css")){q=true;setTimeout(function(){q=false;mount();},300);}});_ob.observe(document.documentElement,{childList:true});}catch(e){}};
- if(document.documentElement)obs();else{_dm=obs;document.addEventListener("DOMContentLoaded",obs);}
+ var sweep=function(){try{
+  if(!window.__mad_ad_on)return;
+  mount();
+  // Buka kunci scroll bila halaman dikunci modal anti-adblock
+  if(document.querySelector(".fc-ab-root,#adblock-notice,.adblock-modal,.adb-overlay")){
+   if(document.body)document.body.style.overflow="auto";
+   if(document.documentElement)document.documentElement.style.overflow="auto";
+  }
+  // Netralkan lapisan transparan pembajak klik (situs streaming/download)
+  if(!major&&document.body){
+   var vw=window.innerWidth||0,vh=window.innerHeight||0;
+   if(vw>200&&vh>200){
+    var nodes=document.body.children;
+    for(var i=0;i<nodes.length&&i<40;i++){
+     var el=nodes[i];if(!el||el.nodeType!==1)continue;
+     var st=getComputedStyle(el);
+     if(st.position!=="fixed")continue;
+     var z=parseInt(st.zIndex,10)||0;if(z<9999)continue;
+     var r=el.getBoundingClientRect();
+     if(r.width<vw*0.75||r.height<vh*0.75)continue;
+     var op=parseFloat(st.opacity);
+     var bg=st.backgroundColor||"";
+     var trans=(!isNaN(op)&&op<0.05)||bg==="transparent"||bg==="rgba(0, 0, 0, 0)";
+     if(trans&&el.children.length<=1&&!el.querySelector("video,input,form,[role=dialog]")){
+      el.style.setProperty("pointer-events","none","important");
+      el.style.setProperty("display","none","important");
+     }
+    }
+   }
+  }
+ }catch(e){}};
+ var obs=function(){try{if(!window.__mad_ad_on||!document.documentElement)return;var q=false;_ob=new MutationObserver(function(){if(!q){q=true;setTimeout(function(){q=false;sweep();},450);}});_ob.observe(document.documentElement,{childList:true});}catch(e){}};
+ if(document.documentElement){obs();setTimeout(sweep,800);}else{_dm=function(){obs();setTimeout(sweep,800);};document.addEventListener("DOMContentLoaded",_dm);}
 }
 window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}window.__mad_ad_on=0;}catch(e){}};
 }catch(e){}})()"#;

@@ -1454,6 +1454,19 @@ impl App {
                 let n = engine::BLOCK_COUNT.get();
                 self.toggle_row(&c, row(y), "\u{EA18}", "Blokir iklan dan pelacak", &trf("{} permintaan diblokir sejak Velora dibuka", &[&n]), 0);
                 y += rh + gap;
+                {
+                    let shield_n = engine::community_block_len();
+                    let shield_sub = if self.shield_rx.is_some() {
+                        tr("Sedang mengunduh daftar filter komunitas…").to_string()
+                    } else if shield_n > 0 {
+                        trf("{} domain filter komunitas aktif (~1–2 MB)", &[&shield_n])
+                    } else {
+                        tr("Unduh daftar filter ringan (~1–2 MB) untuk blokir iklan membandel tanpa ekstensi").to_string()
+                    };
+                    let btn_lbl = if self.shield_rx.is_some() { "Mengunduh…" } else { "Perbarui" };
+                    self.button_row(&c, row(y), "\u{E83D}", "Daftar filter Velora Shield", &shield_sub, btn_lbl, 14, shield_n == 0);
+                    y += rh + gap;
+                }
                 self.toggle_row(&c, row(y), "\u{E72E}", "Selalu gunakan HTTPS", "Otomatis tingkatkan tautan http:// ke https:// kecuali alamat lokal", 6);
                 y += rh + gap;
                 self.toggle_row(&c, row(y), "\u{E71B}", "Bersihkan pelacak URL", "Hapus parameter pelacak seperti utm_*, fbclid, gclid, dan si otomatis", 7);
@@ -2044,6 +2057,7 @@ impl App {
                 11 => self.modals.push(Modal::PickBackupSave),
                 12 => self.modals.push(Modal::PickBackupOpen),
                 13 => self.open_new("https://github.com/madriztra/Madify-Source"),
+                14 => self.start_shield_update(),
                 _ => self.handle(Ev::Douse),
             },
         }
