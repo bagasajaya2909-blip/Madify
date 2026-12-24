@@ -2813,7 +2813,7 @@ impl App {
                         VpnState::Connected { ip, loc } if !loc.is_empty() => trf("VPN Aktif · {} ({})", &[ip, loc]),
                         VpnState::Connected { ip, .. } => trf("VPN Aktif · {}", &[ip]),
                         VpnState::Connecting(p) => trf("Menghubungkan VPN… {}%", &[p]),
-                        VpnState::Downloading => tr("Mengunduh mesin VPN (~23 MB)…").into(),
+                        VpnState::Downloading => tr("Mengunduh mesin VPN…").into(),
                         VpnState::Error(e) => trf("Galat VPN: {}", &[e]),
                         VpnState::Off => tr("Velora VPN Nonaktif").into(),
                     };
@@ -2825,31 +2825,40 @@ impl App {
                             if st.is_active() { "ON" } else { "OFF" },
                             Some(Ev::VpnToggle),
                         ),
-                        sep(),
                     ];
+                    if st.is_active() {
+                        v.push(item("\u{E72C}", "Ganti IP baru", "", Some(Ev::VpnRotate)));
+                    }
+                    let tab = &self.tabs[self.active];
+                    if tab.page == Page::Web {
+                        let host = host_of(&tab.url).to_ascii_lowercase();
+                        if !host.is_empty() {
+                            let bypassed = crate::vpn::is_host_bypassed(&host, &self.set.vpn_bypass);
+                            v.push(Item {
+                                look: Look::Row,
+                                glyph: "\u{E8AB}",
+                                text: trf("Lewati VPN untuk {}", &[&host]),
+                                key: "",
+                                on: bypassed,
+                                ev: Some(Ev::VpnToggleBypass(host)),
+                            });
+                        }
+                    }
+                    v.push(sep());
                     let has_custom = !self.set.vpn_proxy.trim().is_empty();
-                    for (code, name) in crate::vpn::COUNTRIES {
-                        let chosen = !has_custom && self.set.vpn_country.eq_ignore_ascii_case(code);
-                        let key = match code {
-                            "" => "AUTO",
-                            "sg" => "SG",
-                            "jp" => "JP",
-                            "us" => "US",
-                            "nl" => "NL",
-                            "de" => "DE",
-                            "gb" => "GB",
-                            "fr" => "FR",
-                            "ca" => "CA",
-                            "ch" => "CH",
-                            _ => "",
-                        };
+                    let cur = crate::vpn::normalize_profile(&self.set.vpn_country);
+                    for (idx, (id, name, badge)) in crate::vpn::PROFILES.iter().enumerate() {
+                        if idx == 4 {
+                            v.push(sep());
+                        }
+                        let chosen = !has_custom && cur == *id;
                         v.push(Item {
                             look: Look::Row,
-                            glyph: "\u{E774}",
+                            glyph: if id.starts_with("tor:") { "\u{EA18}" } else { "\u{E945}" },
                             text: tr(name).into(),
-                            key: if chosen { "" } else { key },
+                            key: if chosen { "" } else { badge },
                             on: chosen,
-                            ev: Some(Ev::VpnCountry(code.into())),
+                            ev: Some(Ev::VpnCountry((*id).into())),
                         });
                     }
                     v.push(sep());
@@ -2865,7 +2874,7 @@ impl App {
                         v.push(item("\u{E74D}", "Hapus proxy kustom", "", Some(Ev::VpnClearCustom)));
                     }
                     v.push(item("\u{E721}", "Cek IP saya", "", Some(Ev::OpenTab(0, "https://www.cloudflare.com/cdn-cgi/trace".into()))));
-                    self.open_menu(v, 340, 16, Some(Hit::Vpn));
+                    self.open_menu(v, 360, 16, Some(Hit::Vpn));
                 }
                 Modal::VpnProxy => self.open_vpn_proxy(),
                 Modal::AddBlockDomain => self.open_add_block(),

@@ -1,5 +1,8 @@
-//! Velora VPN: router proxy lokal bawaan (Rust murni, ganti ON/OFF & negara secara langsung tanpa restart)
-//! didukung oleh terowongan terenkripsi Tor resmi (multi-negara gratis tanpa akun) dan Proxy Kustom (HTTP/SOCKS5).
+//! Velora VPN: router proxy lokal bawaan (Rust murni, ganti ON/OFF, negara & bypass situs live tanpa restart)
+//! mendukung 3 mesin gratis tanpa akun:
+//! - Mode Cepat Anti-Blokir: Opera/SurfEasy TLS (SG/NL/US) & Cloudflare WARP MASQUE (HTTP/3)
+//! - Mode Privasi Tinggi: Tor Expert Bundle resmi (multi-negara)
+//! - Proxy Kustom (HTTP / SOCKS5) + Split Tunneling (Bypass per-situs).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
@@ -8,24 +11,68 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TOR_DL_API: &str = "https://aus1.torproject.org/torbrowser/update_3/release/downloads.json";
+const OPERA_RELEASE_API: &str = "https://api.github.com/repos/Alexey71/opera-proxy/releases/latest";
+const USQUE_RELEASE_API: &str = "https://api.github.com/repos/Diniboy1123/usque/releases/latest";
 
-/// Daftar negara tujuan Velora VPN (kode ISO-3166 huruf kecil, nama tampilan).
-pub const COUNTRIES: [(&str, &str); 10] = [
-    ("", "Otomatis (Tercepat)"),
-    ("sg", "Singapura"),
-    ("jp", "Jepang"),
-    ("us", "Amerika Serikat"),
-    ("nl", "Belanda"),
-    ("de", "Jerman"),
-    ("gb", "Inggris"),
-    ("fr", "Prancis"),
-    ("ca", "Kanada"),
-    ("ch", "Swiss"),
+/// Daftar profil Velora VPN: `(id, label, lencana)`.
+/// 4 profil pertama memakai mesin Non-Tor (cepat & anti-blokir WAF/CAPTCHA);
+/// 5 profil berikutnya memakai jaringan Tor untuk privasi ekstra.
+pub const PROFILES: [(&str, &str, &str); 9] = [
+    ("fast:AS", "Cepat · Asia (Singapura)", "SG"),
+    ("fast:EU", "Cepat · Eropa (Belanda)", "NL"),
+    ("fast:AM", "Cepat · Amerika (AS)", "US"),
+    ("warp", "Cepat · Cloudflare WARP", "WARP"),
+    ("tor:", "Privasi · Tor (Otomatis)", "TOR"),
+    ("tor:jp", "Privasi · Tor (Jepang)", "JP"),
+    ("tor:de", "Privasi · Tor (Jerman)", "DE"),
+    ("tor:gb", "Privasi · Tor (Inggris)", "GB"),
+    ("tor:ch", "Privasi · Tor (Swiss)", "CH"),
 ];
+
+/// Samakan nilai `vpn_country` lama (v1.5.x) ke ID profil Velora VPN v1.6+.
+pub fn normalize_profile(raw: &str) -> String {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("warp") {
+        return "warp".into();
+    }
+    if let Some(region) = s.strip_prefix("fast:") {
+        let up = region.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "AS" | "EU" | "AM") {
+            return format!("fast:{up}");
+        }
+        return "fast:AS".into();
+    }
+    if let Some(cc) = s.strip_prefix("tor:") {
+        let low = cc.trim().to_ascii_lowercase();
+        if low.is_empty() || (low.len() == 2 && low.bytes().all(|b| b.is_ascii_lowercase())) {
+            return format!("tor:{low}");
+        }
+        return "tor:".into();
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "" | "sg" => "fast:AS".into(),
+        "nl" => "fast:EU".into(),
+        "us" => "fast:AM".into(),
+        cc if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()) => format!("tor:{cc}"),
+        _ => "fast:AS".into(),
+    }
+}
+
+/// Benar bila `host` cocok (persis atau subdomain) dengan salah satu domain di daftar bypass VPN.
+pub fn is_host_bypassed(host: &str, list: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    list.iter().any(|entry| {
+        let d = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        !d.is_empty() && (h == d || h.strip_suffix(&d).is_some_and(|pre| pre.ends_with('.')))
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -207,6 +254,120 @@ fn parse_sha256_for_asset(sums: &str, filename: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_github_digest(asset: &serde_json::Value) -> Option<String> {
+    let raw = asset.get("digest")?.as_str()?.trim();
+    let hex = raw.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+}
+
+fn ensure_opera_installed(vpn_dir: &Path) -> Result<PathBuf, String> {
+    let exe = vpn_dir.join("opera-proxy.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    std::fs::create_dir_all(vpn_dir).map_err(|e| e.to_string())?;
+    let raw_meta = crate::google::http_max("GET", OPERA_RELEASE_API, "", &[], 512_000)?;
+    let v: serde_json::Value = serde_json::from_slice(&raw_meta).map_err(|_| "Gagal membaca rilis mesin VPN cepat".to_string())?;
+    let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "Daftar aset VPN cepat kosong".to_string())?;
+    let asset = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("opera-proxy.windows-amd64.exe"))
+        .ok_or_else(|| "Berkas mesin VPN cepat tidak ditemukan".to_string())?;
+    let url = asset.get("browser_download_url").and_then(|u| u.as_str()).ok_or_else(|| "Tautan mesin VPN cepat kosong".to_string())?;
+    let expected = parse_github_digest(asset).ok_or_else(|| "Checksum SHA-256 mesin VPN cepat tidak tersedia".to_string())?;
+    let bin = crate::google::http_max("GET", url, "", &[], 32_000_000)?;
+    let got: String = crate::google::sha256(&bin).iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(&expected) {
+        return Err("Verifikasi SHA-256 mesin VPN cepat gagal".into());
+    }
+    let tmp = vpn_dir.join("opera-proxy.exe.tmp");
+    std::fs::write(&tmp, &bin).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &exe).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(exe)
+}
+
+fn ensure_usque_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let usque_dir = vpn_dir.join("usque");
+    let exe = usque_dir.join("usque.exe");
+    let cfg = usque_dir.join("config.json");
+    if !exe.is_file() {
+        std::fs::create_dir_all(&usque_dir).map_err(|e| e.to_string())?;
+        let raw_meta = crate::google::http_max("GET", USQUE_RELEASE_API, "", &[], 512_000)?;
+        let v: serde_json::Value = serde_json::from_slice(&raw_meta).map_err(|_| "Gagal membaca rilis Cloudflare WARP".to_string())?;
+        let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "Daftar aset WARP kosong".to_string())?;
+        let asset = assets
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n.starts_with("usque_") && n.ends_with("_windows_amd64.zip"))
+            })
+            .ok_or_else(|| "Berkas WARP Windows tidak ditemukan".to_string())?;
+        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let url = asset.get("browser_download_url").and_then(|u| u.as_str()).ok_or_else(|| "Tautan WARP kosong".to_string())?;
+        let expected = if let Some(d) = parse_github_digest(asset) {
+            d
+        } else {
+            let sum_url = assets
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("checksums.txt"))
+                .and_then(|a| a.get("browser_download_url"))
+                .and_then(|u| u.as_str())
+                .ok_or_else(|| "Checksum WARP tidak ditemukan".to_string())?;
+            let sum_raw = crate::google::http_max("GET", sum_url, "", &[], 128_000)?;
+            let sum_str = std::str::from_utf8(&sum_raw).map_err(|_| "Checksum WARP tidak valid".to_string())?;
+            parse_sha256_for_asset(sum_str, name).ok_or_else(|| "Checksum WARP tidak cocok".to_string())?
+        };
+        let archive = crate::google::http_max("GET", url, "", &[], 32_000_000)?;
+        let got: String = crate::google::sha256(&archive).iter().map(|b| format!("{b:02x}")).collect();
+        if !got.eq_ignore_ascii_case(&expected) {
+            return Err("Verifikasi SHA-256 mesin WARP gagal".into());
+        }
+        let zip = usque_dir.join("usque.zip");
+        std::fs::write(&zip, &archive).map_err(|e| e.to_string())?;
+        let tar = system32_exe("tar.exe");
+        let list_out = Command::new(&tar)
+            .args(["-tzf", &zip.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("tar.exe gagal: {e}"))?;
+        if !list_out.status.success() {
+            let _ = std::fs::remove_file(&zip);
+            return Err("Arsip mesin WARP tidak bisa dibaca".into());
+        }
+        if let Err(e) = validate_tar_paths(&String::from_utf8_lossy(&list_out.stdout)) {
+            let _ = std::fs::remove_file(&zip);
+            return Err(e.into());
+        }
+        let ext = Command::new(&tar)
+            .args(["-xf", &zip.to_string_lossy(), "-C", &usque_dir.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Ekstrak WARP gagal: {e}"))?;
+        let _ = std::fs::remove_file(&zip);
+        if !ext.success() || !exe.is_file() {
+            return Err("Ekstraksi mesin WARP gagal".into());
+        }
+    }
+    if !cfg.is_file() {
+        let reg = Command::new(&exe)
+            .args(["register", "--accept-tos", "-c", &cfg.to_string_lossy()])
+            .current_dir(&usque_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Registrasi WARP gagal: {e}"))?;
+        if !reg.success() || !cfg.is_file() {
+            return Err("Registrasi Cloudflare WARP gagal".into());
+        }
+    }
+    Ok((exe, cfg))
 }
 
 fn ensure_tor_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
@@ -491,14 +652,44 @@ fn rewrite_origin_form(head_bytes: &[u8], rest_body: &[u8]) -> Option<(String, u
     Some((host, port, rebuilt))
 }
 
-fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>, conns: &ActiveConns, next_id: &AtomicU64) {
+fn extract_http_host(head_bytes: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(head_bytes).ok()?;
+    let first = head.lines().next()?;
+    let target = first.split_whitespace().nth(1)?;
+    if let Some(after) = target.strip_prefix("http://") {
+        let auth = after.split('/').next().unwrap_or(after);
+        return parse_host_port(auth, 80).map(|(h, _)| h);
+    }
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("host").then(|| parse_host_port(v.trim(), 80).map(|(h, _)| h))?
+    })
+}
+
+fn handle_client(
+    mut client: TcpStream,
+    route_lock: &RwLock<Route>,
+    bypass_lock: &RwLock<Vec<String>>,
+    conns: &ActiveConns,
+    next_id: &AtomicU64,
+) {
     let _ = client.set_nodelay(true);
     let Some((head_end, buf)) = read_http_head(&mut client) else { return };
     let first_line = std::str::from_utf8(&buf[..head_end]).ok().and_then(|s| s.lines().next()).unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
-    let route = route_lock.read().map(|g| g.clone()).unwrap_or(Route::Direct);
+    let req_host = if method.eq_ignore_ascii_case("CONNECT") {
+        parse_host_port(target, 443).map(|(h, _)| h).unwrap_or_default()
+    } else {
+        extract_http_host(&buf[..head_end]).unwrap_or_default()
+    };
+    let bypassed = bypass_lock.read().map(|b| is_host_bypassed(&req_host, &b)).unwrap_or(false);
+    let route = if bypassed {
+        Route::Direct
+    } else {
+        route_lock.read().map(|g| g.clone()).unwrap_or(Route::Direct)
+    };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_host_port(target, 443) else {
@@ -616,6 +807,7 @@ fn handle_client(mut client: TcpStream, route_lock: &RwLock<Route>, conns: &Acti
 pub struct VpnManager {
     proxy_port: u16,
     route: Arc<RwLock<Route>>,
+    bypass: Arc<RwLock<Vec<String>>>,
     conns: ActiveConns,
     state: Arc<Mutex<VpnState>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -625,24 +817,27 @@ pub struct VpnManager {
 impl VpnManager {
     pub fn new() -> Self {
         let route = Arc::new(RwLock::new(Route::Direct));
+        let bypass = Arc::new(RwLock::new(Vec::new()));
         let conns: ActiveConns = Arc::new(Mutex::new(Vec::new()));
         let next_id = Arc::new(AtomicU64::new(1));
         let listener = TcpListener::bind("127.0.0.1:0").ok();
         let proxy_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
         if let Some(l) = listener {
             let r = route.clone();
+            let b = bypass.clone();
             let c = conns.clone();
             let n = next_id.clone();
             std::thread::spawn(move || {
                 for stream in l.incoming().flatten() {
-                    let (r2, c2, n2) = (r.clone(), c.clone(), n.clone());
-                    std::thread::spawn(move || handle_client(stream, &r2, &c2, &n2));
+                    let (r2, b2, c2, n2) = (r.clone(), b.clone(), c.clone(), n.clone());
+                    std::thread::spawn(move || handle_client(stream, &r2, &b2, &c2, &n2));
                 }
             });
         }
         Self {
             proxy_port,
             route,
+            bypass,
             conns,
             state: Arc::new(Mutex::new(VpnState::Off)),
             child: Arc::new(Mutex::new(None)),
@@ -656,6 +851,13 @@ impl VpnManager {
 
     pub fn state(&self) -> VpnState {
         lock_or_recover(&self.state).clone()
+    }
+
+    pub fn set_bypass(&self, hosts: &[String]) {
+        if let Ok(mut g) = self.bypass.write() {
+            *g = hosts.to_vec();
+        }
+        close_active_conns(&self.conns);
     }
 
     fn set_route(&self, next: Route) {
@@ -707,7 +909,267 @@ impl VpnManager {
         parse_cf_trace(&String::from_utf8_lossy(&out.stdout))
     }
 
-    /// Nyalakan Velora VPN bawaan (terowongan terenkripsi Tor, gratis tanpa akun, dukung pilih negara).
+    fn wait_local_port(
+        port: u16,
+        timeout: Duration,
+        child_arc: &Mutex<Option<Child>>,
+        state_arc: &Mutex<VpnState>,
+        gen_arc: &AtomicU64,
+        my_gen: u64,
+        hwnd: isize,
+    ) -> Result<(), &'static str> {
+        let start = Instant::now();
+        let mut last_pct = 20u8;
+        while start.elapsed() < timeout {
+            if gen_arc.load(Ordering::Acquire) != my_gen {
+                return Err("dibatalkan");
+            }
+            if let Ok(s) = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(250),
+            ) {
+                let _ = s.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            {
+                let mut g = lock_or_recover(child_arc);
+                if let Some(c) = g.as_mut() {
+                    if let Ok(Some(_)) = c.try_wait() {
+                        *g = None;
+                        return Err("Mesin VPN berhenti sebelum terhubung");
+                    }
+                }
+            }
+            let pct = (20 + (start.elapsed().as_millis() as u64 * 65 / timeout.as_millis().max(1) as u64).min(65)) as u8;
+            if pct >= last_pct + 10 {
+                last_pct = pct;
+                *lock_or_recover(state_arc) = VpnState::Connecting(pct);
+                Self::notify_ui(hwnd);
+            }
+            std::thread::sleep(Duration::from_millis(180));
+        }
+        Err("Koneksi VPN melewati batas waktu")
+    }
+
+    /// Nyalakan profil Velora VPN (`fast:AS`, `fast:EU`, `fast:AM`, `warp`, atau `tor:<cc>`).
+    pub fn start_profile(&self, data_dir: PathBuf, profile: String, hwnd: isize) {
+        let norm = normalize_profile(&profile);
+        if norm == "warp" {
+            self.start_warp(data_dir, hwnd);
+        } else if let Some(region) = norm.strip_prefix("fast:") {
+            self.start_opera(data_dir, region.to_string(), hwnd);
+        } else if let Some(cc) = norm.strip_prefix("tor:") {
+            self.start_tor(data_dir, cc.to_string(), hwnd);
+        } else {
+            self.start_opera(data_dir, "AS".into(), hwnd);
+        }
+    }
+
+    fn start_opera(&self, data_dir: PathBuf, region: String, hwnd: isize) {
+        if self.proxy_port == 0 {
+            *lock_or_recover(&self.state) = VpnState::Error("Router proxy lokal gagal dibuat".into());
+            Self::notify_ui(hwnd);
+            return;
+        }
+        let my_gen = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.set_route(Route::Direct);
+        Self::kill_child(&self.child);
+        let vpn_dir = data_dir.join("vpn");
+        let need_dl = !vpn_dir.join("opera-proxy.exe").is_file();
+        *lock_or_recover(&self.state) = if need_dl { VpnState::Downloading } else { VpnState::Connecting(15) };
+        Self::notify_ui(hwnd);
+
+        let state_arc = self.state.clone();
+        let route_arc = self.route.clone();
+        let conns_arc = self.conns.clone();
+        let child_arc = self.child.clone();
+        let gen_arc = self.gen.clone();
+        let local_port = self.proxy_port;
+
+        std::thread::spawn(move || {
+            let is_stale = || gen_arc.load(Ordering::Acquire) != my_gen;
+            let exe = match ensure_opera_installed(&vpn_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    if !is_stale() {
+                        *lock_or_recover(&state_arc) = VpnState::Error(e);
+                        Self::notify_ui(hwnd);
+                    }
+                    return;
+                }
+            };
+            if is_stale() {
+                return;
+            }
+            let Ok(up_port) = free_loopback_port() else {
+                if !is_stale() {
+                    *lock_or_recover(&state_arc) = VpnState::Error("Gagal memilih port lokal".into());
+                    Self::notify_ui(hwnd);
+                }
+                return;
+            };
+            *lock_or_recover(&state_arc) = VpnState::Connecting(25);
+            Self::notify_ui(hwnd);
+            let proc = match Command::new(&exe)
+                .args(["-bind-address", &format!("127.0.0.1:{up_port}"), "-country", &region])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if !is_stale() {
+                        *lock_or_recover(&state_arc) = VpnState::Error(format!("Gagal menjalankan VPN cepat: {e}"));
+                        Self::notify_ui(hwnd);
+                    }
+                    return;
+                }
+            };
+            if is_stale() {
+                let mut p = proc;
+                let _ = p.kill();
+                let _ = p.wait();
+                return;
+            }
+            *lock_or_recover(&child_arc) = Some(proc);
+            if let Err(e) = Self::wait_local_port(up_port, Duration::from_secs(15), &child_arc, &state_arc, &gen_arc, my_gen, hwnd) {
+                if !is_stale() {
+                    Self::kill_child(&child_arc);
+                    *lock_or_recover(&state_arc) = VpnState::Error(e.into());
+                    Self::notify_ui(hwnd);
+                }
+                return;
+            }
+            if is_stale() {
+                return;
+            }
+            if let Ok(mut g) = route_arc.write() {
+                *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
+            }
+            close_active_conns(&conns_arc);
+            *lock_or_recover(&state_arc) = VpnState::Connecting(90);
+            Self::notify_ui(hwnd);
+            let fallback_loc = match region.as_str() {
+                "AS" => "SG",
+                "EU" => "NL",
+                "AM" => "US",
+                _ => "VPN",
+            };
+            let (ip, loc) = Self::probe_exit_ip(local_port)
+                .map(|(ip, loc)| (ip, if loc.is_empty() { fallback_loc.into() } else { loc }))
+                .unwrap_or_else(|| ("Terhubung".into(), fallback_loc.into()));
+            if !is_stale() {
+                *lock_or_recover(&state_arc) = VpnState::Connected { ip, loc };
+                Self::notify_ui(hwnd);
+            }
+        });
+    }
+
+    fn start_warp(&self, data_dir: PathBuf, hwnd: isize) {
+        if self.proxy_port == 0 {
+            *lock_or_recover(&self.state) = VpnState::Error("Router proxy lokal gagal dibuat".into());
+            Self::notify_ui(hwnd);
+            return;
+        }
+        let my_gen = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.set_route(Route::Direct);
+        Self::kill_child(&self.child);
+        let vpn_dir = data_dir.join("vpn");
+        let need_dl = !vpn_dir.join("usque").join("usque.exe").is_file();
+        *lock_or_recover(&self.state) = if need_dl { VpnState::Downloading } else { VpnState::Connecting(15) };
+        Self::notify_ui(hwnd);
+
+        let state_arc = self.state.clone();
+        let route_arc = self.route.clone();
+        let conns_arc = self.conns.clone();
+        let child_arc = self.child.clone();
+        let gen_arc = self.gen.clone();
+        let local_port = self.proxy_port;
+
+        std::thread::spawn(move || {
+            let is_stale = || gen_arc.load(Ordering::Acquire) != my_gen;
+            let (exe, cfg) = match ensure_usque_installed(&vpn_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    if !is_stale() {
+                        *lock_or_recover(&state_arc) = VpnState::Error(e);
+                        Self::notify_ui(hwnd);
+                    }
+                    return;
+                }
+            };
+            if is_stale() {
+                return;
+            }
+            let Ok(up_port) = free_loopback_port() else {
+                if !is_stale() {
+                    *lock_or_recover(&state_arc) = VpnState::Error("Gagal memilih port lokal".into());
+                    Self::notify_ui(hwnd);
+                }
+                return;
+            };
+            *lock_or_recover(&state_arc) = VpnState::Connecting(30);
+            Self::notify_ui(hwnd);
+            let proc = match Command::new(&exe)
+                .args(["l4-http-proxy", "-c", &cfg.to_string_lossy(), "-b", "127.0.0.1", "-p", &up_port.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if !is_stale() {
+                        *lock_or_recover(&state_arc) = VpnState::Error(format!("Gagal menjalankan Cloudflare WARP: {e}"));
+                        Self::notify_ui(hwnd);
+                    }
+                    return;
+                }
+            };
+            if is_stale() {
+                let mut p = proc;
+                let _ = p.kill();
+                let _ = p.wait();
+                return;
+            }
+            *lock_or_recover(&child_arc) = Some(proc);
+            if let Err(e) = Self::wait_local_port(up_port, Duration::from_secs(12), &child_arc, &state_arc, &gen_arc, my_gen, hwnd) {
+                if !is_stale() {
+                    Self::kill_child(&child_arc);
+                    *lock_or_recover(&state_arc) = VpnState::Error(e.into());
+                    Self::notify_ui(hwnd);
+                }
+                return;
+            }
+            if is_stale() {
+                return;
+            }
+            if let Ok(mut g) = route_arc.write() {
+                *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
+            }
+            close_active_conns(&conns_arc);
+            *lock_or_recover(&state_arc) = VpnState::Connecting(85);
+            Self::notify_ui(hwnd);
+            let res = Self::probe_exit_ip(local_port);
+            if is_stale() {
+                return;
+            }
+            match res {
+                Some((ip, _)) => *lock_or_recover(&state_arc) = VpnState::Connected { ip, loc: "WARP".into() },
+                None => {
+                    Self::kill_child(&child_arc);
+                    if let Ok(mut g) = route_arc.write() {
+                        *g = Route::Direct;
+                    }
+                    *lock_or_recover(&state_arc) = VpnState::Error("Cloudflare WARP tidak merespons".into());
+                }
+            }
+            Self::notify_ui(hwnd);
+        });
+    }
+
+    /// Nyalakan Velora VPN mode Privasi (terowongan terenkripsi Tor, gratis tanpa akun, dukung pilih negara).
     pub fn start_tor(&self, data_dir: PathBuf, country: String, hwnd: isize) {
         if self.proxy_port == 0 {
             *lock_or_recover(&self.state) = VpnState::Error("Router proxy lokal gagal dibuat".into());
@@ -981,8 +1443,33 @@ mod tests {
         mgr.set_route(Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None });
         assert!(fetch().ends_with("VPN_UPSTREAM"));
 
+        // Bypass per-situs (Split Tunneling): host 127.0.0.1 masuk bypass -> langsung ke origin meski VPN aktif!
+        mgr.set_bypass(&["127.0.0.1".into()]);
+        assert!(fetch().ends_with("DIRECT_OK"));
+        mgr.set_bypass(&[]);
+        assert!(fetch().ends_with("VPN_UPSTREAM"));
+
         // Switch LIVE kembali ke Direct
         mgr.stop();
         assert!(fetch().ends_with("DIRECT_OK"));
+    }
+
+    #[test]
+    fn normalize_profile_dan_bypass_host() {
+        assert_eq!(normalize_profile(""), "fast:AS");
+        assert_eq!(normalize_profile("sg"), "fast:AS");
+        assert_eq!(normalize_profile("nl"), "fast:EU");
+        assert_eq!(normalize_profile("us"), "fast:AM");
+        assert_eq!(normalize_profile("jp"), "tor:jp");
+        assert_eq!(normalize_profile("warp"), "warp");
+        assert_eq!(normalize_profile("fast:eu"), "fast:EU");
+        assert_eq!(normalize_profile("tor:DE"), "tor:de");
+
+        let list = vec!["bca.co.id".into(), "youtube.com".into()];
+        assert!(is_host_bypassed("bca.co.id", &list));
+        assert!(is_host_bypassed("klik.bca.co.id", &list));
+        assert!(is_host_bypassed("WWW.YOUTUBE.COM.", &list));
+        assert!(!is_host_bypassed("notyoutube.com", &list));
+        assert!(!is_host_bypassed("ip8.com", &list));
     }
 }

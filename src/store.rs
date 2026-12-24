@@ -86,10 +86,12 @@ pub struct Settings {
     pub auto_clean_cache: bool,
     /// Otomatis hapus riwayat kunjungan yang lebih lama dari 30 hari.
     pub auto_prune_history: bool,
-    /// Kode negara tujuan Velora VPN (kosong = Otomatis, contoh: "sg", "jp", "us", "nl").
+    /// Profil Velora VPN aktif (default `"fast:AS"` = Cepat Asia/Singapura; opsi `"fast:EU"`, `"fast:AM"`, `"warp"`, `"tor:<cc>"`).
     pub vpn_country: String,
     /// Alamat proxy kustom opsional (`socks5://...` atau `http://...`) untuk Velora VPN.
     pub vpn_proxy: String,
+    /// Daftar domain yang dilewati (bypass / split tunneling) agar keluar langsung tanpa VPN.
+    pub vpn_bypass: Vec<String>,
 }
 
 impl Default for Settings {
@@ -133,8 +135,9 @@ impl Default for Settings {
             search_suggest: true,
             auto_clean_cache: false,
             auto_prune_history: true,
-            vpn_country: String::new(),
+            vpn_country: "fast:AS".into(),
             vpn_proxy: String::new(),
+            vpn_bypass: Vec::new(),
         }
     }
 }

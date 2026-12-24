@@ -258,6 +258,8 @@ pub enum Ev {
     VpnCustom(String),
     VpnClearCustom,
     VpnOpenProxy,
+    VpnRotate,
+    VpnToggleBypass(String),
 }
 
 pub enum Modal {
@@ -886,6 +888,7 @@ impl App {
             split: None,
             vpn: crate::vpn::VpnManager::new(),
         };
+        app.vpn.set_bypass(&app.set.vpn_bypass);
         lang::set(app.set.lang);
         if !app.private {
             update::clean(&app.dir);
@@ -3014,7 +3017,8 @@ impl App {
                             self.modals.push(Modal::Msg(tr(e).into()));
                         }
                     } else {
-                        self.vpn.start_tor(self.dir.clone(), self.set.vpn_country.clone(), self.hwnd.0 as isize);
+                        let prof = crate::vpn::normalize_profile(&self.set.vpn_country);
+                        self.vpn.start_profile(self.dir.clone(), prof, self.hwnd.0 as isize);
                     }
                     if !killed.is_empty() {
                         self.modals.push(Modal::Msg(trf("Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.", &[&killed.join(", ")])));
@@ -3023,12 +3027,36 @@ impl App {
             }
             Ev::VpnCountry(cc) => {
                 let killed = self.disable_conflicting_proxy_exts();
-                self.set.vpn_country = cc.clone();
+                let prof = crate::vpn::normalize_profile(&cc);
+                self.set.vpn_country = prof.clone();
                 self.set.vpn_proxy.clear();
                 self.save_settings();
-                self.vpn.start_tor(self.dir.clone(), cc, self.hwnd.0 as isize);
+                self.vpn.start_profile(self.dir.clone(), prof, self.hwnd.0 as isize);
                 if !killed.is_empty() {
                     self.modals.push(Modal::Msg(trf("Ekstensi proxy ({}) dinonaktifkan otomatis agar tidak bentrok dengan Velora VPN.", &[&killed.join(", ")])));
+                }
+            }
+            Ev::VpnRotate => {
+                if !self.set.vpn_proxy.trim().is_empty() {
+                    let raw = self.set.vpn_proxy.clone();
+                    if let Err(e) = self.vpn.start_custom(&raw, self.hwnd.0 as isize) {
+                        self.modals.push(Modal::Msg(tr(e).into()));
+                    }
+                } else {
+                    let prof = crate::vpn::normalize_profile(&self.set.vpn_country);
+                    self.vpn.start_profile(self.dir.clone(), prof, self.hwnd.0 as isize);
+                }
+            }
+            Ev::VpnToggleBypass(host) => {
+                let h = host.trim().to_ascii_lowercase();
+                if !h.is_empty() {
+                    if let Some(pos) = self.set.vpn_bypass.iter().position(|x| x.eq_ignore_ascii_case(&h)) {
+                        self.set.vpn_bypass.remove(pos);
+                    } else {
+                        self.set.vpn_bypass.push(h);
+                    }
+                    self.save_settings();
+                    self.vpn.set_bypass(&self.set.vpn_bypass);
                 }
             }
             Ev::VpnCustom(raw) => {
