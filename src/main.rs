@@ -123,8 +123,28 @@ unsafe fn hand_over(tag: &HSTRING, url: Option<String>) {
         }
         let _ = SetForegroundWindow(hwnd);
         if let Some(u) = &url {
+            // Buat jendela message-only sementara agar `wParam` membawa HWND valid milik proses Velora pengirim
+            // sehingga verifikasi `copydata_sender_ok` di proses penerima lolos.
+            let sender = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_default();
             let c = COPYDATASTRUCT { dwData: COPY_ID, cbData: u.len() as u32, lpData: u.as_ptr() as *mut _ };
-            SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&c as *const _ as isize)));
+            SendMessageW(hwnd, WM_COPYDATA, Some(WPARAM(sender.0 as usize)), Some(LPARAM(&c as *const _ as isize)));
+            if !sender.is_invalid() {
+                let _ = DestroyWindow(sender);
+            }
         }
         return;
     }
@@ -679,5 +699,36 @@ pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
         let path = PathBuf::from(p.to_string().unwrap_or_default());
         CoTaskMemFree(Some(p.0 as _));
         (!path.as_os_str().is_empty()).then_some(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copydata_sender_valid_untuk_jendela_sendiri_dan_tolak_null() {
+        assert!(!copydata_sender_ok(HWND(std::ptr::null_mut())));
+        let sender = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(copydata_sender_ok(sender));
+        unsafe {
+            let _ = DestroyWindow(sender);
+        }
     }
 }
