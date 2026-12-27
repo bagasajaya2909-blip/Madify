@@ -854,7 +854,10 @@ impl View {
                         return a.SetHandled(true); // pop-up tanpa klik: blokir
                     }
                     let uri = read(|p| a.Uri(p));
-                    if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) && is_ad_target(&uri) {
+                    // Pada klik tautan langsung oleh pengguna (target="_blank" / buka tab baru),
+                    // hanya blokir jaringan pop-under/iklan inti & blokir kustom — jangan pernah telan tautan sah
+                    // (mis. t.co di X.com atau pemendek tautan) yang kebetulan masuk daftar DNS telemetri komunitas.
+                    if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) && (is_blocked(&uri) || is_custom_blocked(&uri)) {
                         BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                         return a.SetHandled(true); // pop-under/tab iklan nyasar diblokir sebelum terbuka
                     }
@@ -2242,7 +2245,7 @@ if(window.__mad_ad_on)return;
 window.__mad_ad_on=1;
 var _iv=0,_ob=null,_dm=null,_mnt=null,_wasMuted=null;
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
-var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office)\.com$|\.so$|\.id$/.test(h);
+var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office|x|twitter)\.com$|\.so$|\.id$/.test(h);
 // Anti-popunder: blokir window.open ke jaringan iklan/popunder membandel (aman untuk OAuth login).
 try{
  var WO=window.open,POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|\/afu\.php|\/popunder|popunder=/i;

@@ -1177,7 +1177,7 @@ pub fn check_shield_update(dir: &Path) -> bool {
     age_secs >= 7 * 24 * 3600
 }
 
-/// Domain inti yang tidak pernah boleh masuk daftar blokir komunitas.
+/// Domain inti dan pemendek/pengalih tautan sah yang tidak pernah boleh masuk daftar blokir komunitas.
 const SHIELD_SAFE: &[&str] = &[
     "youtube.com",
     "youtu.be",
@@ -1193,6 +1193,18 @@ const SHIELD_SAFE: &[&str] = &[
     "microsoft.com",
     "windows.com",
     "whatsapp.com",
+    "t.co",
+    "x.com",
+    "twitter.com",
+    "l.facebook.com",
+    "lm.facebook.com",
+    "l.instagram.com",
+    "bit.ly",
+    "tinyurl.com",
+    "linktr.ee",
+    "s.id",
+    "amzn.to",
+    "goo.gl",
     "localhost",
 ];
 
@@ -1630,7 +1642,7 @@ mod tests {
         assert!(!is_blocked("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
 
         let parsed = parse_filter_hosts(
-            "# comment\n! adblock comment\n0.0.0.0 ads.bad.test\n127.0.0.1 track.bad.test # note\n||pop.bad.test^\nyoutube.com\nlocalhost\nnot a host\n",
+            "# comment\n! adblock comment\n0.0.0.0 ads.bad.test\n127.0.0.1 track.bad.test # note\n||pop.bad.test^\nyoutube.com\nt.co\nbit.ly\nlocalhost\nnot a host\n",
         );
         assert_eq!(parsed, vec!["ads.bad.test", "track.bad.test", "pop.bad.test"]);
         assert_eq!(parse_shield_rev("# Velora Shield\n# rev: deadbeef1234\nads.test\n").as_deref(), Some("deadbeef1234"));
