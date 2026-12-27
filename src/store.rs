@@ -1102,7 +1102,7 @@ pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
     folder.join(format!("{safe}.png"))
 }
 
-/// Pola URL iklan pihak pertama & endpoint popunder / In-Page Push / vignette membandel.
+/// Pola URL iklan pihak pertama & endpoint popunder / In-Page Push / vignette / DGA membandel.
 pub fn is_ad_url_pattern(url: &str) -> bool {
     let low = url.to_ascii_lowercase();
     const PATS: &[&str] = &[
@@ -1117,11 +1117,14 @@ pub fn is_ad_url_pattern(url: &str) -> bool {
         "/ntfc.php",
         "/pfe/current/tag.min.js",
         "/vignette.min.js",
+        "/static/admanager.js",
         "/popunder.js",
         "/popads.js",
         "/inpage-push",
         "inpagepush",
         "popunder=",
+        "wpadmngr.com",
+        "samletfalco.com",
         "alwingulla.",
         "dolohen.com",
         "onmarshtompor.",
@@ -1132,7 +1135,73 @@ pub fn is_ad_url_pattern(url: &str) -> bool {
         "realsrv.com",
         "acscdn.com",
     ];
-    PATS.iter().any(|p| low.contains(p))
+    if PATS.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    // Deteksi DGA AdSpyglass/wpadmngr: `https://<10-hex>.<10-hex>.com/<32-hex>.js` (domain acak MD5 harian).
+    is_wpadmngr_dga(&low)
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_wpadmngr_dga(low_url: &str) -> bool {
+    let Some(rest) = low_url.strip_prefix("https://").or_else(|| low_url.strip_prefix("http://")) else {
+        return false;
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => return false,
+    };
+    let mut parts = host.split('.');
+    let (Some(a), Some(b), Some(tld), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !is_hex(a, 10) || !is_hex(b, 10) || tld.len() < 2 {
+        return false;
+    }
+    let clean_path = path.split(['?', '#']).next().unwrap_or("");
+    let stem = clean_path.strip_suffix(".js").unwrap_or(clean_path);
+    is_hex(stem, 32)
+}
+
+/// Deteksi skrip iklan popunder/IPP lintas domain yang merotasi nama domain setiap minggu
+/// dengan pola path khas `/<12..24 alfanumerik campuran>/<4..8 digit>` (contoh: `//ve.samletfalco.com/r2ZFo1QowXYGy0Q5G/121024`).
+pub fn is_cross_origin_ad_script(url: &str, page_host: &str) -> bool {
+    let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h.split(':').next().unwrap_or(h), p),
+        None => return false,
+    };
+    if host.is_empty() || host.eq_ignore_ascii_case(page_host) {
+        return false;
+    }
+    let root = |h: &str| {
+        let mut it = h.rsplit('.');
+        match (it.next(), it.next()) {
+            (Some(a), Some(b)) => format!("{b}.{a}").to_ascii_lowercase(),
+            _ => h.to_ascii_lowercase(),
+        }
+    };
+    if !page_host.is_empty() && root(host) == root(page_host) {
+        return false;
+    }
+    let clean = path.split(['?', '#']).next().unwrap_or("");
+    let mut segs = clean.split('/');
+    let (Some(token), Some(zone), None) = (segs.next(), segs.next(), segs.next()) else {
+        return false;
+    };
+    let token_ok = (12..=24).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_alphanumeric())
+        && token.bytes().any(|b| b.is_ascii_uppercase())
+        && token.bytes().any(|b| b.is_ascii_lowercase())
+        && token.bytes().any(|b| b.is_ascii_digit());
+    let zone_ok = (4..=8).contains(&zone.len()) && zone.bytes().all(|b| b.is_ascii_digit());
+    token_ok && zone_ok
 }
 
 /// Berkas daftar domain filter komunitas ringan (Velora Shield).
@@ -1655,6 +1724,12 @@ mod tests {
         assert!(is_blocked("https://cdn.monetag.com/script.js"));
         assert!(is_blocked("https://cdn.random-ad.xyz/ntfc.php?p=12345"));
         assert!(is_blocked("https://cdn.random-ad.xyz/pfe/current/tag.min.js?z=99"));
+        assert!(is_blocked("https://js.wpadmngr.com/static/adManager.js"));
+        assert!(is_blocked("https://a1b2c3d4e5.0f1e2d3c4b.com/0123456789abcdef0123456789abcdef.js"));
+        assert!(is_cross_origin_ad_script("https://ve.samletfalco.com/r2ZFo1QowXYGy0Q5G/121024", "twgd.online"));
+        assert!(is_cross_origin_ad_script("https://cd.new-rotated-ad.xyz/AbC123dEf456GhI78/987654", "twgz.online"));
+        assert!(!is_cross_origin_ad_script("https://cdnjs.cloudflare.com/ajax/libs/jquery/3.5.1/jquery.min.js", "twgd.online"));
+        assert!(!is_cross_origin_ad_script("https://twgd.online/r2ZFo1QowXYGy0Q5G/121024", "twgd.online"));
         assert!(!is_blocked("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
 
         let parsed = parse_filter_hosts(

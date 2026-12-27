@@ -1060,7 +1060,10 @@ impl View {
                         }
                         let req = a.Request()?;
                         let uri = read(|p| req.Uri(p));
-                        if is_ad_target(&uri) {
+                        let ad_hit = is_ad_target(&uri)
+                            || (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT
+                                && crate::store::is_cross_origin_ad_script(&uri, &host_req.borrow()));
+                        if ad_hit {
                             let r = env.CreateWebResourceResponse(
                                 None,
                                 403,
@@ -2360,19 +2363,31 @@ if(!major&&!yt&&!sp){
   };
  }catch(e){}
 }
-// Lacak Shadow DOM yang disisipkan skrip iklan (Monetag/PropellerAds/Adsterra sering menyembunyikan fake alert & IPP di closed Shadow DOM)
+// Lacak Shadow DOM yang disisipkan skrip iklan (termasuk custom tag ber-hyphen seperti wpadmngr)
+// serta cegat penyisipan <script> iklan DGA/wpadmngr sebelum sempat dieksekusi.
 var _shHosts=new Set();
 if(!major&&!yt&&!sp){
  try{
   var AS=Element.prototype.attachShadow;
   Element.prototype.attachShadow=function(init){
    var sr=AS.apply(this,arguments);
-   try{
-    var tn=(this.tagName||"").toLowerCase();
-    if(tn&&tn.indexOf("-")<0){_shHosts.add(this);}
-   }catch(e){}
+   try{_shHosts.add(this);}catch(e){}
    return sr;
   };
+ }catch(e){}
+ try{
+  var _badScript=function(n){
+   if(!n||n.nodeType!==1||n.tagName!=="SCRIPT")return false;
+   if(n.hasAttribute&&n.hasAttribute("data-admpid"))return true;
+   var src=(n.getAttribute&&n.getAttribute("src"))||n.src||"";
+   if(!src)return false;
+   if(/wpadmngr\.com|samletfalco\.com|\/static\/admanager\.js|https?:\/\/[0-9a-f]{10}\.[0-9a-f]{10}\.[a-z]{2,}\/[0-9a-f]{32}(\.js)?/i.test(src))return true;
+   if(_xOrigin(src)&&/\/[A-Za-z0-9]{12,24}\/\d{4,8}(\?.*)?$/.test(src))return true;
+   return false;
+  };
+  var _AC=Node.prototype.appendChild,_IB=Node.prototype.insertBefore;
+  Node.prototype.appendChild=function(n){if(window.__mad_ad_on&&_badScript(n))return n;return _AC.apply(this,arguments);};
+  Node.prototype.insertBefore=function(n,r){if(window.__mad_ad_on&&_badScript(n))return n;return _IB.apply(this,arguments);};
  }catch(e){}
 }
 if(yt){
@@ -2443,14 +2458,25 @@ if(yt){
      }catch(e){}
     };
     var checkFixed=function(el){
-     if(!el||el.nodeType!==1||safeEl(el))return;
+     if(!el||el.nodeType!==1)return;
+     if(el.id==="vv-vpn")return;
      var st=getComputedStyle(el);
      var z=parseInt(st.zIndex,10)||0;
      var isShadow=_shHosts.has(el);
      if(st.position!=="fixed"&&!isShadow)return;
      var r=el.getBoundingClientRect();
      if(r.width<=0&&r.height<=0&&!isShadow)return;
-     // 1) Shadow DOM pada elemen polos (div/span) milik jaringan iklan IPP/fake alert
+     // 0) Kotak iklan pojok (outstream video "Advertisement / View more" atau notif palsu "Messages / Reply | Like | View")
+     //    diperiksa SEBELUM safeEl karena iklan outstream sering menaruh tag <video> di dalamnya!
+     var nearCorner=(r.right>=vw-48||r.left<=48)&&(r.bottom>=vh-48||r.top<=48);
+     if(z>=999&&r.width<=520&&r.height<=460&&nearCorner){
+      var ctx=(el.innerText||"").toLowerCase().replace(/\s+/g," ").trim();
+      if(/\badvertisement\b/.test(ctx)||/\bview more\b/.test(ctx)||(/\bmessages?\b/.test(ctx)&&(/\breply\b/.test(ctx)||/\bview\b/.test(ctx)||/\bwaiting\b/.test(ctx)))){
+       kill(el);return;
+      }
+     }
+     if(safeEl(el))return;
+     // 1) Shadow DOM milik jaringan iklan IPP/fake alert (termasuk custom tag ber-hyphen di z-index tinggi)
      if(isShadow&&(st.position==="fixed"||z>=9999||el.parentElement===document.body||el.parentElement===document.documentElement)){
       kill(el);return;
      }
@@ -2467,16 +2493,14 @@ if(yt){
       var xdom=!src||src==="about:blank"||(src.indexOf("://")>0&&src.indexOf(location.hostname)<0);
       if(xdom){kill(el);return;}
      }
-     // 4) Kartu In-Page Push & Fake Alert Modal dengan z-index ekstrem (2147483647 / >= 2147480000)
-     if(z>=2147480000&&r.width<vw*0.85&&r.height<vh*0.85){
+     // 4) Fake Alert (CANCEL + OK) — baik kartu kecil maupun yang dibungkus backdrop layar penuh!
+     var tx=(el.innerText||"").toLowerCase().replace(/\s+/g," ").trim();
+     var fakeAlert=z>=9999&&/\bcancel\b/.test(tx)&&/\bok\b/.test(tx)&&tx.length<140;
+     var fakePush=z>=9999&&r.width<=520&&r.height<=460&&(/\bmessages?\b/.test(tx)||/\bnotification\b/.test(tx)||/\bwarning\b/.test(tx))&&(/\breply\b/.test(tx)||/\bview\b/.test(tx))&&tx.length<260;
+     if(fakeAlert||fakePush){kill(el);return;}
+     // 5) Kartu melayang z-index ekstrem (2147483647) tanpa konten video/form
+     if(z>=2147480000&&r.width<vw*0.92&&r.height<vh*0.92){
       kill(el);return;
-     }
-     // 5) Deteksi tanda tangan teks Fake Alert (CANCEL + OK) / Fake Notification (Messages + Reply/Like/View)
-     if(z>=9999&&r.width<=520&&r.height<=460){
-      var tx=(el.innerText||"").toLowerCase().replace(/\s+/g," ").trim();
-      var fakeAlert=/\bcancel\b/.test(tx)&&/\bok\b/.test(tx)&&tx.length<120;
-      var fakePush=(/\bmessages?\b/.test(tx)||/\bnotification\b/.test(tx)||/\bwarning\b/.test(tx))&&(/\breply\b/.test(tx)||/\bview\b/.test(tx))&&tx.length<260;
-      if(fakeAlert||fakePush){kill(el);return;}
      }
     };
     var roots=[document.body,document.documentElement];
