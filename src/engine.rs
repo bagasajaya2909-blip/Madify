@@ -854,16 +854,20 @@ impl View {
                         return a.SetHandled(true); // pop-up tanpa klik: blokir
                     }
                     let uri = read(|p| a.Uri(p));
-                    // Pada klik tautan langsung oleh pengguna (target="_blank" / buka tab baru),
-                    // hanya blokir jaringan pop-under/iklan inti & blokir kustom — jangan pernah telan tautan sah
-                    // (mis. t.co di X.com atau pemendek tautan) yang kebetulan masuk daftar DNS telemetri komunitas.
-                    if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) && (is_blocked(&uri) || is_custom_blocked(&uri)) {
-                        BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
-                        return a.SetHandled(true); // pop-under/tab iklan nyasar diblokir sebelum terbuka
+                    // Blokir pop-under/tab iklan:
+                    // 1) domain iklan/popunder dari daftar inti, kustom, maupun komunitas (t.co & redirector sah sudah dilindungi SHIELD_SAFE),
+                    // 2) tab kosong `about:blank` tanpa ukuran jendela khusus (trik pop-under untuk sembunyikan referrer).
+                    let sized = a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p)));
+                    if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) {
+                        let empty_pop = !sized && (uri.is_empty() || uri.eq_ignore_ascii_case("about:blank"));
+                        if empty_pop || is_ad_target(&uri) {
+                            BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                            return a.SetHandled(true); // pop-under/tab iklan nyasar diblokir sebelum terbuka
+                        }
                     }
                     // Jendela berukuran khusus (mis. login Google) butuh window.opener,
                     // jadi biarkan WebView2 membukanya sebagai jendela sungguhan.
-                    if a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p))) {
+                    if sized {
                         return Ok(());
                     }
                     a.SetHandled(true)?;
@@ -2246,11 +2250,116 @@ window.__mad_ad_on=1;
 var _iv=0,_ob=null,_dm=null,_mnt=null,_wasMuted=null;
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
 var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office|x|twitter|telegram|discord|reddit|instagram|facebook|tiktok)\.com$|\.(so|id|org|gov|edu)$|^localhost$/.test(h);
-// Anti-popunder & In-Page Push: blokir window.open ke jaringan iklan/popunder membandel (aman untuk OAuth login).
+// Lacak apakah klik terakhir pengguna benar-benar mengenai tautan <a> asli yang terlihat (bukan klik video/area kosong yang dibajak skrip pop-under).
+var _tap={ts:0,link:false,href:""};
+var _safeAuth=/oauth|login|signin|sign-in|auth|accounts\.|checkout|payment|stripe\.com|paypal\.com|midtrans|xendit|dana\.id|gopay|qris/i;
+var _xOrigin=function(u){
+ if(!u)return true;
+ var s=String(u).trim();
+ if(!s||s==="about:blank"||/^javascript:/i.test(s))return true;
+ try{
+  var p=new URL(s,location.href);
+  if(p.origin===location.origin)return false;
+  var cur=location.hostname.split(".").slice(-2).join(".");
+  var dst=p.hostname.split(".").slice(-2).join(".");
+  return cur!==dst;
+ }catch(e){return false;}
+};
+var _visLink=function(el){
+ try{
+  var a=el&&el.closest?el.closest("a[href]"):null;
+  if(!a)return null;
+  var st=getComputedStyle(a);
+  if(st.display==="none"||st.visibility==="hidden"||parseFloat(st.opacity)<0.08)return null;
+  var r=a.getBoundingClientRect();
+  var vw=window.innerWidth||1,vh=window.innerHeight||1;
+  // Tolak jebakan <a style="position:fixed;inset:0"> transparan yang menutupi layar/video
+  if(st.position==="fixed"&&r.width>=vw*0.45&&r.height>=vh*0.45)return null;
+  return a;
+ }catch(e){return null;}
+};
+var _recTap=function(ev){
+ try{
+  if(!ev.isTrusted)return;
+  var rawA=ev.target&&ev.target.closest?ev.target.closest("a[href]"):null;
+  if(rawA&&window.__mad_ad_on){
+   var rs=getComputedStyle(rawA),rr=rawA.getBoundingClientRect();
+   var vw=window.innerWidth||1,vh=window.innerHeight||1;
+   var posAbs=rs.position==="fixed"||rs.position==="absolute";
+   var emptyA=!(rawA.innerText||"").trim()&&!rawA.querySelector("img,svg,video,picture,canvas");
+   if(posAbs&&emptyA&&rr.width>=vw*0.35&&rr.height>=vh*0.35&&_xOrigin(rawA.href)){
+    ev.preventDefault();ev.stopImmediatePropagation();
+    rawA.style.setProperty("pointer-events","none","important");
+    rawA.remove();
+    _tap={ts:Date.now(),link:false,href:""};
+    return;
+   }
+  }
+  var a=_visLink(ev.target);
+  _tap={ts:Date.now(),link:!!a,href:a?(a.href||""):""};
+ }catch(e){}
+};
+if(!major&&!yt&&!sp){
+ try{
+  window.addEventListener("pointerdown",_recTap,true);
+  window.addEventListener("mousedown",_recTap,true);
+  window.addEventListener("click",_recTap,true);
+ }catch(e){}
+}
+var _shouldBlockPop=function(u){
+ if(!window.__mad_ad_on)return false;
+ var s=typeof u==="string"?u:"";
+ if(POP.test(s))return true;
+ if(major||yt||sp)return false;
+ if(!_xOrigin(s)||_safeAuth.test(s))return false;
+ // Jika pengguna baru saja klik video/area kosong (bukan tautan <a> terlihat), blokir pop-under lintas domain / about:blank
+ var recent=(Date.now()-_tap.ts)<1500;
+ if(!recent||!_tap.link)return true;
+ return false;
+};
+// Anti-popunder & In-Page Push: blokir window.open, detached <a>.click(), dan <form target=_blank>.submit() pembajak klik.
+var POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|magsrv|tsyndicate|rollerads|dolohen|onmarshtompor|\/afu\.php|\/ntfc\.php|\/popunder|popunder=|inpagepush/i;
 try{
- var WO=window.open,POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|magsrv|tsyndicate|rollerads|dolohen|onmarshtompor|\/afu\.php|\/ntfc\.php|\/popunder|popunder=|inpagepush/i;
- window.open=function(u){try{if(typeof u==="string"&&POP.test(u))return{closed:true,focus:function(){},close:function(){}};}catch(e){}return WO.apply(this,arguments);};
+ var WO=window.open;
+ window.open=function(u){
+  try{
+   if(_shouldBlockPop(u)){
+    var fake={closed:true,focus:function(){},blur:function(){},close:function(){},postMessage:function(){}};
+    try{Object.defineProperty(fake,"location",{get:function(){return {href:""};},set:function(){}});}catch(e){}
+    return fake;
+   }
+  }catch(e){}
+  return WO.apply(this,arguments);
+ };
 }catch(e){}
+if(!major&&!yt&&!sp){
+ try{
+  var AC=HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click=function(){
+   try{
+    if(window.__mad_ad_on&&!this.hasAttribute("download")){
+     var tgt=(this.target||"").toLowerCase();
+     var u=this.href||"";
+     if((!this.isConnected||tgt==="_blank")&&_shouldBlockPop(u))return;
+    }
+   }catch(e){}
+   return AC.apply(this,arguments);
+  };
+ }catch(e){}
+ try{
+  var FS=HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit=function(){
+   try{
+    if(window.__mad_ad_on){
+     var tgt=(this.target||"").toLowerCase();
+     var u=this.action||"";
+     if((!this.isConnected&&tgt==="_blank")&&_shouldBlockPop(u))return;
+    }
+   }catch(e){}
+   return FS.apply(this,arguments);
+  };
+ }catch(e){}
+}
 // Lacak Shadow DOM yang disisipkan skrip iklan (Monetag/PropellerAds/Adsterra sering menyembunyikan fake alert & IPP di closed Shadow DOM)
 var _shHosts=new Set();
 if(!major&&!yt&&!sp){
