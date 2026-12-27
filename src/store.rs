@@ -1102,7 +1102,7 @@ pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
     folder.join(format!("{safe}.png"))
 }
 
-/// Pola URL iklan pihak pertama & endpoint popunder (YouTube ad_break/pagead, skrip popunder).
+/// Pola URL iklan pihak pertama & endpoint popunder / In-Page Push / vignette membandel.
 pub fn is_ad_url_pattern(url: &str) -> bool {
     let low = url.to_ascii_lowercase();
     const PATS: &[&str] = &[
@@ -1113,10 +1113,24 @@ pub fn is_ad_url_pattern(url: &str) -> bool {
         "youtube.com/get_midroll_info",
         "googlevideo.com/ptracking",
         "/pagead/js/adsbygoogle",
-        "/afu.php?",
+        "/afu.php",
+        "/ntfc.php",
+        "/pfe/current/tag.min.js",
+        "/vignette.min.js",
         "/popunder.js",
         "/popads.js",
+        "/inpage-push",
+        "inpagepush",
         "popunder=",
+        "alwingulla.",
+        "dolohen.com",
+        "onmarshtompor.",
+        "tzegilo.",
+        "rollerads.",
+        "magsrv.com",
+        "tsyndicate.com",
+        "realsrv.com",
+        "acscdn.com",
     ];
     PATS.iter().any(|p| low.contains(p))
 }
@@ -1639,6 +1653,8 @@ mod tests {
         assert!(is_blocked("https://www.youtube.com/youtubei/v1/player/ad_break?key=x"));
         assert!(is_blocked("https://www.youtube.com/pagead/interaction/"));
         assert!(is_blocked("https://cdn.monetag.com/script.js"));
+        assert!(is_blocked("https://cdn.random-ad.xyz/ntfc.php?p=12345"));
+        assert!(is_blocked("https://cdn.random-ad.xyz/pfe/current/tag.min.js?z=99"));
         assert!(!is_blocked("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
 
         let parsed = parse_filter_hosts(

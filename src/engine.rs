@@ -2245,12 +2245,27 @@ if(window.__mad_ad_on)return;
 window.__mad_ad_on=1;
 var _iv=0,_ob=null,_dm=null,_mnt=null,_wasMuted=null;
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
-var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office|x|twitter)\.com$|\.so$|\.id$/.test(h);
-// Anti-popunder: blokir window.open ke jaringan iklan/popunder membandel (aman untuk OAuth login).
+var major=/(^|\.)(youtube(-nocookie)?|google|github|canva|figma|notion|whatsapp|spotify|microsoft|live|office|x|twitter|telegram|discord|reddit|instagram|facebook|tiktok)\.com$|\.(so|id|org|gov|edu)$|^localhost$/.test(h);
+// Anti-popunder & In-Page Push: blokir window.open ke jaringan iklan/popunder membandel (aman untuk OAuth login).
 try{
- var WO=window.open,POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|\/afu\.php|\/popunder|popunder=/i;
+ var WO=window.open,POP=/popads|popcash|adsterra|monetag|exoclick|hilltopads|propellerads|clickadu|clickadilla|galaksion|juicyads|trafficjunky|trafficstars|admaven|revenuehits|adcash|highcpmgate|highperformanceformat|profitablecpmrate|topcreativeformat|alwingulla|realsrv|magsrv|tsyndicate|rollerads|dolohen|onmarshtompor|\/afu\.php|\/ntfc\.php|\/popunder|popunder=|inpagepush/i;
  window.open=function(u){try{if(typeof u==="string"&&POP.test(u))return{closed:true,focus:function(){},close:function(){}};}catch(e){}return WO.apply(this,arguments);};
 }catch(e){}
+// Lacak Shadow DOM yang disisipkan skrip iklan (Monetag/PropellerAds/Adsterra sering menyembunyikan fake alert & IPP di closed Shadow DOM)
+var _shHosts=new Set();
+if(!major&&!yt&&!sp){
+ try{
+  var AS=Element.prototype.attachShadow;
+  Element.prototype.attachShadow=function(init){
+   var sr=AS.apply(this,arguments);
+   try{
+    var tn=(this.tagName||"").toLowerCase();
+    if(tn&&tn.indexOf("-")<0){_shHosts.add(this);}
+   }catch(e){}
+   return sr;
+  };
+ }catch(e){}
+}
 if(yt){
  var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;delete o.adBreakParams;delete o.adSafetyReason;if(o.playerResponse)scrub(o.playerResponse);return o;};
  var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.adBreakParams||r.playerResponse);};
@@ -2299,33 +2314,89 @@ if(yt){
    if(document.body)document.body.style.overflow="auto";
    if(document.documentElement)document.documentElement.style.overflow="auto";
   }
-  // Netralkan lapisan transparan pembajak klik (situs streaming/download)
+  // Netralkan iklan In-Page Push (notif palsu pojok), Fake Alert (CANCEL/OK), Shadow DOM iklan, dan pembajak klik
   if(!major&&document.body){
    var vw=window.innerWidth||0,vh=window.innerHeight||0;
    if(vw>200&&vh>200){
-    var nodes=document.body.children;
-    for(var i=0;i<nodes.length&&i<40;i++){
-     var el=nodes[i];if(!el||el.nodeType!==1)continue;
-     var st=getComputedStyle(el);
-     if(st.position!=="fixed")continue;
-     var z=parseInt(st.zIndex,10)||0;if(z<9999)continue;
-     var r=el.getBoundingClientRect();
-     if(r.width<vw*0.75||r.height<vh*0.75)continue;
-     var op=parseFloat(st.opacity);
-     var bg=st.backgroundColor||"";
-     var trans=(!isNaN(op)&&op<0.05)||bg==="transparent"||bg==="rgba(0, 0, 0, 0)";
-     if(trans&&el.children.length<=1&&!el.querySelector("video,input,form,[role=dialog]")){
+    var safeEl=function(el){
+     if(!el||el.nodeType!==1)return true;
+     var tn=(el.tagName||"").toLowerCase();
+     if(tn==="video"||tn==="audio"||tn==="nav"||tn==="header"||tn==="main"||tn==="footer"||tn==="form")return true;
+     if(el.querySelector&&el.querySelector("video,audio,input,textarea,select,form,nav,header"))return true;
+     return false;
+    };
+    var kill=function(el){
+     try{
       el.style.setProperty("pointer-events","none","important");
       el.style.setProperty("display","none","important");
+      el.style.setProperty("visibility","hidden","important");
+      el.remove();
+     }catch(e){}
+    };
+    var checkFixed=function(el){
+     if(!el||el.nodeType!==1||safeEl(el))return;
+     var st=getComputedStyle(el);
+     var z=parseInt(st.zIndex,10)||0;
+     var isShadow=_shHosts.has(el);
+     if(st.position!=="fixed"&&!isShadow)return;
+     var r=el.getBoundingClientRect();
+     if(r.width<=0&&r.height<=0&&!isShadow)return;
+     // 1) Shadow DOM pada elemen polos (div/span) milik jaringan iklan IPP/fake alert
+     if(isShadow&&(st.position==="fixed"||z>=9999||el.parentElement===document.body||el.parentElement===document.documentElement)){
+      kill(el);return;
+     }
+     // 2) Lapisan transparan pembajak klik (div atau <a> menutupi >=50% layar)
+     if(z>=9999&&r.width>=vw*0.5&&r.height>=vh*0.5){
+      var op=parseFloat(st.opacity);
+      var bg=st.backgroundColor||"";
+      var trans=(!isNaN(op)&&op<0.06)||bg==="transparent"||bg==="rgba(0, 0, 0, 0)";
+      if(trans&&(el.tagName==="A"||el.children.length<=2)){kill(el);return;}
+     }
+     // 3) Iframe iklan melayang (fixed + z-index tinggi + lintas domain / about:blank)
+     if(el.tagName==="IFRAME"&&z>=9999){
+      var src=(el.getAttribute("src")||"").trim();
+      var xdom=!src||src==="about:blank"||(src.indexOf("://")>0&&src.indexOf(location.hostname)<0);
+      if(xdom){kill(el);return;}
+     }
+     // 4) Kartu In-Page Push & Fake Alert Modal dengan z-index ekstrem (2147483647 / >= 2147480000)
+     if(z>=2147480000&&r.width<vw*0.85&&r.height<vh*0.85){
+      kill(el);return;
+     }
+     // 5) Deteksi tanda tangan teks Fake Alert (CANCEL + OK) / Fake Notification (Messages + Reply/Like/View)
+     if(z>=9999&&r.width<=520&&r.height<=460){
+      var tx=(el.innerText||"").toLowerCase().replace(/\s+/g," ").trim();
+      var fakeAlert=/\bcancel\b/.test(tx)&&/\bok\b/.test(tx)&&tx.length<120;
+      var fakePush=(/\bmessages?\b/.test(tx)||/\bnotification\b/.test(tx)||/\bwarning\b/.test(tx))&&(/\breply\b/.test(tx)||/\bview\b/.test(tx))&&tx.length<260;
+      if(fakeAlert||fakePush){kill(el);return;}
+     }
+    };
+    var roots=[document.body,document.documentElement];
+    for(var ri=0;ri<roots.length;ri++){
+     var rt=roots[ri];if(!rt)continue;
+     var nodes=rt.children;
+     for(var i=nodes.length-1;i>=0;i--){
+      var el=nodes[i];
+      if(el===document.body||el===document.head)continue;
+      checkFixed(el);
      }
     }
+    _shHosts.forEach(function(el){if(el.isConnected)checkFixed(el);else _shHosts.delete(el);});
    }
   }
  }catch(e){}};
- var obs=function(){try{if(!window.__mad_ad_on||!document.documentElement)return;var q=false;_ob=new MutationObserver(function(){if(!q){q=true;setTimeout(function(){q=false;sweep();},450);}});_ob.observe(document.documentElement,{childList:true});}catch(e){}};
- if(document.documentElement){obs();setTimeout(sweep,800);}else{_dm=function(){obs();setTimeout(sweep,800);};document.addEventListener("DOMContentLoaded",_dm);}
+ var _bObs=null,_timers=[];
+ var obs=function(){try{
+  if(!window.__mad_ad_on||!document.documentElement)return;
+  var q=false,sched=function(){if(!q){q=true;setTimeout(function(){q=false;sweep();},250);}};
+  _ob=new MutationObserver(sched);
+  _ob.observe(document.documentElement,{childList:true});
+  var bindBody=function(){if(document.body&&!_bObs){_bObs=new MutationObserver(sched);_bObs.observe(document.body,{childList:true});}};
+  bindBody();
+  [300,1000,2500,5000,9000].forEach(function(ms){_timers.push(setTimeout(function(){bindBody();sweep();},ms));});
+ }catch(e){}};
+ if(document.documentElement){obs();}else{_dm=function(){obs();};document.addEventListener("DOMContentLoaded",_dm);}
 }
-window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}window.__mad_ad_on=0;}catch(e){}};
+window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(typeof _bObs!=="undefined"&&_bObs){_bObs.disconnect();_bObs=null;}if(typeof _timers!=="undefined"){_timers.forEach(clearTimeout);_timers=[];}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}window.__mad_ad_on=0;}catch(e){}};
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
