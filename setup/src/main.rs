@@ -57,6 +57,7 @@ struct Setup {
     /// [0] Desktop / Hapus data, [1] Start Menu, [2] Pasang yt-dlp & FFmpeg (opsional).
     opts: [bool; 3],
     media_tools: (bool, bool),
+    has_webview: bool,
     work_note: &'static str,
     born: Instant,
     since: Instant,
@@ -70,6 +71,7 @@ struct Setup {
     rx: Receiver<Note>,
     tx: std::sync::mpsc::Sender<Note>,
     sky: Vec<Option<Surface>>,
+    backbuf: Option<Surface>,
     hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     glow: f32,
@@ -157,6 +159,7 @@ impl Setup {
                     Some(Ok(p)) => {
                         self.exe = Some(p);
                         self.media_tools = work::has_media_tools();
+                        self.has_webview = work::has_webview();
                         self.page = Page::Done;
                         if self.mode == Mode::Update {
                             self.open_app();
@@ -227,8 +230,12 @@ impl Setup {
         let dpi = self.dpi;
         let s = move |v: i32| v * dpi / 96;
         let (w, h) = (s(W), s(H));
-        let buf = Surface::new(dc, w, h);
-        let c = Canvas::new(buf.dc);
+        let buf = match self.backbuf.take() {
+            Some(b) if b.w == w && b.h == h => b,
+            _ => Surface::new(dc, w, h),
+        };
+        {
+            let c = Canvas::new(buf.dc);
         let all = rect(0, 0, w, h);
         c.fill(&all, 0x080d1e);
         self.hits.clear();
@@ -319,7 +326,7 @@ impl Setup {
             ),
             (Page::Done, _) => {
                 let (yt, ff) = self.media_tools;
-                let msg = if !work::has_webview() {
+                let msg = if !self.has_webview {
                     tr("Perlu WebView2 Runtime dari Microsoft untuk membuka situs")
                 } else if yt && ff {
                     tr("Velora, yt-dlp & FFmpeg siap dipakai")
@@ -429,7 +436,9 @@ impl Setup {
         }
         c.text(concat!("Velora Browser ", env!("CARGO_PKG_VERSION"), "  ·  Based on Madify"), &rect(0, h - s(34), w, s(24)), &self.ui, 0x8ea4be, CENTER);
         drop(c);
+        }
         buf.copy_to(dc, 0, 0);
+        self.backbuf = Some(buf);
     }
 
     fn at(&self, x: i32, y: i32) -> Option<Hit> {
@@ -543,8 +552,12 @@ fn main() {
         .into_iter()
         .flatten()
         .find_map(|d| std::fs::read_to_string(d.join("pengaturan.json")).ok())
-        .and_then(|t| t.split("\"lang\":").nth(1)?.trim_start().chars().next()?.to_digit(10))
-        .unwrap_or(0) as usize;
+        .and_then(|t| {
+            let digits: String = t.split("\"lang\":").nth(1)?.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<usize>().ok()
+        })
+        .map(|n| n.min(lang::LANGS.len().saturating_sub(1)))
+        .unwrap_or(0);
     lang::set(lang);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -560,7 +573,7 @@ fn main() {
             style: CS_DROPSHADOW,
             ..Default::default()
         });
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = (GetDpiForSystem() as i32).max(96);
         let (w, h) = (W * dpi / 96, H * dpi / 96);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let title = HSTRING::from(tr(if mode == Mode::Remove { "Copot Velora" } else { "Pasang Velora" }));
@@ -596,9 +609,10 @@ fn main() {
             hwnd, dpi, mode, page: Page::Ready, target, lang,
             opts: [shortcuts, shortcuts, want_media],
             media_tools,
+            has_webview: work::has_webview(),
             work_note: "",
             born: Instant::now(), since: Instant::now(), goal: 0.0, shown: 0.0, end: None, exe, old, rx, tx,
-            sky: (0..LEVELS).map(|_| None).collect(), hits: vec![], hover: None, glow: 0.0,
+            sky: (0..LEVELS).map(|_| None).collect(), backbuf: None, hits: vec![], hover: None, glow: 0.0,
             big: f(32, 300, false), head: f(18, 400, false), bold: f(14, 400, false), ui: f(13, 400, false), icon: f(11, 400, true),
         }));
         if mode == Mode::Update {

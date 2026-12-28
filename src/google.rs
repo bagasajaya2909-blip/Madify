@@ -51,10 +51,15 @@ pub fn config(_dir: &Path) -> Option<Config> {
     parse_config(&std::fs::read(exe).ok()?)
 }
 
+fn allow_loopback_http() -> bool {
+    cfg!(test) || option_env!("VELORA_UJI_UPDATE").is_some()
+}
+
 fn allowed_picture_url(url: &str) -> bool {
     let Ok(u) = split_url(url) else { return false };
     if !u.tls {
-        return u.host.eq_ignore_ascii_case("localhost") || u.host == "127.0.0.1" || u.host == "::1";
+        return allow_loopback_http()
+            && (u.host.eq_ignore_ascii_case("localhost") || u.host == "127.0.0.1" || u.host == "::1");
     }
     let host = u.host.to_ascii_lowercase();
     host == "googleusercontent.com" || host.ends_with(".googleusercontent.com")
@@ -92,6 +97,45 @@ pub fn sha256(s: &[u8]) -> [u8; 32] {
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, s, &mut out) };
     assert!(status.is_ok(), "BCryptHash SHA-256 gagal: {status:?}");
     out
+}
+
+/// Hitung SHA-256 secara streaming (buffer 64 KB) tanpa memuat seluruh berkas ke RAM.
+/// Mengembalikan `(digest, total_bytes, head_2_bytes)`.
+pub fn sha256_reader<R: Read>(r: &mut R, max_bytes: usize) -> Result<([u8; 32], usize, [u8; 2]), String> {
+    struct HashGuard(BCRYPT_HASH_HANDLE);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                let _ = unsafe { BCryptDestroyHash(self.0) };
+            }
+        }
+    }
+    unsafe {
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0).ok().map_err(|e| e.to_string())?;
+        let _guard = HashGuard(h);
+        let mut buf = [0u8; 65_536];
+        let mut total = 0usize;
+        let mut head = [0u8; 2];
+        loop {
+            let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if total < 2 {
+                let take = (2 - total).min(n);
+                head[total..total + take].copy_from_slice(&buf[..take]);
+            }
+            total = total.saturating_add(n);
+            if total > max_bytes {
+                return Err("berkas terlalu besar".into());
+            }
+            BCryptHashData(h, &buf[..n], 0).ok().map_err(|e| e.to_string())?;
+        }
+        let mut out = [0u8; 32];
+        BCryptFinishHash(h, &mut out, 0).ok().map_err(|e| e.to_string())?;
+        Ok((out, total, head))
+    }
 }
 
 fn enc(s: &str) -> String {
@@ -144,7 +188,11 @@ fn split_url(url: &str) -> Result<Url<'_>, &'static str> {
     let rest = rest.split('#').next().unwrap_or(rest);
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
     let (auth, tail) = rest.split_at(cut);
-    if auth.is_empty() || auth.contains('@') || auth.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if auth.is_empty()
+        || auth.contains('@')
+        || auth.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || tail.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err("alamat");
     }
     let (host, port_s) = if let Some(after) = auth.strip_prefix('[') {
@@ -169,7 +217,8 @@ fn split_url(url: &str) -> Result<Url<'_>, &'static str> {
     let tls = match scheme.to_ascii_lowercase().as_str() {
         "https" => true,
         "http" => {
-            let local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+            let local = allow_loopback_http()
+                && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1");
             if !local {
                 return Err("skema");
             }
@@ -269,9 +318,13 @@ fn wait_code(l: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String, 
     l.set_nonblocking(true).map_err(|e| e.to_string())?;
     let end = Instant::now() + Duration::from_secs(300);
     while Instant::now() < end && !stop.load(Ordering::Relaxed) {
-        let Ok((mut c, _)) = l.accept() else {
-            std::thread::sleep(Duration::from_millis(150));
-            continue;
+        let mut c = match l.accept() {
+            Ok((c, _)) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
         };
         let _ = c.set_nonblocking(false);
         let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
@@ -286,10 +339,19 @@ fn wait_code(l: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String, 
         let query = text.split_whitespace().nth(1).and_then(|p| p.split_once('?')).map_or("", |p| p.1);
         // Permintaan tanpa state yang cocok (favicon, situs lain) diabaikan.
         let ours = param(query, "state").as_deref() == Some(state);
-        let msg = if ours { "Velora: OK. You can close this tab. / Tab ini boleh ditutup." } else { "Velora" };
+        let code = if ours { param(query, "code") } else { None };
+        let msg = if code.is_some() {
+            "Velora: OK. You can close this tab. / Tab ini boleh ditutup."
+        } else if ours {
+            "Velora: Login cancelled. / Login dibatalkan."
+        } else {
+            "Velora"
+        };
         let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}", msg.len());
+        let _ = c.flush();
+        let _ = c.shutdown(std::net::Shutdown::Write);
         if ours {
-            return param(query, "code").ok_or_else(|| "ditolak".into());
+            return code.ok_or_else(|| "ditolak".into());
         }
     }
     Err("waktu habis".into())
@@ -313,6 +375,9 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
     let raw = http("POST", &cfg.token, "Content-Type: application/x-www-form-urlencoded", form.as_bytes())?;
     let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let token = v.get("access_token").and_then(|t| t.as_str()).ok_or("token")?;
+    if token.is_empty() || token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("token".into());
+    }
     let raw = http("GET", &cfg.user, &format!("Authorization: Bearer {token}"), &[])?;
     let u: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let get = |k: &str| u.get(k).and_then(|t| t.as_str()).unwrap_or("").to_string();
@@ -321,7 +386,11 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
     if name.is_empty() {
         return Err("profil kosong".into());
     }
-    let photo = if pic.is_empty() || !allowed_picture_url(&pic) { vec![] } else { http("GET", &pic, "", &[]).unwrap_or_default() };
+    let photo = if pic.is_empty() || !allowed_picture_url(&pic) {
+        vec![]
+    } else {
+        http_max("GET", &pic, "", &[], 2_000_000).unwrap_or_default()
+    };
     Ok((Account { name, email }, photo))
 }
 

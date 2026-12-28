@@ -13,10 +13,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, E_POINTER, HWND, RECT};
-use windows::Win32::System::Com::{IStream, STGC_DEFAULT};
+use windows::Win32::System::Com::{IStream, STGC_DEFAULT, STREAM_SEEK_SET};
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
+use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
@@ -595,7 +595,7 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
     let gpu = if gpu_mode == 1 {
         " --disable-gpu --disable-gpu-compositing"
     } else {
-        " --gpu-program-cache-size-kb=4096 --force-gpu-mem-available-mb=128"
+        " --gpu-program-cache-size-kb=4096"
     };
     let proxy = if proxy_port > 0 {
         format!(
@@ -606,7 +606,7 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
     };
     format!(
         "{cache}{proc}{gpu}{proxy} --process-per-site \
-         --js-flags=\"--optimize-for-size --max-old-space-size=512\" \
+         --js-flags=\"--optimize-for-size\" \
          --disable-background-networking --disable-component-update \
          --disable-domain-reliability --disable-sync --disable-breakpad \
          --no-first-run --metrics-recording-only \
@@ -670,9 +670,11 @@ pub struct View {
     web: ICoreWebView2,
     env: Env,
     suspended: Rc<Cell<bool>>,
+    suspending: Rc<Cell<bool>>,
     want_suspend: Rc<Cell<bool>>,
     ad_script: Rc<RefCell<Option<String>>>,
     ad_pending: Rc<Cell<bool>>,
+    want_adblock: Rc<Cell<bool>>,
     ad_filters: Cell<bool>,
     community_filters: Cell<bool>,
     host: Rc<RefCell<String>>,
@@ -680,54 +682,75 @@ pub struct View {
     is_ytdlp: Rc<Cell<bool>>,
 }
 
-/// Tolak cepat URL non-media (gambar, skrip, font, CSS, API/GraphQL, potongan HLS/DASH) sebelum memanggil COM Header IPC.
+#[inline]
+fn uri_contains_ascii_ci(hay: &str, needle_low: &str) -> bool {
+    let (hb, nb) = (hay.as_bytes(), needle_low.as_bytes());
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    for i in 0..=(hb.len() - nb.len()) {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tolak cepat URL non-media (gambar, skrip, font, CSS, API/GraphQL, potongan HLS/DASH) tanpa alokasi heap sebelum COM Header IPC.
 fn fast_skip_media_uri(uri: &str) -> bool {
     if !uri.starts_with("http://") && !uri.starts_with("https://") {
         return true;
     }
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
-    let path_low = path.to_ascii_lowercase();
-    if path_low.contains("/api/") || path_low.contains("/graphql") {
+    if uri_contains_ascii_ci(path, "/api/") || uri_contains_ascii_ci(path, "/graphql") {
         return true;
     }
     let last = path.rsplit('/').next().unwrap_or("");
     if let Some((_, ext)) = last.rsplit_once('.') {
-        let e = ext.to_ascii_lowercase();
-        if matches!(
-            e.as_str(),
-            "js" | "mjs"
-                | "css"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "webp"
-                | "gif"
-                | "svg"
-                | "ico"
-                | "avif"
-                | "bmp"
-                | "woff"
-                | "woff2"
-                | "ttf"
-                | "otf"
-                | "eot"
-                | "json"
-                | "xml"
-                | "html"
-                | "htm"
-                | "txt"
-                | "map"
-                | "wasm"
-                | "m3u8"
-                | "mpd"
-                | "ts"
-                | "m4s"
-                | "cmfv"
-                | "cmfa"
-                | "vtt"
-                | "srt"
-        ) {
-            return true;
+        if ext.len() <= 5 {
+            let mut buf = [0u8; 6];
+            for (d, &b) in buf[..ext.len()].iter_mut().zip(ext.as_bytes()) {
+                *d = b.to_ascii_lowercase();
+            }
+            if let Ok(e) = std::str::from_utf8(&buf[..ext.len()]) {
+                if matches!(
+                    e,
+                    "js" | "mjs"
+                        | "css"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "svg"
+                        | "ico"
+                        | "avif"
+                        | "bmp"
+                        | "woff"
+                        | "woff2"
+                        | "ttf"
+                        | "otf"
+                        | "eot"
+                        | "json"
+                        | "xml"
+                        | "html"
+                        | "htm"
+                        | "txt"
+                        | "map"
+                        | "wasm"
+                        | "m3u8"
+                        | "mpd"
+                        | "ts"
+                        | "m4s"
+                        | "cmfv"
+                        | "cmfa"
+                        | "vtt"
+                        | "srt"
+                ) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -749,9 +772,11 @@ impl View {
             web,
             env: env.clone(),
             suspended: Rc::new(Cell::new(false)),
+            suspending: Rc::new(Cell::new(false)),
             want_suspend: Rc::new(Cell::new(false)),
             ad_script: Rc::new(RefCell::new(None)),
             ad_pending: Rc::new(Cell::new(false)),
+            want_adblock: Rc::new(Cell::new(ADBLOCK.get())),
             ad_filters: Cell::new(false),
             community_filters: Cell::new(false),
             host: Rc::new(RefCell::new(String::new())),
@@ -854,12 +879,21 @@ impl View {
                         return a.SetHandled(true); // pop-up tanpa klik: blokir
                     }
                     let uri = read(|p| a.Uri(p));
+                    // Tolak skema internal/lokal (`velora://`, `file://`, `edge://`, `chrome-extension://`) dari halaman web tak tepercaya.
+                    let low = uri.trim().to_ascii_lowercase();
+                    let allowed_scheme = low.is_empty()
+                        || low == "about:blank"
+                        || low.starts_with("http://")
+                        || low.starts_with("https://");
+                    if !allowed_scheme {
+                        return a.SetHandled(true);
+                    }
                     // Blokir pop-under/tab iklan:
                     // 1) domain iklan/popunder dari daftar inti, kustom, maupun komunitas (t.co & redirector sah sudah dilindungi SHIELD_SAFE),
                     // 2) tab kosong `about:blank` tanpa ukuran jendela khusus (trik pop-under untuk sembunyikan referrer).
                     let sized = a.WindowFeatures().is_ok_and(|f| flag(|p| f.HasSize(p)));
                     if ADBLOCK.get() && !is_host_allowed(&host_nw.borrow()) {
-                        let empty_pop = !sized && (uri.is_empty() || uri.eq_ignore_ascii_case("about:blank"));
+                        let empty_pop = !sized && (low.is_empty() || low == "about:blank");
                         if empty_pop || is_ad_target(&uri) {
                             BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                             return a.SetHandled(true); // pop-under/tab iklan nyasar diblokir sebelum terbuka
@@ -883,6 +917,8 @@ impl View {
                         a.ProcessFailedKind(&mut k)?;
                         if k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                             post(Ev::EngineDied);
+                        } else if k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                            post(Ev::TabCrashed(id));
                         }
                     }
                     Ok(())
@@ -1093,18 +1129,21 @@ impl View {
                         let _ = f.MatchCount(&mut cnt);
                         post(Ev::FindCount(id, idx, cnt));
                     };
-                    let f1 = find.clone();
+                    // Gunakan parameter `sender` (bukan clone `find`) agar tidak terbentuk COM reference cycle per tab.
                     let _ = find.add_MatchCountChanged(
-                        &FindMatchCountChangedEventHandler::create(Box::new(move |_, _| {
-                            report(&f1);
+                        &FindMatchCountChangedEventHandler::create(Box::new(move |sender, _| {
+                            if let Some(f) = sender {
+                                report(&f);
+                            }
                             Ok(())
                         })),
                         t,
                     );
-                    let f2 = find.clone();
                     let _ = find.add_ActiveMatchIndexChanged(
-                        &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |_, _| {
-                            report(&f2);
+                        &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |sender, _| {
+                            if let Some(f) = sender {
+                                report(&f);
+                            }
                             Ok(())
                         })),
                         t,
@@ -1131,6 +1170,15 @@ impl View {
                             }
                             let Ok(hdrs) = resp.Headers() else { return Ok(()) };
                             let ct = read(|p| hdrs.GetHeader(windows::core::w!("Content-Type"), p));
+                            // Cek Content-Type dulu agar respons HTML/JSON/text tidak memicu 2 COM IPC tambahan.
+                            let ct_trim = ct.trim();
+                            if !ct_trim.is_empty()
+                                && !uri_contains_ascii_ci(ct_trim, "video/")
+                                && !uri_contains_ascii_ci(ct_trim, "audio/")
+                                && !uri_contains_ascii_ci(ct_trim, "octet-stream")
+                            {
+                                return Ok(());
+                            }
                             let cr = read(|p| hdrs.GetHeader(windows::core::w!("Content-Range"), p));
                             let cl = read(|p| hdrs.GetHeader(windows::core::w!("Content-Length"), p));
                             if let Some(item) = crate::idm::classify_media(&uri, &ct, &cr, &cl) {
@@ -1142,9 +1190,9 @@ impl View {
                     );
                 }
                 if let (Ok(w11), Ok(env9)) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
-                    let web_cm = web.clone();
+                    // Gunakan parameter `sender` (bukan clone `web`) agar tidak terbentuk COM reference cycle per tab.
                     let _ = w11.add_ContextMenuRequested(
-                        &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                        &ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
                             let Some(args) = args else { return Ok(()) };
                             let Ok(target) = args.ContextMenuTarget() else { return Ok(()) };
                             let Ok(items) = args.MenuItems() else { return Ok(()) };
@@ -1165,10 +1213,14 @@ impl View {
                                         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
                                     ) {
                                         let u = src.clone();
-                                        let w_ref = web_cm.clone();
+                                        let w_ref = sender.clone();
                                         let mut tok = 0i64;
                                         let _ = mi.add_CustomItemSelected(
                                             &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                                let Some(w_ref) = w_ref.as_ref() else {
+                                                    post(Ev::DlAddUrl(u.clone(), String::new(), String::new(), None));
+                                                    return Ok(());
+                                                };
                                                 let referer = read(|p| w_ref.Source(p));
                                                 let u2 = u.clone();
                                                 if let Ok(cm) = w_ref.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
@@ -1246,7 +1298,7 @@ impl View {
                                     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
                                 ) else { continue };
                                 let u = uri.clone();
-                                let w_ref = web_cm.clone();
+                                let w_ref = sender.clone();
                                 let mut tok = 0i64;
                                 let _ = mi.add_CustomItemSelected(
                                     &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
@@ -1255,6 +1307,10 @@ impl View {
                                             1 => post(Ev::OpenBurnUrl(u.clone())),
                                             3 => post(Ev::CopyCleanUrl(u.clone())),
                                             _ => {
+                                                let Some(w_ref) = w_ref.as_ref() else {
+                                                    post(Ev::DlAddUrl(u.clone(), String::new(), String::new(), None));
+                                                    return Ok(());
+                                                };
                                                 let referer = read(|p| w_ref.Source(p));
                                                 let u2 = u.clone();
                                                 if let Ok(cm) = w_ref.cast::<ICoreWebView2_2>().and_then(|w2| w2.CookieManager()) {
@@ -1400,7 +1456,7 @@ impl View {
         }
     }
     /// Aktifkan pencocokan subresource untuk daftar filter komunitas ringan (~1–2 MB) tanpa restart.
-    /// Sengaja tidak mencegat IMAGE/MEDIA agar pemutaran video YouTube & halaman gambar bebas antrean COM IPC.
+    /// Mencakup SCRIPT/XHR/FETCH/PING/OTHER tanpa mencegat IMAGE/MEDIA agar pemutaran video tetap lancar.
     pub fn attach_community_filter(&self) {
         if self.community_filters.replace(true) {
             return;
@@ -1410,28 +1466,52 @@ impl View {
             for ctx in [
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
             ] {
                 let _ = self.web.AddWebResourceRequestedFilter(&star, ctx);
             }
         }
     }
+    fn detach_community_filter(&self) {
+        if !self.community_filters.replace(false) {
+            return;
+        }
+        let star = HSTRING::from("*://*/*");
+        unsafe {
+            for ctx in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+            ] {
+                let _ = self.web.RemoveWebResourceRequestedFilter(&star, ctx);
+            }
+        }
+    }
     /// Pasang atau lepas skrip pembersih iklan untuk dokumen berikutnya dan halaman saat ini.
     pub fn set_adblock(&self, on: bool) {
+        self.want_adblock.set(on);
         unsafe {
             if on {
                 self.ensure_ad_filters();
+                if community_block_len() > 0 {
+                    self.attach_community_filter();
+                }
                 if self.ad_script.borrow().is_some() || self.ad_pending.get() {
                     return;
                 }
                 self.ad_pending.set(true);
                 let slot = self.ad_script.clone();
                 let pending = self.ad_pending.clone();
+                let want = self.want_adblock.clone();
                 let web = self.web.clone();
                 let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id| {
                     pending.set(false);
                     if hr.is_ok() && !id.is_empty() {
-                        if ADBLOCK.get() {
+                        if want.get() && ADBLOCK.get() {
                             *slot.borrow_mut() = Some(id);
                         } else {
                             let _ = web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
@@ -1443,6 +1523,7 @@ impl View {
                     self.ad_pending.set(false);
                 }
             } else {
+                self.detach_community_filter();
                 if let Some(id) = self.ad_script.borrow_mut().take() {
                     let _ = self.web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
                 }
@@ -1576,12 +1657,12 @@ impl View {
         unsafe {
             if on {
                 self.want_suspend.set(false);
-                if self.suspended.get() {
-                    if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                        let _ = w.Resume();
-                    }
-                    self.suspended.set(false);
+                // Panggil Resume() tanpa syarat saat tab ditampilkan: bila tab lain pada proses renderer
+                // yang sama sempat memanggil TrySuspend(), tab ini ikut bangun dan tidak macet putih kosong.
+                if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
+                    let _ = w.Resume();
                 }
+                self.suspended.set(false);
                 self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
             }
             let _ = self.ctl.SetIsVisible(on);
@@ -1615,27 +1696,53 @@ impl View {
     }
     /// Minta Chromium membuang cache internal + GC V8 terlebih dulu, lalu bekukan skrip/timer (`TrySuspend`).
     pub fn suspend(&mut self) {
+        if self.suspended.get() || self.suspending.get() {
+            return;
+        }
         self.want_suspend.set(true);
+        self.suspending.set(true);
         unsafe {
             self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
             let web_cb = self.web.clone();
             let slot = self.suspended.clone();
+            let inflight = self.suspending.clone();
             let want = self.want_suspend.clone();
-            let do_suspend = move |web: &ICoreWebView2, slot: Rc<Cell<bool>>| {
+            let do_suspend = move |web: &ICoreWebView2, slot: Rc<Cell<bool>>, inflight: Rc<Cell<bool>>, want: Rc<Cell<bool>>| {
+                if !want.get() {
+                    inflight.set(false);
+                    return;
+                }
                 if let Ok(w) = web.cast::<ICoreWebView2_3>() {
+                    let w_resume = w.clone();
+                    let inflight_cb = inflight.clone();
                     let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
-                        slot.set(hr.is_ok() && ok);
+                        inflight_cb.set(false);
+                        if hr.is_ok() && ok {
+                            if want.get() {
+                                slot.set(true);
+                            } else {
+                                // Tab keburu diaktifkan lagi saat TrySuspend sedang berjalan -> langsung bangun!
+                                let _ = w_resume.Resume();
+                                slot.set(false);
+                            }
+                        } else {
+                            slot.set(false);
+                        }
                         Ok(())
                     }));
-                    let _ = w.TrySuspend(&h);
+                    if w.TrySuspend(&h).is_err() {
+                        inflight.set(false);
+                    }
+                } else {
+                    inflight.set(false);
                 }
             };
             let web_done = web_cb.clone();
             let slot_done = slot.clone();
+            let inflight_done = inflight.clone();
+            let want_done = want.clone();
             let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
-                if want.get() {
-                    do_suspend(&web_done, slot_done.clone());
-                }
+                do_suspend(&web_done, slot_done.clone(), inflight_done.clone(), want_done.clone());
                 Ok(())
             }));
             if self
@@ -1647,7 +1754,7 @@ impl View {
                 )
                 .is_err()
             {
-                do_suspend(&web_cb, slot);
+                do_suspend(&web_cb, slot, inflight, want);
             }
         }
     }
@@ -2003,32 +2110,27 @@ impl View {
         }
     }
 
-    /// Tangkap tampilan halaman aktif lalu salin langsung sebagai gambar (`CF_BITMAP`) ke papan klip Windows.
+    /// Tangkap tampilan halaman aktif langsung di RAM (`SHCreateMemStream`, tanpa menulis ke `%TEMP%`)
+    /// lalu salin sebagai gambar (`CF_BITMAP`) ke papan klip Windows.
     pub fn capture_clipboard(&self) {
-        const MODE: u32 = 0x0000_1000 | 0x0000_0001 | 0x0000_0040;
-        static NEXT_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = NEXT_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!("madify-clip-{}-{}.png", std::process::id(), seq));
         unsafe {
-            let Ok(stream) = SHCreateStreamOnFileEx(&HSTRING::from(tmp.as_os_str()), MODE, 0, true, None) else {
+            let Some(stream) = SHCreateMemStream(None) else {
                 post(Ev::ShotCopied(false));
                 return;
             };
             let s_done = stream.clone();
-            let t_done = tmp.clone();
             let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
-                let _ = s_done.Commit(STGC_DEFAULT);
-                drop(s_done);
-                let ok = hr.is_ok()
-                    && Image::from_file(&t_done)
+                let mut ok = false;
+                if hr.is_ok() && s_done.Seek(0, STREAM_SEEK_SET, None).is_ok() {
+                    ok = Image::from_stream(&s_done)
                         .and_then(|img| img.to_hbitmap())
                         .is_some_and(|hb| crate::shell::copy_bitmap(crate::app::MAIN.get(), hb));
-                let _ = std::fs::remove_file(&t_done);
+                }
+                drop(s_done);
                 post(Ev::ShotCopied(ok));
                 Ok(())
             }));
             if self.web.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler).is_err() {
-                let _ = std::fs::remove_file(&tmp);
                 post(Ev::ShotCopied(false));
             }
         }
@@ -2283,9 +2385,10 @@ var _visLink=function(el){
 };
 var _recTap=function(ev){
  try{
-  if(!ev.isTrusted)return;
+  if(!ev.isTrusted||!window.__mad_ad_on)return;
+  var now=Date.now();
   var rawA=ev.target&&ev.target.closest?ev.target.closest("a[href]"):null;
-  if(rawA&&window.__mad_ad_on){
+  if(rawA){
    var rs=getComputedStyle(rawA),rr=rawA.getBoundingClientRect();
    var vw=window.innerWidth||1,vh=window.innerHeight||1;
    var posAbs=rs.position==="fixed"||rs.position==="absolute";
@@ -2294,19 +2397,21 @@ var _recTap=function(ev){
     ev.preventDefault();ev.stopImmediatePropagation();
     rawA.style.setProperty("pointer-events","none","important");
     rawA.remove();
-    _tap={ts:Date.now(),link:false,href:""};
+    _tap={ts:now,link:false,href:""};
     return;
    }
   }
+  if(ev.type!=="pointerdown"&&(now-_tap.ts)<60)return;
   var a=_visLink(ev.target);
-  _tap={ts:Date.now(),link:!!a,href:a?(a.href||""):""};
+  _tap={ts:now,link:!!a,href:a?(a.href||""):""};
  }catch(e){}
 };
+var _restores=[];
 if(!major&&!yt&&!sp){
  try{
   window.addEventListener("pointerdown",_recTap,true);
-  window.addEventListener("mousedown",_recTap,true);
   window.addEventListener("click",_recTap,true);
+  _restores.push(function(){window.removeEventListener("pointerdown",_recTap,true);window.removeEventListener("click",_recTap,true);});
  }catch(e){}
 }
 var _shouldBlockPop=function(u){
@@ -2334,6 +2439,7 @@ try{
   }catch(e){}
   return WO.apply(this,arguments);
  };
+ _restores.push(function(){window.open=WO;});
 }catch(e){}
 if(!major&&!yt&&!sp){
  try{
@@ -2348,6 +2454,7 @@ if(!major&&!yt&&!sp){
    }catch(e){}
    return AC.apply(this,arguments);
   };
+  _restores.push(function(){HTMLAnchorElement.prototype.click=AC;});
  }catch(e){}
  try{
   var FS=HTMLFormElement.prototype.submit;
@@ -2361,6 +2468,7 @@ if(!major&&!yt&&!sp){
    }catch(e){}
    return FS.apply(this,arguments);
   };
+  _restores.push(function(){HTMLFormElement.prototype.submit=FS;});
  }catch(e){}
 }
 // Lacak Shadow DOM yang disisipkan skrip iklan (termasuk custom tag ber-hyphen seperti wpadmngr)
@@ -2371,9 +2479,10 @@ if(!major&&!yt&&!sp){
   var AS=Element.prototype.attachShadow;
   Element.prototype.attachShadow=function(init){
    var sr=AS.apply(this,arguments);
-   try{_shHosts.add(this);}catch(e){}
+   try{if(window.__mad_ad_on)_shHosts.add(this);}catch(e){}
    return sr;
   };
+  _restores.push(function(){Element.prototype.attachShadow=AS;_shHosts.clear();});
  }catch(e){}
  try{
   var _badScript=function(n){
@@ -2388,19 +2497,20 @@ if(!major&&!yt&&!sp){
   var _AC=Node.prototype.appendChild,_IB=Node.prototype.insertBefore;
   Node.prototype.appendChild=function(n){if(window.__mad_ad_on&&_badScript(n))return n;return _AC.apply(this,arguments);};
   Node.prototype.insertBefore=function(n,r){if(window.__mad_ad_on&&_badScript(n))return n;return _IB.apply(this,arguments);};
+  _restores.push(function(){Node.prototype.appendChild=_AC;Node.prototype.insertBefore=_IB;});
  }catch(e){}
 }
 if(yt){
  var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;delete o.adBreakParams;delete o.adSafetyReason;if(o.playerResponse)scrub(o.playerResponse);return o;};
  var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.adBreakParams||r.playerResponse);};
- try{var _y;Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _y;},set:function(v){try{scrub(v);}catch(e){}_y=v;}});}catch(e){}
- try{var _d;Object.defineProperty(window,"ytInitialData",{configurable:true,get:function(){return _d;},set:function(v){try{scrub(v);}catch(e){}_d=v;}});}catch(e){}
- try{var JP=JSON.parse;JSON.parse=function(){var r=JP.apply(this,arguments);try{if(has(r))scrub(r);}catch(e){}return r;};}catch(e){}
- try{var RJ=Response.prototype.json;Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(has(r))scrub(r);}catch(e){}return r;});};}catch(e){}
- try{var YAD=/\/(youtubei\/v1\/player\/ad_break|pagead\/|api\/stats\/ads|ptracking|get_midroll_info)/i,YF=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(YAD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return YF.apply(this,arguments);};}catch(e){}
+ try{var _y;Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _y;},set:function(v){try{if(window.__mad_ad_on)scrub(v);}catch(e){}_y=v;}});}catch(e){}
+ try{var _d;Object.defineProperty(window,"ytInitialData",{configurable:true,get:function(){return _d;},set:function(v){try{if(window.__mad_ad_on)scrub(v);}catch(e){}_d=v;}});}catch(e){}
+ try{var JP=JSON.parse;JSON.parse=function(){var r=JP.apply(this,arguments);try{if(window.__mad_ad_on&&has(r))scrub(r);}catch(e){}return r;};_restores.push(function(){JSON.parse=JP;});}catch(e){}
+ try{var RJ=Response.prototype.json;Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(window.__mad_ad_on&&has(r))scrub(r);}catch(e){}return r;});};_restores.push(function(){Response.prototype.json=RJ;});}catch(e){}
+ try{var YAD=/\/(youtubei\/v1\/player\/ad_break|pagead\/|api\/stats\/ads|ptracking|get_midroll_info)/i,YF=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(window.__mad_ad_on&&YAD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return YF.apply(this,arguments);};_restores.push(function(){window.fetch=YF;});}catch(e){}
 }
 if(sp){
- try{var AD=/\/(ads|ad-logic|gabo-receiver-service|slots)\b/i,F=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(AD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return F.apply(this,arguments);};}catch(e){}
+ try{var AD=/\/(ads|ad-logic|gabo-receiver-service|slots)\b/i,F=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(window.__mad_ad_on&&AD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return F.apply(this,arguments);};_restores.push(function(){window.fetch=F;});}catch(e){}
 }
 var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"],[id*="ScriptRoot"],.mgbox,[id^="taboola-"],.trc_related_container,.OUTBRAIN,.ob-widget,[class*="rc-wc"],.ads-floating,.floating-ads,.sticky-ads,.parallax-ad,.billboard-ad,.banner-ads,.iklan,#iklan,[id*="ads-sticky"],[class*="ads-sticky"],.fc-ab-root,.fc-dialog-overlay,#adblock-notice,.adblock-modal,.adb-overlay{display:none!important}';
 if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block,ytd-enforcement-message-view-model,yt-mealbar-promo-renderer,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model){display:none!important}';
@@ -2529,7 +2639,7 @@ if(yt){
  }catch(e){}};
  if(document.documentElement){obs();}else{_dm=function(){obs();};document.addEventListener("DOMContentLoaded",_dm);}
 }
-window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(typeof _bObs!=="undefined"&&_bObs){_bObs.disconnect();_bObs=null;}if(typeof _timers!=="undefined"){_timers.forEach(clearTimeout);_timers=[];}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}window.__mad_ad_on=0;}catch(e){}};
+window.__mad_ad_stop=function(){try{if(_iv){clearInterval(_iv);_iv=0;}if(_ob){_ob.disconnect();_ob=null;}if(typeof _bObs!=="undefined"&&_bObs){_bObs.disconnect();_bObs=null;}if(typeof _timers!=="undefined"){_timers.forEach(clearTimeout);_timers=[];}if(_dm){document.removeEventListener("DOMContentLoaded",_dm);_dm=null;}if(_mnt){document.removeEventListener("DOMContentLoaded",_mnt);_mnt=null;}for(var i=_restores.length-1;i>=0;i--){try{_restores[i]();}catch(e){}}_restores=[];window.__mad_ad_on=0;}catch(e){}};
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
@@ -2737,13 +2847,13 @@ mod tests {
         assert!(!normal.contains("--disable-gpu-shader-disk-cache"));
         assert!(normal.contains("--renderer-process-limit=3"));
         assert!(normal.contains("--gpu-program-cache-size-kb=4096"));
-        assert!(normal.contains("--force-gpu-mem-available-mb=128"));
+        assert!(!normal.contains("--force-gpu-mem-available-mb="));
         assert!(!normal.contains("--disable-gpu "));
         assert!(normal.contains("--proxy-server=http://127.0.0.1:18080"));
         assert!(normal.contains("--proxy-bypass-list=localhost;127.0.0.1;[::1]"));
         assert!(normal.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(normal.contains("--process-per-site"));
-        assert!(normal.contains("--js-flags=\"--optimize-for-size --max-old-space-size=512\""));
+        assert!(normal.contains("--js-flags=\"--optimize-for-size\""));
         assert!(normal.contains("--disable-features="));
 
         let ram = chromium_args(true, 0, 1, 0);
@@ -2755,7 +2865,7 @@ mod tests {
         assert!(!ram.contains("--proxy-server="));
         assert!(!ram.contains("104857600"));
         assert!(ram.contains("--process-per-site"));
-        assert!(ram.contains("--js-flags=\"--optimize-for-size --max-old-space-size=512\""));
+        assert!(ram.contains("--js-flags=\"--optimize-for-size\""));
         assert!(ram.contains("--disable-features="));
 
         assert!(super::is_gpu_heavy_host("www.youtube.com"));

@@ -133,8 +133,12 @@ impl App {
                             let added = crx::extra_access(&old, &new);
                             pending = Some((new, added));
                         }
-                        (_, Some(_)) => {
+                        (Some(_), Some(_)) => {
                             let _ = crx::swap(&self.dir, &s.id);
+                        }
+                        (None, Some(new)) => {
+                            let added = new.access.clone();
+                            pending = Some((new, added));
                         }
                         (_, None) => crx::discard(&self.dir, &s.id),
                     }
@@ -608,12 +612,16 @@ impl App {
                         self.scroll = 0;
                     }
                     SHOW_DIR => {
-                        let p = e.origin.clone().unwrap_or_else(|| e.folder(&self.dir));
-                        let root = std::env::var_os("SystemRoot")
-                            .filter(|s| !s.is_empty())
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-                        let _ = std::process::Command::new(root.join("explorer.exe")).arg(p).spawn();
+                        let candidate = e.origin.clone().filter(|p| p.is_dir()).unwrap_or_else(|| e.folder(&self.dir));
+                        if let Ok(p) = std::fs::canonicalize(&candidate) {
+                            if p.is_dir() {
+                                let root = std::env::var_os("SystemRoot")
+                                    .filter(|s| !s.is_empty())
+                                    .map(std::path::PathBuf::from)
+                                    .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                                let _ = std::process::Command::new(root.join("explorer.exe")).arg(p).spawn();
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -682,12 +690,14 @@ impl App {
     fn size_ext(&mut self, w: i32, h: i32) {
         let (w, h) = (self.s(w.clamp(240, 800)), self.s(h.clamp(80, 600)));
         let Some(p) = &self.ext_pop else { return };
-        let left = unsafe {
+        let (left, top) = unsafe {
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-            (p.right - w).max(mi.rcWork.left)
+            let max_left = (mi.rcWork.right - w).max(mi.rcWork.left);
+            let max_top = (mi.rcWork.bottom - h).max(mi.rcWork.top);
+            ((p.right - w).clamp(mi.rcWork.left, max_left), p.top.clamp(mi.rcWork.top, max_top))
         };
-        let _ = unsafe { SetWindowPos(p.hwnd, None, left, p.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        let _ = unsafe { SetWindowPos(p.hwnd, None, left, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
         if let Some(v) = &p.view {
             v.bounds(rect(0, 0, w, h));
         }

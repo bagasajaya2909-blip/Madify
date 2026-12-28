@@ -135,8 +135,10 @@ pub fn parse_custom_proxy(raw: &str) -> Result<Route, &'static str> {
     let low = s.to_ascii_lowercase();
     let (is_socks, rest) = if let Some(r) = low.strip_prefix("socks5://").or_else(|| low.strip_prefix("socks5h://")) {
         (true, &s[s.len() - r.len()..])
-    } else if let Some(r) = low.strip_prefix("http://").or_else(|| low.strip_prefix("https://")) {
+    } else if let Some(r) = low.strip_prefix("http://") {
         (false, &s[s.len() - r.len()..])
+    } else if low.starts_with("https://") {
+        return Err("Proxy HTTPS-TLS belum didukung; gunakan http:// atau socks5://");
     } else if s.contains("://") {
         return Err("Skema proxy harus http:// atau socks5://");
     } else {
@@ -370,8 +372,14 @@ fn hash_eq(got: &str, expected: &str) -> bool {
     got.len() == expected.len() && got.eq_ignore_ascii_case(expected)
 }
 
+static ENGINE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
 fn ensure_opera_installed(vpn_dir: &Path) -> Result<PathBuf, String> {
     let exe = vpn_dir.join("opera-proxy.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let _guard = lock_or_recover(&ENGINE_INSTALL_LOCK);
     if exe.is_file() {
         return Ok(exe);
     }
@@ -380,7 +388,7 @@ fn ensure_opera_installed(vpn_dir: &Path) -> Result<PathBuf, String> {
     if !hash_eq(&sha256_hex(&bin), OPERA_SHA256) {
         return Err("Verifikasi SHA-256 mesin VPN cepat gagal".into());
     }
-    let tmp = vpn_dir.join("opera-proxy.exe.tmp");
+    let tmp = vpn_dir.join(format!("opera-proxy.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &bin).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &exe).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -393,13 +401,17 @@ fn ensure_usque_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf), String> 
     let usque_dir = vpn_dir.join("usque");
     let exe = usque_dir.join("usque.exe");
     let cfg = usque_dir.join("config.json");
+    if exe.is_file() && cfg.is_file() {
+        return Ok((exe, cfg));
+    }
+    let _guard = lock_or_recover(&ENGINE_INSTALL_LOCK);
     if !exe.is_file() {
         std::fs::create_dir_all(&usque_dir).map_err(|e| e.to_string())?;
         let archive = crate::google::http_max("GET", USQUE_URL, "", &[], 32_000_000)?;
         if !hash_eq(&sha256_hex(&archive), USQUE_SHA256) {
             return Err("Verifikasi SHA-256 mesin WARP gagal".into());
         }
-        let zip = usque_dir.join("usque.zip");
+        let zip = usque_dir.join(format!("usque.{}.zip", std::process::id()));
         std::fs::write(&zip, &archive).map_err(|e| e.to_string())?;
         let tar = system32_exe("tar.exe");
         let list_out = Command::new(&tar)
@@ -445,6 +457,10 @@ fn ensure_tor_installed(vpn_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), S
     let tor_exe = vpn_dir.join("tor").join("tor.exe");
     let geoip = vpn_dir.join("data").join("geoip");
     let geoip6 = vpn_dir.join("data").join("geoip6");
+    if tor_exe.is_file() && geoip.is_file() {
+        return Ok((tor_exe, geoip, geoip6));
+    }
+    let _guard = lock_or_recover(&ENGINE_INSTALL_LOCK);
     if tor_exe.is_file() && geoip.is_file() {
         return Ok((tor_exe, geoip, geoip6));
     }
@@ -510,9 +526,20 @@ fn free_loopback_port() -> std::io::Result<u16> {
 // ---- Router Proxy Lokal Rust (HTTP / CONNECT / SOCKS5) ----
 
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let mut addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    // Utamakan IPv4 terlebih dulu agar jaringan ISP dengan IPv6 bermasalah tidak menunda setiap koneksi 4 detik.
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
     let mut last_err = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
+    for addr in addrs {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect deadline"));
+        };
+        if rem.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect deadline"));
+        }
+        let step = rem.min(Duration::from_secs(4));
+        match TcpStream::connect_timeout(&addr, step) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 return Ok(s);
@@ -526,11 +553,11 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<
 /// Stack kecil (128 KB vs bawaan Windows 1 MB) untuk pool handshake & thread tunggal reactor.
 const PROXY_STACK: usize = 128 * 1024;
 const REACTOR_BUF_CAP: usize = 64 * 1024;
-/// Pool tetap untuk handshake proxy agar lonjakan 50+ koneksi serentak tidak menelurkan puluhan OS thread baru.
-const HANDSHAKE_WORKERS: usize = 12;
-const HANDSHAKE_QUEUE: usize = 64;
-/// Batas atas tunnel aktif simultan pada reactor (mencegah kebocoran handle/DoS lokal).
-const MAX_ACTIVE_TUNNELS: usize = 512;
+/// Pool tetap untuk handshake proxy agar lonjakan koneksi situs modern (Google/Cloud/YouTube) tidak antre panjang.
+const HANDSHAKE_WORKERS: usize = 24;
+const HANDSHAKE_QUEUE: usize = 128;
+/// Batas atas tunnel aktif simultan pada reactor (cukup besar untuk puluhan tab HTTP/2 + WebSocket).
+const MAX_ACTIVE_TUNNELS: usize = 1024;
 
 fn spawn_proxy_thread(f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().stack_size(PROXY_STACK).spawn(f);
@@ -626,6 +653,7 @@ struct Tunnel {
     a_shut: bool,
     b_shut: bool,
     dead: bool,
+    last_activity: Instant,
 }
 
 impl Tunnel {
@@ -650,11 +678,14 @@ impl Tunnel {
             a_shut: false,
             b_shut: false,
             dead: false,
+            last_activity: Instant::now(),
         }
     }
 
-    fn done(&self) -> bool {
-        self.dead || (self.a_eof && self.b_shut && self.b_eof && self.a_shut)
+    fn done(&self, now: Instant) -> bool {
+        self.dead
+            || (self.a_eof && self.b_shut && self.b_eof && self.a_shut)
+            || ((self.a_eof || self.b_eof) && now.duration_since(self.last_activity) > Duration::from_secs(30))
     }
 }
 
@@ -680,6 +711,12 @@ fn flush_buf(dst: &mut TcpStream, buf: &mut Vec<u8>, off: &mut usize, src_eof: b
         if buf.capacity() > REACTOR_BUF_CAP {
             buf.shrink_to(0);
         }
+    } else if *off > 0 && (*off >= buf.len() / 2 || buf.len() >= REACTOR_BUF_CAP) {
+        // Padatkan prefix yang sudah terkirim agar Vec tidak tumbuh tanpa batas saat backpressure.
+        let rem = buf.len() - *off;
+        buf.copy_within(*off.., 0);
+        buf.truncate(rem);
+        *off = 0;
     }
     if src_eof && buf.is_empty() && !*dst_shut {
         let _ = dst.shutdown(Shutdown::Write);
@@ -696,7 +733,8 @@ fn read_into(
     tmp: &mut [u8],
 ) {
     while !*src_eof && (buf.len() - *off) < REACTOR_BUF_CAP {
-        match src.read(tmp) {
+        let avail = (REACTOR_BUF_CAP - (buf.len() - *off)).min(tmp.len());
+        match src.read(&mut tmp[..avail]) {
             Ok(0) => {
                 *src_eof = true;
                 break;
@@ -720,18 +758,19 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
     let mut wake_drain = [0u8; 64];
 
     loop {
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                ReactorCmd::Add(a, b) => {
+        loop {
+            match rx.try_recv() {
+                Ok(ReactorCmd::Add(a, b)) => {
                     if tunnels.len() < MAX_ACTIVE_TUNNELS {
                         tunnels.push(Tunnel::new(a, b));
                     }
                 }
-                ReactorCmd::CloseAll => tunnels.clear(),
-                ReactorCmd::Shutdown => {
+                Ok(ReactorCmd::CloseAll) => tunnels.clear(),
+                Ok(ReactorCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                     tunnels.clear();
                     return;
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if tunnels.is_empty() && wake_rx.is_none() {
@@ -754,7 +793,11 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
         } else {
             false
         };
+        let mut has_half_closed = false;
         for (idx, t) in tunnels.iter().enumerate() {
+            if t.a_eof || t.b_eof {
+                has_half_closed = true;
+            }
             let mut ev_a = 0i16;
             if !t.a_eof && (t.a_to_b.len() - t.a_to_b_off) < REACTOR_BUF_CAP {
                 ev_a |= POLLRDNORM;
@@ -778,21 +821,50 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
                 owners.push((idx, true));
             }
         }
-        let timeout = if has_wake { -1 } else { 15 };
+        let timeout = if !has_wake {
+            15
+        } else if has_half_closed {
+            1000
+        } else {
+            -1
+        };
         let rc = unsafe { WSAPoll(pollfds.as_mut_ptr(), pollfds.len() as u32, timeout) };
         if rc < 0 {
+            // Bila satu handle socket rusak memicu WSAENOTSOCK, bersihkan tunnel mati agar seluruh koneksi lain tidak macet.
+            tunnels.retain(|t| t.a.peer_addr().is_ok() && t.b.peer_addr().is_ok());
+            if let Some(ref w) = wake_rx {
+                if w.peer_addr().is_err() {
+                    wake_rx = None;
+                }
+            }
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
+        let now = Instant::now();
         let start_idx = if has_wake {
-            if pollfds[0].revents & POLLRDNORM != 0 {
+            let wrev = pollfds[0].revents;
+            let mut drop_wake = (wrev & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            if !drop_wake && (wrev & POLLRDNORM) != 0 {
                 if let Some(ref mut w) = wake_rx {
-                    while let Ok(n) = w.read(&mut wake_drain) {
-                        if n == 0 {
-                            break;
+                    loop {
+                        match w.read(&mut wake_drain) {
+                            Ok(0) => {
+                                drop_wake = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                drop_wake = true;
+                                break;
+                            }
                         }
                     }
                 }
+            }
+            if drop_wake {
+                wake_rx = None;
             }
             1
         } else {
@@ -807,13 +879,29 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
             if t.dead {
                 continue;
             }
-            if rev & POLLNVAL != 0 {
+            if (rev & (POLLNVAL | POLLERR)) != 0 {
                 t.dead = true;
                 continue;
             }
+            t.last_activity = now;
             if !is_b {
-                if rev & (POLLRDNORM | POLLHUP | POLLERR) != 0 {
-                    read_into(&mut t.a, &mut t.a_to_b, &mut t.a_to_b_off, &mut t.a_eof, &mut t.dead, &mut tmp);
+                if (rev & POLLHUP) != 0 && (t.a_eof || (slot.events & POLLWRNORM) != 0) {
+                    t.dead = true;
+                    continue;
+                }
+                if rev & (POLLRDNORM | POLLHUP) != 0 {
+                    if (t.a_to_b.len() - t.a_to_b_off) >= REACTOR_BUF_CAP {
+                        flush_buf(&mut t.b, &mut t.a_to_b, &mut t.a_to_b_off, t.a_eof, &mut t.b_shut, &mut t.dead);
+                    }
+                    if !t.dead {
+                        let before_len = t.a_to_b.len();
+                        let before_eof = t.a_eof;
+                        read_into(&mut t.a, &mut t.a_to_b, &mut t.a_to_b_off, &mut t.a_eof, &mut t.dead, &mut tmp);
+                        if !t.dead && (rev & POLLHUP) != 0 && t.a_to_b.len() == before_len && t.a_eof == before_eof {
+                            // Peer HUP tetapi buffer masih penuh / tidak bisa maju -> tutup agar WSAPoll tidak busy-spin.
+                            t.dead = true;
+                        }
+                    }
                     if !t.dead {
                         flush_buf(&mut t.b, &mut t.a_to_b, &mut t.a_to_b_off, t.a_eof, &mut t.b_shut, &mut t.dead);
                     }
@@ -822,8 +910,22 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
                     flush_buf(&mut t.a, &mut t.b_to_a, &mut t.b_to_a_off, t.b_eof, &mut t.a_shut, &mut t.dead);
                 }
             } else {
-                if rev & (POLLRDNORM | POLLHUP | POLLERR) != 0 {
-                    read_into(&mut t.b, &mut t.b_to_a, &mut t.b_to_a_off, &mut t.b_eof, &mut t.dead, &mut tmp);
+                if (rev & POLLHUP) != 0 && (t.b_eof || (slot.events & POLLWRNORM) != 0) {
+                    t.dead = true;
+                    continue;
+                }
+                if rev & (POLLRDNORM | POLLHUP) != 0 {
+                    if (t.b_to_a.len() - t.b_to_a_off) >= REACTOR_BUF_CAP {
+                        flush_buf(&mut t.a, &mut t.b_to_a, &mut t.b_to_a_off, t.b_eof, &mut t.a_shut, &mut t.dead);
+                    }
+                    if !t.dead {
+                        let before_len = t.b_to_a.len();
+                        let before_eof = t.b_eof;
+                        read_into(&mut t.b, &mut t.b_to_a, &mut t.b_to_a_off, &mut t.b_eof, &mut t.dead, &mut tmp);
+                        if !t.dead && (rev & POLLHUP) != 0 && t.b_to_a.len() == before_len && t.b_eof == before_eof {
+                            t.dead = true;
+                        }
+                    }
                     if !t.dead {
                         flush_buf(&mut t.a, &mut t.b_to_a, &mut t.b_to_a_off, t.b_eof, &mut t.a_shut, &mut t.dead);
                     }
@@ -835,7 +937,7 @@ fn run_reactor(rx: mpsc::Receiver<ReactorCmd>, mut wake_rx: Option<TcpStream>) {
         }
         let mut i = 0;
         while i < tunnels.len() {
-            if tunnels[i].done() {
+            if tunnels[i].done(now) {
                 tunnels.swap_remove(i);
             } else {
                 i += 1;
@@ -967,6 +1069,38 @@ fn inject_proxy_auth(head: &[u8], auth_b64: &str) -> Vec<u8> {
     }
 }
 
+fn prepare_http_proxy_head(head_bytes: &[u8], auth_b64: Option<&str>) -> Vec<u8> {
+    let Ok(head) = std::str::from_utf8(head_bytes) else {
+        return match auth_b64 {
+            Some(a) => inject_proxy_auth(head_bytes, a),
+            None => head_bytes.to_vec(),
+        };
+    };
+    let mut lines = head.split("\r\n");
+    let Some(first) = lines.next() else { return head_bytes.to_vec() };
+    let mut out = Vec::with_capacity(head_bytes.len() + 96);
+    out.extend_from_slice(first.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.starts_with("connection:") || low.starts_with("proxy-connection:") || low.starts_with("proxy-authorization:") {
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(a) = auth_b64 {
+        out.extend_from_slice(b"Proxy-Authorization: Basic ");
+        out.extend_from_slice(a.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\nProxy-Connection: close\r\n\r\n");
+    out
+}
+
 fn rewrite_origin_form(head_bytes: &[u8], rest_body: &[u8]) -> Option<(String, u16, Vec<u8>)> {
     let head = std::str::from_utf8(head_bytes).ok()?;
     let mut lines = head.split("\r\n");
@@ -991,21 +1125,28 @@ fn rewrite_origin_form(head_bytes: &[u8], rest_body: &[u8]) -> Option<(String, u
         let (h, p) = parse_host_port(h_hdr, 80)?;
         (h, p, target.to_string())
     };
-    let mut rebuilt = Vec::with_capacity(head_bytes.len() + rest_body.len());
+    let mut rebuilt = Vec::with_capacity(head_bytes.len() + rest_body.len() + 32);
     let _ = write!(rebuilt, "{method} {origin_path} {ver}\r\n");
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+        let low = line.to_ascii_lowercase();
+        if low.starts_with("proxy-connection:") || low.starts_with("connection:") || low.starts_with("proxy-authorization:") {
             continue;
         }
         rebuilt.extend_from_slice(line.as_bytes());
         rebuilt.extend_from_slice(b"\r\n");
     }
-    rebuilt.extend_from_slice(b"\r\n");
+    rebuilt.extend_from_slice(b"Connection: close\r\n\r\n");
     rebuilt.extend_from_slice(rest_body);
     Some((host, port, rebuilt))
+}
+
+fn is_self_proxy(host: &str, port: u16, local_port: u16) -> bool {
+    local_port != 0
+        && port == local_port
+        && (host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost"))
 }
 
 fn extract_http_host(head_bytes: &[u8]) -> Option<String> {
@@ -1024,11 +1165,13 @@ fn extract_http_host(head_bytes: &[u8]) -> Option<String> {
 
 fn handle_client(
     mut client: TcpStream,
+    local_port: u16,
     route_lock: &RwLock<Route>,
     bypass_lock: &RwLock<Vec<String>>,
     reactor: &ReactorHandle,
 ) {
     let _ = client.set_nodelay(true);
+    let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
     let Some((head_end, buf)) = read_http_head(&mut client) else { return };
     let first_line = std::str::from_utf8(&buf[..head_end]).ok().and_then(|s| s.lines().next()).unwrap_or("");
     let mut parts = first_line.split_whitespace();
@@ -1051,12 +1194,17 @@ fn handle_client(
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
             return;
         };
+        if is_self_proxy(&host, port, local_port) {
+            let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            return;
+        }
         match route {
             Route::Blocked => {
                 let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
             Route::Direct => match connect_timeout(&host, port, Duration::from_secs(15)) {
                 Ok(mut up) => {
+                    let _ = up.set_write_timeout(Some(Duration::from_secs(10)));
                     if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
                         return;
                     }
@@ -1071,6 +1219,7 @@ fn handle_client(
             },
             Route::HttpProxy { host: ph, port: pp, auth_b64 } => match connect_timeout(&ph, pp, Duration::from_secs(15)) {
                 Ok(mut up) => {
+                    let _ = up.set_write_timeout(Some(Duration::from_secs(10)));
                     let payload = match auth_b64 {
                         Some(ref a) => inject_proxy_auth(&buf[..head_end], a),
                         None => buf[..head_end].to_vec(),
@@ -1091,6 +1240,7 @@ fn handle_client(
             Route::Socks5 { host: ph, port: pp, user, pass } => {
                 match socks5_connect(&ph, pp, user.as_deref(), pass.as_deref(), &host, port) {
                     Ok(mut up) => {
+                        let _ = up.set_write_timeout(Some(Duration::from_secs(10)));
                         if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
                             return;
                         }
@@ -1110,29 +1260,40 @@ fn handle_client(
             Route::Blocked => {
                 let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
-            Route::HttpProxy { host: ph, port: pp, auth_b64 } => match connect_timeout(&ph, pp, Duration::from_secs(15)) {
-                Ok(mut up) => {
-                    let head = match auth_b64 {
-                        Some(ref a) => inject_proxy_auth(&buf[..head_end], a),
-                        None => buf[..head_end].to_vec(),
-                    };
-                    if up.write_all(&head).is_err() || up.write_all(&buf[head_end..]).is_err() {
-                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            Route::HttpProxy { host: ph, port: pp, auth_b64 } => {
+                if let Some((h, p, _)) = rewrite_origin_form(&buf[..head_end], &[]) {
+                    if is_self_proxy(&h, p, local_port) {
+                        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                         return;
                     }
-                    reactor.add(client, up);
                 }
-                Err(_) => {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                match connect_timeout(&ph, pp, Duration::from_secs(15)) {
+                    Ok(mut up) => {
+                        let _ = up.set_write_timeout(Some(Duration::from_secs(10)));
+                        let head = prepare_http_proxy_head(&buf[..head_end], auth_b64.as_deref());
+                        if up.write_all(&head).is_err() || up.write_all(&buf[head_end..]).is_err() {
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                            return;
+                        }
+                        reactor.add(client, up);
+                    }
+                    Err(_) => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    }
                 }
-            },
+            }
             Route::Direct => {
                 let Some((host, port, rebuilt)) = rewrite_origin_form(&buf[..head_end], &buf[head_end..]) else {
                     let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
                     return;
                 };
+                if is_self_proxy(&host, port, local_port) {
+                    let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 match connect_timeout(&host, port, Duration::from_secs(15)) {
                     Ok(mut up) => {
+                        let _ = up.set_write_timeout(Some(Duration::from_secs(10)));
                         if up.write_all(&rebuilt).is_err() {
                             return;
                         }
@@ -1148,6 +1309,10 @@ fn handle_client(
                     let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
                     return;
                 };
+                if is_self_proxy(&host, port, local_port) {
+                    let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 match socks5_connect(&ph, pp, user.as_deref(), pass.as_deref(), &host, port) {
                     Ok(mut up) => {
                         if up.write_all(&rebuilt).is_err() {
@@ -1195,7 +1360,7 @@ impl VpnManager {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    handle_client(stream, &r2, &b2, &reac);
+                    handle_client(stream, proxy_port, &r2, &b2, &reac);
                 });
             }
             let alive_accept = alive.clone();
@@ -1287,10 +1452,46 @@ impl VpnManager {
     }
 
     fn kill_child(child_slot: &Mutex<Option<Child>>) {
-        if let Some(mut c) = lock_or_recover(child_slot).take() {
+        let child = lock_or_recover(child_slot).take();
+        if let Some(mut c) = child {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    fn install_child(child_slot: &Mutex<Option<Child>>, gen_arc: &AtomicU64, my_gen: u64, mut proc: Child) -> bool {
+        let prev = {
+            let mut g = lock_or_recover(child_slot);
+            if gen_arc.load(Ordering::Acquire) != my_gen {
+                drop(g);
+                let _ = proc.kill();
+                let _ = proc.wait();
+                return false;
+            }
+            g.replace(proc)
+        };
+        if let Some(mut old) = prev {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        true
+    }
+
+    fn set_route_if_current(route_arc: &RwLock<Route>, gen_arc: &AtomicU64, my_gen: u64, next: Route, reactor: &ReactorHandle) -> bool {
+        let ok = if let Ok(mut g) = route_arc.write() {
+            if gen_arc.load(Ordering::Acquire) != my_gen {
+                false
+            } else {
+                *g = next;
+                true
+            }
+        } else {
+            false
+        };
+        if ok {
+            reactor.close_all();
+        }
+        ok
     }
 
     pub fn stop(&self) {
@@ -1444,13 +1645,9 @@ impl VpnManager {
                     return;
                 }
             };
-            if is_stale() {
-                let mut p = proc;
-                let _ = p.kill();
-                let _ = p.wait();
+            if !Self::install_child(&child_arc, &gen_arc, my_gen, proc) {
                 return;
             }
-            *lock_or_recover(&child_arc) = Some(proc);
             if let Err(e) = Self::wait_local_port(up_port, Duration::from_secs(15), &child_arc, &state_arc, &gen_arc, my_gen, hwnd) {
                 if !is_stale() {
                     Self::kill_child(&child_arc);
@@ -1459,13 +1656,15 @@ impl VpnManager {
                 }
                 return;
             }
-            if is_stale() {
+            if !Self::set_route_if_current(
+                &route_arc,
+                &gen_arc,
+                my_gen,
+                Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None },
+                &reactor,
+            ) {
                 return;
             }
-            if let Ok(mut g) = route_arc.write() {
-                *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
-            }
-            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(90);
             Self::notify_ui(hwnd);
             let fallback_loc = match region.as_str() {
@@ -1545,13 +1744,9 @@ impl VpnManager {
                     return;
                 }
             };
-            if is_stale() {
-                let mut p = proc;
-                let _ = p.kill();
-                let _ = p.wait();
+            if !Self::install_child(&child_arc, &gen_arc, my_gen, proc) {
                 return;
             }
-            *lock_or_recover(&child_arc) = Some(proc);
             if let Err(e) = Self::wait_local_port(up_port, Duration::from_secs(12), &child_arc, &state_arc, &gen_arc, my_gen, hwnd) {
                 if !is_stale() {
                     Self::kill_child(&child_arc);
@@ -1560,13 +1755,15 @@ impl VpnManager {
                 }
                 return;
             }
-            if is_stale() {
+            if !Self::set_route_if_current(
+                &route_arc,
+                &gen_arc,
+                my_gen,
+                Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None },
+                &reactor,
+            ) {
                 return;
             }
-            if let Ok(mut g) = route_arc.write() {
-                *g = Route::HttpProxy { host: "127.0.0.1".into(), port: up_port, auth_b64: None };
-            }
-            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(85);
             Self::notify_ui(hwnd);
             let res = Self::probe_exit_ip(local_port);
@@ -1577,9 +1774,7 @@ impl VpnManager {
                 Some((ip, _)) => *lock_or_recover(&state_arc) = VpnState::Connected { ip, loc: "WARP".into() },
                 None => {
                     Self::kill_child(&child_arc);
-                    if let Ok(mut g) = route_arc.write() {
-                        *g = Route::Direct;
-                    }
+                    Self::set_route_if_current(&route_arc, &gen_arc, my_gen, Route::Direct, &reactor);
                     *lock_or_recover(&state_arc) = VpnState::Error("Cloudflare WARP tidak merespons".into());
                 }
             }
@@ -1672,18 +1867,35 @@ impl VpnManager {
                 }
             };
             let stdout = proc.stdout.take();
-            if is_stale() {
-                let _ = proc.kill();
-                let _ = proc.wait();
+            if !Self::install_child(&child_arc, &gen_arc, my_gen, proc) {
                 return;
             }
-            *lock_or_recover(&child_arc) = Some(proc);
+
+            // Batas bootstrap Tor 60 detik: bila macet di tengah jalan, hentikan child agar reader keluar.
+            let done_boot = Arc::new(AtomicBool::new(false));
+            {
+                let done_w = done_boot.clone();
+                let child_w = child_arc.clone();
+                let gen_w = gen_arc.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..120 {
+                        if done_w.load(Ordering::Acquire) || gen_w.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if !done_w.load(Ordering::Acquire) && gen_w.load(Ordering::Acquire) == my_gen {
+                        Self::kill_child(&child_w);
+                    }
+                });
+            }
 
             let mut ready = false;
             if let Some(out) = stdout {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
                     if is_stale() {
+                        done_boot.store(true, Ordering::Release);
                         return;
                     }
                     if let Some(pct) = parse_tor_bootstrap(&line) {
@@ -1696,6 +1908,7 @@ impl VpnManager {
                     }
                 }
             }
+            done_boot.store(true, Ordering::Release);
             if is_stale() {
                 return;
             }
@@ -1705,10 +1918,15 @@ impl VpnManager {
                 Self::notify_ui(hwnd);
                 return;
             }
-            if let Ok(mut g) = route_arc.write() {
-                *g = Route::HttpProxy { host: "127.0.0.1".into(), port: tor_port, auth_b64: None };
+            if !Self::set_route_if_current(
+                &route_arc,
+                &gen_arc,
+                my_gen,
+                Route::HttpProxy { host: "127.0.0.1".into(), port: tor_port, auth_b64: None },
+                &reactor,
+            ) {
+                return;
             }
-            reactor.close_all();
             *lock_or_recover(&state_arc) = VpnState::Connecting(99);
             Self::notify_ui(hwnd);
             let (ip, raw_loc) = Self::probe_exit_ip(local_port)
@@ -1738,6 +1956,8 @@ impl VpnManager {
         Self::notify_ui(hwnd);
 
         let state_arc = self.state.clone();
+        let route_arc = self.route.clone();
+        let reactor = self.reactor.clone();
         let gen_arc = self.gen.clone();
         let local_port = self.proxy_port;
         std::thread::spawn(move || {
@@ -1747,7 +1967,10 @@ impl VpnManager {
             }
             match res {
                 Some((ip, loc)) => *lock_or_recover(&state_arc) = VpnState::Connected { ip, loc },
-                None => *lock_or_recover(&state_arc) = VpnState::Error("Proxy kustom tidak merespons".into()),
+                None => {
+                    Self::set_route_if_current(&route_arc, &gen_arc, my_gen, Route::Direct, &reactor);
+                    *lock_or_recover(&state_arc) = VpnState::Error("Proxy kustom tidak merespons".into());
+                }
             }
             Self::notify_ui(hwnd);
         });
@@ -1992,5 +2215,14 @@ mod tests {
         assert!(is_host_bypassed("WWW.YOUTUBE.COM.", &list));
         assert!(!is_host_bypassed("notyoutube.com", &list));
         assert!(!is_host_bypassed("ip8.com", &list));
+        // Proxy https:// (tanpa TLS-to-proxy) harus ditolak agar kredensial tidak bocor plaintext.
+        assert!(parse_custom_proxy("https://user:pass@proxy.example.com:8443").is_err());
+        // Plain-HTTP rewrite harus memaksa Connection: close dan membuang Proxy-Authorization.
+        let req = b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nProxy-Authorization: Basic secret\r\n\r\n";
+        let (_, _, rebuilt) = rewrite_origin_form(req, b"").unwrap();
+        let text = String::from_utf8_lossy(&rebuilt);
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("keep-alive"));
+        assert!(!text.to_ascii_lowercase().contains("proxy-authorization"));
     }
 }

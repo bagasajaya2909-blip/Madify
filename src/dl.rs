@@ -127,7 +127,7 @@ impl Dl {
         let now = Instant::now();
         if let Some(yt) = &self.ytdlp {
             let snap = yt.snapshot();
-            if !snap.path.as_os_str().is_empty() && !snap.path.is_dir() {
+            if !snap.path.as_os_str().is_empty() && snap.path != self.path && !snap.path.is_dir() {
                 self.path = snap.path;
             }
             self.got = snap.got as i64;
@@ -153,7 +153,7 @@ impl Dl {
         }
         if let Some(job) = &self.turbo {
             let snap = job.snapshot();
-            if !snap.path.as_os_str().is_empty() && !snap.path.is_dir() {
+            if !snap.path.as_os_str().is_empty() && snap.path != self.path && !snap.path.is_dir() {
                 self.path = snap.path;
             }
             let got = snap.got as i64;
@@ -283,11 +283,33 @@ impl App {
         }
     }
 
+    /// Hentikan `yt-dlp` dan jeda unduhan Turbo dengan aman sebelum browser ditutup.
+    pub(super) fn stop_dls_for_exit(&mut self) {
+        for d in &mut self.dls {
+            if let Some(yt) = d.ytdlp.take() {
+                yt.cancel();
+            }
+            if let Some(job) = &d.turbo {
+                if matches!(d.state, State::Run | State::Paused) && !d.canceled {
+                    job.pause_and_flush();
+                    d.state = State::Paused;
+                    d.can_resume = true;
+                }
+            }
+        }
+    }
+
     pub(super) fn save_dls(&mut self) {
         let v: Vec<Saved> = self
             .dls
             .iter()
-            .filter(|d| d.keep && (d.state == State::Done || (d.turbo.is_some() && d.can_resume)))
+            .filter(|d| {
+                d.keep
+                    && (d.state == State::Done
+                        || (d.turbo.is_some()
+                            && !d.canceled
+                            && (d.can_resume || matches!(d.state, State::Run | State::Paused))))
+            })
             .map(|d| Saved {
                 path: d.path.clone(),
                 host: d.host.clone(),
@@ -651,6 +673,9 @@ impl App {
                     }
                 }
                 dirty = true;
+            } else if d.state == State::Stopped && d.ytdlp.is_some() {
+                d.ytdlp = None;
+                d.yt_note.clear();
             } else if prev != d.state && d.turbo.is_some() {
                 dirty = true;
             }

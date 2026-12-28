@@ -353,7 +353,11 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     let rest = rest.split('#').next().unwrap_or(rest);
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
     let (auth, tail) = rest.split_at(cut);
-    if auth.is_empty() || auth.contains('@') || auth.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if auth.is_empty()
+        || auth.contains('@')
+        || auth.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || tail.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err("Alamat tidak valid".into());
     }
     let (host, port_s) = if let Some(after) = auth.strip_prefix('[') {
@@ -489,12 +493,11 @@ fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten();
+        if let Some(v) = hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -516,7 +519,16 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     let mut out: String = base
         .chars()
-        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && (c as u32) >= 0x20)
+        .filter(|&c| {
+            let u = c as u32;
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                && u >= 0x20
+                && u != 0x7F
+                && !(0x202A..=0x202E).contains(&u)
+                && !(0x2066..=0x2069).contains(&u)
+                && u != 0x200E
+                && u != 0x200F
+        })
         .collect();
     while out.starts_with('.') {
         out.remove(0);
@@ -671,6 +683,7 @@ fn open_request_following_redirects(
     const MAX_REDIRECTS: usize = 5;
     let mut cur_url = start_url.to_string();
     let mut cur_cookie = cookie.to_string();
+    let mut cur_referer = referer.to_string();
     let mut cur_u = parse_url(&cur_url)?;
     for hop in 0..=MAX_REDIRECTS {
         unsafe {
@@ -683,7 +696,7 @@ fn open_request_following_redirects(
             if r.0.is_null() {
                 return Err("Gagal membuat permintaan".into());
             }
-            let hdrs: Vec<u16> = build_headers(range, &cur_cookie, referer).encode_utf16().collect();
+            let hdrs: Vec<u16> = build_headers(range, &cur_cookie, &cur_referer).encode_utf16().collect();
             WinHttpSendRequest(r.0, Some(&hdrs), None, 0, 0, 0).map_err(|_| "Koneksi terputus".to_string())?;
             WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Server tidak menjawab".to_string())?;
             let (mut code, mut n) = (0u32, 4u32);
@@ -709,6 +722,7 @@ fn open_request_following_redirects(
                 }
                 if !next_u.host.eq_ignore_ascii_case(&cur_u.host) {
                     cur_cookie.clear();
+                    cur_referer.clear();
                 }
                 cur_url = next_url;
                 cur_u = next_u;
@@ -840,7 +854,16 @@ impl Job {
     }
 
     pub fn pause(&self) {
-        self.shared.paused.store(true, Ordering::Relaxed);
+        self.shared.paused.store(true, Ordering::Release);
+    }
+
+    /// Jeda unduhan saat aplikasi keluar dan simpan sidecar `.part.tmp` agar progres bisa dilanjutkan.
+    pub fn pause_and_flush(&self) {
+        self.shared.paused.store(true, Ordering::Release);
+        let target = lock_or_recover(&self.shared.path).clone();
+        if !self.shared.canceled.load(Ordering::Acquire) {
+            save_sidecar(&self.shared, &target);
+        }
     }
 
     pub fn resume(&self) {
@@ -873,8 +896,6 @@ impl Job {
             return Err("Jeda unduhan dulu sebelum mengganti tautan.");
         }
         *lock_or_recover(&self.shared.url) = u;
-        let target = lock_or_recover(&self.shared.path).clone();
-        save_sidecar(&self.shared, &target);
         self.shared.need_verify.store(true, Ordering::Release);
         self.shared.paused.store(false, Ordering::Release);
         *lock_or_recover(&self.shared.status) = Status::Probing;
@@ -925,7 +946,7 @@ impl Job {
         }
         let s = self.shared.clone();
         std::thread::spawn(move || {
-            run_job(&s);
+            while run_job(&s) {}
             s.running_loop.store(false, Ordering::Release);
         });
     }
@@ -964,7 +985,7 @@ fn save_sidecar(s: &Shared, target: &Path) {
     }
 }
 
-fn run_job(s: &Arc<Shared>) {
+fn run_job(s: &Arc<Shared>) -> bool {
     // 0. Jika tautan baru saja diganti (Refresh Link), verifikasi ukuran & dukungan Range terlebih dahulu
     //    agar berkas `.part` lama tetap aman dan dilanjutkan dari byte terakhir tanpa korup.
     if s.need_verify.swap(false, Ordering::AcqRel) {
@@ -975,11 +996,11 @@ fn run_job(s: &Arc<Shared>) {
                 let old_total = s.total.load(Ordering::Relaxed);
                 if old_total > 0 && pr.total > 0 && pr.total != old_total {
                     *lock_or_recover(&s.status) = Status::Error("Ukuran berkas di tautan baru tidak cocok".into());
-                    return;
+                    return false;
                 }
                 if s.got.load(Ordering::Relaxed) > 0 && !pr.range_ok {
                     *lock_or_recover(&s.status) = Status::Error("Tautan baru tidak mendukung lanjut (Range)".into());
-                    return;
+                    return false;
                 }
                 *lock_or_recover(&s.url) = pr.final_url;
                 s.range_ok.store(pr.range_ok, Ordering::Relaxed);
@@ -991,7 +1012,7 @@ fn run_job(s: &Arc<Shared>) {
             }
             Err(e) => {
                 *lock_or_recover(&s.status) = Status::Error(e);
-                return;
+                return false;
             }
         }
     }
@@ -1014,7 +1035,7 @@ fn run_job(s: &Arc<Shared>) {
                 }
                 Err(e) => {
                     *lock_or_recover(&s.status) = Status::Error(e);
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -1026,11 +1047,11 @@ fn run_job(s: &Arc<Shared>) {
         }
         if s.canceled.load(Ordering::Relaxed) {
             *lock_or_recover(&s.status) = Status::Error("Dibatalkan".into());
-            return;
+            return false;
         }
         if s.paused.load(Ordering::Relaxed) {
             *lock_or_recover(&s.status) = Status::Paused;
-            return;
+            return false;
         }
         let total = s.total.load(Ordering::Relaxed);
         let range_ok = s.range_ok.load(Ordering::Relaxed);
@@ -1078,12 +1099,18 @@ fn run_job(s: &Arc<Shared>) {
         Ok(f) => f,
         Err(_) => {
             *lock_or_recover(&s.status) = Status::Error("Berkas gagal ditulis".into());
-            return;
+            return false;
         }
     };
-    if total > 0 && file.metadata().map(|m| m.len()).unwrap_or(0) < total && file.set_len(total).is_err() {
+    if !range_ok {
+        // Non-Range selalu mengunduh dari byte 0: kosongkan .part agar sisa percobaan lama tidak korup.
+        if file.set_len(0).is_err() {
+            *lock_or_recover(&s.status) = Status::Error("Berkas gagal ditulis".into());
+            return false;
+        }
+    } else if total > 0 && file.metadata().map(|m| m.len()).unwrap_or(0) < total && file.set_len(total).is_err() {
         *lock_or_recover(&s.status) = Status::Error("Ruang disk tidak cukup".into());
-        return;
+        return false;
     }
     let file = Arc::new(file);
     {
@@ -1094,7 +1121,7 @@ fn run_job(s: &Arc<Shared>) {
             drop(file);
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(sidecar_path(&target));
-            return;
+            return false;
         }
         *st = Status::Running;
     }
@@ -1136,7 +1163,7 @@ fn run_job(s: &Arc<Shared>) {
         *lock_or_recover(&s.status) = Status::Error("Dibatalkan".into());
         let _ = std::fs::remove_file(&part);
         let _ = std::fs::remove_file(sidecar_path(&target));
-        return;
+        return false;
     }
     if s.paused.load(Ordering::Acquire) {
         save_sidecar(s, &target);
@@ -1154,7 +1181,7 @@ fn run_job(s: &Arc<Shared>) {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(sidecar_path(&target));
         }
-        return;
+        return false;
     }
     let all_done = if range_ok && total > 0 {
         let segs_ok = {
@@ -1196,6 +1223,11 @@ fn run_job(s: &Arc<Shared>) {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(sidecar_path(&target));
         }
+        false
+    } else if lock_or_recover(&err_slot).is_none() && !s.paused.load(Ordering::Acquire) && !s.canceled.load(Ordering::Acquire) {
+        // Worker berhenti bersih karena jeda lalu pengguna langsung menekan Lanjut sebelum loop selesai:
+        // ulangi loop tanpa gagal "Koneksi terputus".
+        true
     } else {
         save_sidecar(s, &target);
         let canceled = {
@@ -1213,6 +1245,7 @@ fn run_job(s: &Arc<Shared>) {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(sidecar_path(&target));
         }
+        false
     }
 }
 
@@ -1245,6 +1278,13 @@ fn claim_segment(segs: &mut Vec<Seg>) -> Option<usize> {
 
 fn worker_range(s: &Arc<Shared>, file: &File, err_slot: &Arc<Mutex<Option<String>>>) {
     let url = lock_or_recover(&s.url).clone();
+    let Ok(sess) = open_session(20_000) else {
+        let mut slot = lock_or_recover(err_slot);
+        if slot.is_none() {
+            *slot = Some("Gagal membuka sesi HTTP".into());
+        }
+        return;
+    };
     loop {
         if s.paused.load(Ordering::Relaxed) || s.canceled.load(Ordering::Relaxed) {
             return;
@@ -1268,7 +1308,7 @@ fn worker_range(s: &Arc<Shared>, file: &File, err_slot: &Arc<Mutex<Option<String
                 }
                 (seg.start + seg.done, seg.end)
             };
-            match stream_range(s, file, &url, idx, cur, end) {
+            match stream_range(&sess, s, file, &url, idx, cur, end) {
                 Ok(()) => break,
                 Err(e) => {
                     attempt += 1;
@@ -1288,9 +1328,8 @@ fn worker_range(s: &Arc<Shared>, file: &File, err_slot: &Arc<Mutex<Option<String
     }
 }
 
-fn stream_range(s: &Shared, file: &File, url: &str, idx: usize, from: u64, to: u64) -> Result<(), String> {
-    let sess = open_session(20_000)?;
-    let (_c, r, _final_url, code) = open_request_following_redirects(&sess, url, Some((from, to)), &s.cookie, &s.referer)?;
+fn stream_range(sess: &H, s: &Shared, file: &File, url: &str, idx: usize, from: u64, to: u64) -> Result<(), String> {
+    let (_c, r, _final_url, code) = open_request_following_redirects(sess, url, Some((from, to)), &s.cookie, &s.referer)?;
     if code != 206 && !(code == 200 && from == 0) {
         return Err(format!("Server menolak rentang (HTTP {code})"));
     }
@@ -1376,6 +1415,13 @@ fn download_single(s: &Shared, file: &File) -> Result<(), String> {
             if let Some(first) = segs.first_mut() {
                 first.done = offset.min(first.len());
             }
+        }
+        let expected_total = s.total.load(Ordering::Relaxed);
+        if expected_total > 0 && offset < expected_total {
+            return Err("Koneksi terputus".into());
+        }
+        if file.set_len(offset).is_err() {
+            return Err("Berkas gagal ditulis".into());
         }
         Ok(())
     }
@@ -1537,57 +1583,63 @@ fn parse_sha256_for(sums: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn winhttp_get_bytes(sess: &H, url: &str, max_bytes: usize, canceled: &AtomicBool) -> Result<Vec<u8>, String> {
-    let (_c, r, _final_url, code) = open_request_following_redirects(sess, url, None, "", "")?;
-    if code != 200 {
-        return Err(format!("Gagal mengunduh (HTTP {code})"));
-    }
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 65_536];
-    unsafe {
-        loop {
-            if canceled.load(Ordering::Relaxed) {
-                return Err("Dibatalkan".into());
-            }
-            let mut got = 0u32;
-            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus".to_string())?;
-            if got == 0 {
-                break;
-            }
-            if out.len().saturating_add(got as usize) > max_bytes {
-                return Err("Berkas melebihi batas ukuran".into());
-            }
-            out.extend_from_slice(&buf[..got as usize]);
-        }
-    }
-    Ok(out)
-}
-
 /// Unduh `yt-dlp.exe` resmi terbaru dari GitHub ke `<data_dir>\tools\yt-dlp.exe` bila belum terpasang.
 /// Wajib lolos verifikasi SHA-256 terhadap `SHA2-256SUMS` sebelum dipindahkan ke target.
 fn ensure_ytdlp(data_dir: &Path, canceled: &AtomicBool) -> Result<PathBuf, String> {
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    const MAX_YTDLP_BYTES: usize = 64 * 1024 * 1024;
+    if let Some(p) = find_tool(data_dir, "yt-dlp.exe") {
+        return Ok(p);
+    }
+    let _guard = lock_or_recover(&INSTALL_LOCK);
     if let Some(p) = find_tool(data_dir, "yt-dlp.exe") {
         return Ok(p);
     }
     let dir = data_dir.join("tools");
     std::fs::create_dir_all(&dir).map_err(|_| "Folder tools gagal dibuat".to_string())?;
     let target = dir.join("yt-dlp.exe");
-    let tmp = dir.join("yt-dlp.exe.tmp");
+    let tmp = dir.join(format!("yt-dlp.{}.tmp", std::process::id()));
     let sums_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
-    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
     let sess = open_session(30_000)?;
-    let sums_raw = winhttp_get_bytes(&sess, sums_url, 1_048_576, canceled)
-        .map_err(|_| "Gagal mengunduh checksum yt-dlp".to_string())?;
+    let (_c0, r0, resolved_sums, code0) = open_request_following_redirects(&sess, sums_url, None, "", "")?;
+    if code0 != 200 {
+        return Err("Gagal mengunduh checksum yt-dlp".into());
+    }
+    let final_sums = query_final_url(r0.0).unwrap_or(resolved_sums);
+    let mut sums_raw = Vec::new();
+    unsafe {
+        let mut buf = [0u8; 8192];
+        loop {
+            if canceled.load(Ordering::Relaxed) {
+                return Err("Dibatalkan".into());
+            }
+            let mut got = 0u32;
+            WinHttpReadData(r0.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got)
+                .map_err(|_| "Gagal mengunduh checksum yt-dlp".to_string())?;
+            if got == 0 {
+                break;
+            }
+            sums_raw.extend_from_slice(&buf[..got as usize]);
+            if sums_raw.len() > 1_048_576 {
+                return Err("Checksum yt-dlp terlalu besar".into());
+            }
+        }
+    }
     let sums_txt = String::from_utf8_lossy(&sums_raw);
     let expected = parse_sha256_for(&sums_txt, "yt-dlp.exe")
         .ok_or_else(|| "Checksum yt-dlp.exe tidak ditemukan".to_string())?;
-    let (_c, r, _final_url, code) = open_request_following_redirects(&sess, url, None, "", "")?;
+    let url = final_sums
+        .rsplit_once('/')
+        .map(|(base, _)| format!("{base}/yt-dlp.exe"))
+        .unwrap_or_else(|| "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe".into());
+    let (_c, r, _final_url, code) = open_request_following_redirects(&sess, &url, None, "", "")?;
     if code != 200 {
         return Err(format!("Gagal mengunduh yt-dlp (HTTP {code})"));
     }
     unsafe {
         let mut f = File::create(&tmp).map_err(|_| "Gagal menulis yt-dlp.exe".to_string())?;
         let mut buf = vec![0u8; 65_536];
+        let mut written = 0usize;
         loop {
             if canceled.load(Ordering::Relaxed) {
                 drop(f);
@@ -1602,17 +1654,28 @@ fn ensure_ytdlp(data_dir: &Path, canceled: &AtomicBool) -> Result<PathBuf, Strin
             if got == 0 {
                 break;
             }
+            written = written.saturating_add(got as usize);
+            if written > MAX_YTDLP_BYTES {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("Ukuran yt-dlp.exe melebihi batas".into());
+            }
             std::io::Write::write_all(&mut f, &buf[..got as usize]).map_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
                 "Gagal menulis yt-dlp.exe".to_string()
             })?;
         }
     }
-    let bytes = std::fs::read(&tmp).map_err(|_| {
+    let mut verify_f = File::open(&tmp).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
         "Gagal memverifikasi yt-dlp.exe".to_string()
     })?;
-    let got_hex: String = crate::google::sha256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let (digest, _, _) = crate::google::sha256_reader(&mut verify_f, MAX_YTDLP_BYTES).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        "Gagal memverifikasi yt-dlp.exe".to_string()
+    })?;
+    drop(verify_f);
+    let got_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if !ct_eq_ascii_ci(&got_hex, &expected) {
         let _ = std::fs::remove_file(&tmp);
         return Err("Verifikasi SHA-256 yt-dlp.exe gagal".into());
@@ -1648,6 +1711,12 @@ struct YtShared {
 /// Tugas unduhan media YouTube/Sosmed via `yt-dlp` (0 MB RAM saat selesai).
 pub struct YtdlpJob {
     shared: Arc<YtShared>,
+}
+
+impl Drop for YtdlpJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 pub(crate) fn parse_ytdlp_prog(line: &str) -> Option<(u64, u64, u64)> {
@@ -1690,12 +1759,16 @@ impl YtdlpJob {
 
     pub fn cancel(&self) {
         self.shared.canceled.store(true, Ordering::Release);
-        if let Some(mut ch) = lock_or_recover(&self.shared.child).take() {
-            let pid = ch.id();
-            let _ = ch.kill();
-            kill_process_tree(pid);
-        }
+        let child = lock_or_recover(&self.shared.child).take();
         *lock_or_recover(&self.shared.status) = Status::Error("Dibatalkan".into());
+        if let Some(mut ch) = child {
+            let pid = ch.id();
+            std::thread::spawn(move || {
+                kill_process_tree(pid);
+                let _ = ch.kill();
+                let _ = ch.wait();
+            });
+        }
     }
 
     pub fn snapshot(&self) -> YtdlpSnap {
@@ -1855,7 +1928,7 @@ fn run_ytdlp(s: &Arc<YtShared>, url: &str, fmt: YtdlpFmt, subs: bool, data_dir: 
             cmd.args(["--convert-subs", "srt"]);
         }
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
     // CREATE_NO_WINDOW (0x0800_0000): jangan munculkan jendela konsol hitam.
     cmd.creation_flags(0x0800_0000).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -2406,5 +2479,16 @@ mod tests {
         assert!(!fresh_saw_zero_range.load(Ordering::Relaxed), "segmen awal tidak boleh diunduh ulang");
         assert_eq!(std::fs::read(&target).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pct_decode_utf8_multibyte_dan_bidi_filename_aman() {
+        // Tidak boleh panic ketika '%' diikuti karakter UTF-8 multibyte.
+        assert_eq!(pct_decode("100%\u{1F600}.mp4"), "100%\u{1F600}.mp4");
+        assert_eq!(pct_decode("%a\u{00E9}%20ok"), "%a\u{00E9} ok");
+        // BiDi/RTLO spoofing dibuang dari nama berkas.
+        assert_eq!(sanitize_filename("invoice_\u{202E}gpj.exe"), "invoice_gpj.exe");
+        // Control chars di tail URL ditolak.
+        assert!(parse_url("https://example.com/a\r\nX-Inject: 1").is_err());
     }
 }

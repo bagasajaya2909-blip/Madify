@@ -314,13 +314,52 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         if out.pbData.is_null() {
             return None;
         }
-        let plain = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let n = out.cbData as usize;
+        let plain = std::slice::from_raw_parts(out.pbData, n).to_vec();
+        for i in 0..n {
+            std::ptr::write_volatile(out.pbData.add(i), 0);
+        }
         let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
         Some(plain)
     }
 }
 
 const SECRET_MAGIC: &[u8] = b"VLRA1";
+
+/// Tulis byte secara atomik: temp unik per proses+urutan -> `sync_all` -> `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
+fn atomic_write_bytes(dir: &Path, name: &str, raw: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(raw)?;
+        f.sync_all()?;
+        drop(f);
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let dst = dir.join(name);
+    let src_w = HSTRING::from(tmp.as_os_str());
+    let dst_w = HSTRING::from(dst.as_os_str());
+    for attempt in 0..3 {
+        if unsafe { MoveFileExW(&src_w, &dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }.is_ok() {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
 
 pub fn save_secret<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
     let raw = match serde_json::to_vec(value) {
@@ -330,18 +369,7 @@ pub fn save_secret<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> 
     let Some(blob) = dpapi_protect(&raw) else { return false };
     let mut out = SECRET_MAGIC.to_vec();
     out.extend_from_slice(&blob);
-    let tmp = dir.join(format!("{name}.tmp"));
-    if std::fs::write(&tmp, &out).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    let dst = dir.join(name);
-    if std::fs::rename(&tmp, &dst).is_ok() {
-        true
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        false
-    }
+    atomic_write_bytes(dir, name, &out)
 }
 
 pub fn load_secret<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
@@ -358,7 +386,7 @@ pub fn save_secret_bytes(dir: &Path, name: &str, plain: &[u8]) -> bool {
     let Some(blob) = dpapi_protect(plain) else { return false };
     let mut out = SECRET_MAGIC.to_vec();
     out.extend_from_slice(&blob);
-    std::fs::write(dir.join(name), out).is_ok()
+    atomic_write_bytes(dir, name, &out)
 }
 
 pub fn load_secret_bytes(dir: &Path, name: &str) -> Option<Vec<u8>> {
@@ -376,6 +404,8 @@ pub fn seal_proxy(plain: &str) -> String {
     }
     match dpapi_protect(plain.as_bytes()) {
         Some(b) => format!("dpapi:{}", hex_encode(&b)),
+        // Jangan simpan kredensial user:pass dalam teks polos bila DPAPI gagal.
+        None if plain.contains('@') => redact_proxy(plain),
         None => plain.to_string(),
     }
 }
@@ -409,36 +439,13 @@ pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
     }
 }
 
-/// Tulis ke berkas sementara lalu ganti, supaya data lama aman bila gagal di tengah jalan.
+/// Tulis ke berkas sementara unik lalu ganti secara atomik, supaya data lama aman dan tidak tabrakan antar thread.
 pub fn save<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
     let raw = match serde_json::to_vec(value) {
         Ok(r) => r,
         Err(_) => return false,
     };
-    let tmp = dir.join(format!("{name}.tmp"));
-    let written = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&raw)?;
-        f.sync_all()?;
-        drop(f);
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    let dst = dir.join(name);
-    for attempt in 0..3 {
-        if std::fs::rename(&tmp, &dst).is_ok() {
-            return true;
-        }
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    false
+    atomic_write_bytes(dir, name, &raw)
 }
 
 pub fn now() -> u64 {
@@ -1097,14 +1104,53 @@ pub const BLOCKED: &[&str] = &[
 /// Berkas logo situs yang disimpan (favicon), supaya bookmark tetap berlogo setelah dibuka ulang.
 pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
     let folder = dir.join("ikon");
-    let _ = std::fs::create_dir_all(&folder);
-    let safe: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    if !folder.is_dir() {
+        let _ = std::fs::create_dir_all(&folder);
+    }
+    let mut safe: String = host
+        .trim()
+        .chars()
+        .take(120)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    let stem = safe.trim_matches('.');
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "" | "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        safe = format!("h_{safe}");
+    }
     folder.join(format!("{safe}.png"))
+}
+
+/// Pencarian substring ASCII case-insensitive tanpa alokasi heap (`needle_lower` sudah huruf kecil).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let last = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= last {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Pola URL iklan pihak pertama & endpoint popunder / In-Page Push / vignette / DGA membandel.
 pub fn is_ad_url_pattern(url: &str) -> bool {
-    let low = url.to_ascii_lowercase();
     const PATS: &[&str] = &[
         "youtube.com/pagead/",
         "youtube.com/api/stats/ads",
@@ -1135,19 +1181,24 @@ pub fn is_ad_url_pattern(url: &str) -> bool {
         "realsrv.com",
         "acscdn.com",
     ];
-    if PATS.iter().any(|p| low.contains(p)) {
+    if PATS.iter().any(|p| contains_ascii_ci(url, p)) {
         return true;
     }
     // Deteksi DGA AdSpyglass/wpadmngr: `https://<10-hex>.<10-hex>.com/<32-hex>.js` (domain acak MD5 harian).
-    is_wpadmngr_dga(&low)
+    is_wpadmngr_dga(url)
 }
 
+#[inline]
 fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_wpadmngr_dga(low_url: &str) -> bool {
-    let Some(rest) = low_url.strip_prefix("https://").or_else(|| low_url.strip_prefix("http://")) else {
+fn is_wpadmngr_dga(url: &str) -> bool {
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
         return false;
     };
     let (host, path) = match rest.split_once('/') {
@@ -1162,16 +1213,32 @@ fn is_wpadmngr_dga(low_url: &str) -> bool {
         return false;
     }
     let clean_path = path.split(['?', '#']).next().unwrap_or("");
-    let stem = clean_path.strip_suffix(".js").unwrap_or(clean_path);
+    let stem = if clean_path.len() >= 3 && clean_path[clean_path.len() - 3..].eq_ignore_ascii_case(".js") {
+        &clean_path[..clean_path.len() - 3]
+    } else {
+        clean_path
+    };
     is_hex(stem, 32)
+}
+
+fn same_registrable_root(a: &str, b: &str) -> bool {
+    let mut ia = a.rsplit('.');
+    let mut ib = b.rsplit('.');
+    match (ia.next(), ia.next(), ib.next(), ib.next()) {
+        (Some(ta), Some(sa), Some(tb), Some(sb)) => ta.eq_ignore_ascii_case(tb) && sa.eq_ignore_ascii_case(sb),
+        _ => a.eq_ignore_ascii_case(b),
+    }
 }
 
 /// Deteksi skrip iklan popunder/IPP lintas domain yang merotasi nama domain setiap minggu
 /// dengan pola path khas `/<12..24 alfanumerik campuran>/<4..8 digit>` (contoh: `//ve.samletfalco.com/r2ZFo1QowXYGy0Q5G/121024`).
 pub fn is_cross_origin_ad_script(url: &str, page_host: &str) -> bool {
-    let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
-        Some(r) => r,
-        None => return false,
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return false;
     };
     let (host, path) = match rest.split_once('/') {
         Some((h, p)) => (h.split(':').next().unwrap_or(h), p),
@@ -1180,14 +1247,7 @@ pub fn is_cross_origin_ad_script(url: &str, page_host: &str) -> bool {
     if host.is_empty() || host.eq_ignore_ascii_case(page_host) {
         return false;
     }
-    let root = |h: &str| {
-        let mut it = h.rsplit('.');
-        match (it.next(), it.next()) {
-            (Some(a), Some(b)) => format!("{b}.{a}").to_ascii_lowercase(),
-            _ => h.to_ascii_lowercase(),
-        }
-    };
-    if !page_host.is_empty() && root(host) == root(page_host) {
+    if !page_host.is_empty() && same_registrable_root(host, page_host) {
         return false;
     }
     let clean = path.split(['?', '#']).next().unwrap_or("");
@@ -1252,7 +1312,14 @@ pub fn check_shield_update(dir: &Path) -> bool {
     if age_secs < 12 * 3600 {
         return false;
     }
-    let local_rev = std::fs::read_to_string(&path).ok().and_then(|s| parse_shield_rev(&s));
+    // Baca hanya 512 byte pertama agar tidak memuat seluruh ~2 MB berkas ke RAM saat mengecek revisi.
+    let local_rev = (|| {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path).ok()?;
+        let mut head = [0u8; 512];
+        let n = f.read(&mut head).ok()?;
+        parse_shield_rev(&String::from_utf8_lossy(&head[..n]))
+    })();
     if let Some(remote_rev) = fetch_shield_remote_rev() {
         return local_rev.as_deref() != Some(remote_rev.as_str());
     }
@@ -1362,7 +1429,9 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
     let mut set: std::collections::HashSet<Box<str>> = std::collections::HashSet::new();
     let mut ok_sources = 0usize;
     let mut last_err = String::new();
-    let hagezi = fetch_shield_remote_rev()
+    let rev = fetch_shield_remote_rev();
+    let hagezi = rev
+        .as_deref()
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|sha| format!("https://raw.githubusercontent.com/hagezi/dns-blocklists/{sha}/domains/light.txt"))
         .unwrap_or_else(|| SHIELD_HAGEZI_MAIN.to_string());
@@ -1383,7 +1452,6 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
     if ok_sources == 0 || set.is_empty() {
         return Err(if last_err.is_empty() { "Daftar filter kosong".into() } else { last_err });
     }
-    let rev = fetch_shield_remote_rev();
     let mut sorted: Vec<&str> = set.iter().map(|s| s.as_ref()).collect();
     sorted.sort_unstable();
     let mut body = String::with_capacity(sorted.len() * 20);
@@ -1397,12 +1465,10 @@ pub fn update_shield_list(dir: &Path) -> Result<(usize, std::collections::HashSe
         body.push_str(d);
         body.push('\n');
     }
-    let tmp = dir.join(format!("{SHIELD_FILE}.tmp"));
-    let dst = dir.join(SHIELD_FILE);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&dst);
-    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    if !atomic_write_bytes(dir, SHIELD_FILE, body.as_bytes()) {
+        return Err("Gagal menyimpan daftar filter Velora Shield".into());
+    }
     Ok((set.len(), set))
 }
 
@@ -1410,11 +1476,18 @@ pub fn is_blocked(url: &str) -> bool {
     if is_ad_url_pattern(url) {
         return true;
     }
-    let host = host_of(url).to_ascii_lowercase();
-    if host.is_empty() {
+    let raw_host = host_of(url);
+    if raw_host.is_empty() || raw_host.len() > 255 {
         return false;
     }
-    let mut tail = host.as_str();
+    let mut stack = [0u8; 256];
+    let n = raw_host.len();
+    for (dst, &b) in stack[..n].iter_mut().zip(raw_host.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let Ok(mut tail) = std::str::from_utf8(&stack[..n]) else {
+        return false;
+    };
     loop {
         if BLOCKED.binary_search(&tail).is_ok() {
             return true;
@@ -1426,33 +1499,46 @@ pub fn is_blocked(url: &str) -> bool {
     }
 }
 
-/// Benar bila `host` (atau induk domainnya) termasuk daftar pengecualian adblock per situs.
+/// Benar bila `host` (atau induk domainnya) termasuk daftar pengecualian adblock per situs (tanpa alokasi heap).
 pub fn is_allowed(host: &str, list: &[String]) -> bool {
-    let host = host.trim().to_ascii_lowercase();
+    let host = host.trim();
     if host.is_empty() {
         return false;
     }
     list.iter().any(|d| {
-        let d = d.trim().to_ascii_lowercase();
-        !d.is_empty() && (host == d || host.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.')))
+        let d = d.trim();
+        if d.is_empty() || d.len() > host.len() {
+            return false;
+        }
+        if host.len() == d.len() {
+            host.eq_ignore_ascii_case(d)
+        } else {
+            let cut = host.len() - d.len();
+            host.as_bytes().get(cut - 1) == Some(&b'.') && host[cut..].eq_ignore_ascii_case(d)
+        }
     })
 }
 
-/// Cari saran untuk kotak alamat: bookmark dulu, lalu riwayat terbaru.
+/// Cari saran untuk kotak alamat: bookmark dulu, lalu riwayat terbaru (zero-alloc untuk kueri ASCII).
 pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Vec<Bookmark> {
-    let q = q.trim().to_lowercase();
+    let q_trim = q.trim();
     let mut out: Vec<Bookmark> = Vec::new();
-    if q.is_empty() {
+    if q_trim.is_empty() {
         return out;
     }
+    let ascii = q_trim.is_ascii();
+    let q_low = if ascii { q_trim.to_ascii_lowercase() } else { q_trim.to_lowercase() };
     let all = marks
         .iter()
         .map(|b| (&b.url, &b.title))
         .chain(history.iter().rev().map(|v| (&v.url, &v.title)));
     for (url, title) in all {
-        if (url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
-            && !out.iter().any(|o| o.url == *url)
-        {
+        let hit = if ascii {
+            contains_ascii_ci(url, &q_low) || contains_ascii_ci(title, &q_low)
+        } else {
+            url.to_lowercase().contains(&q_low) || title.to_lowercase().contains(&q_low)
+        };
+        if hit && !out.iter().any(|o| o.url == *url) {
             out.push(Bookmark { url: url.clone(), title: title.clone() });
             if out.len() == max {
                 break;

@@ -384,9 +384,20 @@ pub fn render(scene: usize, heat: f32, phase: usize, w: usize, h: usize) -> Vec<
         _ => frosted_dawn(x, y, ar),
     };
     let mut px = vec![0u32; len];
+    let (k, ar) = (1.0 / h as f32, w as f32 / h as f32);
+    // Untuk thumbnail/area kecil (<= 65k piksel), render langsung di thread saat ini tanpa overhead spawn banyak OS thread.
+    if len <= 65_536 {
+        for (i, p) in px.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let c = f(x as f32 * k, y as f32 * k, ar);
+            let d = hash(x as i32, y as i32) - 0.5;
+            let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5 + d).clamp(0.0, 255.0) as u32;
+            *p = b(c[0]) << 16 | b(c[1]) << 8 | b(c[2]);
+        }
+        return px;
+    }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let rows = h.div_ceil(threads);
-    let (k, ar) = (1.0 / h as f32, w as f32 / h as f32);
     std::thread::scope(|s| {
         for (n, part) in px.chunks_mut(rows * w).enumerate() {
             s.spawn(move || {
@@ -409,13 +420,13 @@ mod tests {
 
     #[test]
     fn semua_adegan_bisa_dilukis() {
-        for i in 0..NAMES.len() {
+        for (i, name) in NAMES.iter().enumerate() {
             for (w, h) in [(1, 1), (64, 40), (7, 300)] {
                 let p = render(i, 0.5, 3, w, h);
                 assert_eq!(p.len(), w * h);
             }
             let p = render(i, 0.5, 3, 160, 90);
-            assert!(p.iter().any(|c| *c != p[0]), "{} polos", NAMES[i]);
+            assert!(p.iter().any(|c| *c != p[0]), "{name} polos");
         }
         assert_eq!(render(0, 0.5, 3, 0, 0).len(), 1);
         assert!(render(0, 0.5, 3, usize::MAX, 2).is_empty());

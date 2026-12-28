@@ -22,7 +22,7 @@ use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -41,14 +41,32 @@ const POPUP: PCWSTR = w!("VeloraSaran");
 const MENU: PCWSTR = w!("VeloraMenu");
 pub const EXTWIN: PCWSTR = w!("VeloraEkstensi");
 const COPY_ID: usize = 0x56454c4f;
+const IPC_TOKEN_FILE: &str = "ipc.tok";
+
+thread_local! {
+    static IPC_TOKEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static PROP_TAG: std::cell::RefCell<Option<HSTRING>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 fn main() {
     let mut private = false;
     let mut url = None;
+    let mut after_sep = false;
     for a in std::env::args().skip(1) {
-        if a == "--private" {
+        if !after_sep && a == "--" {
+            after_sep = true;
+        } else if !after_sep && a == "--private" {
             private = true;
-        } else if !a.starts_with("--") {
+        } else if after_sep || !a.starts_with("--") {
             url = Some(a);
         }
     }
@@ -66,7 +84,7 @@ fn main() {
         if !private {
             let _mutex = CreateMutexW(None, false, &tag); // sengaja dibiarkan hidup sampai proses selesai
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                hand_over(&tag, url);
+                hand_over(&dir, &tag, url);
                 return;
             }
         }
@@ -92,15 +110,18 @@ fn process_image(pid: u32) -> Option<PathBuf> {
 }
 
 fn same_velora_image(pid: u32) -> bool {
-    let Some(theirs) = process_image(pid) else { return false };
-    let Some(ours) = process_image(unsafe { GetCurrentProcessId() }) else { return false };
-    match (theirs.file_name(), ours.file_name()) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
+    let mine = unsafe { GetCurrentProcessId() };
+    if pid == 0 || pid == mine {
+        return false;
     }
+    let Some(theirs) = process_image(pid) else { return false };
+    let Some(ours) = process_image(mine) else { return false };
+    let a = std::fs::canonicalize(&theirs).unwrap_or(theirs);
+    let b = std::fs::canonicalize(&ours).unwrap_or(ours);
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-/// Hanya instance Velora lain yang boleh menitipkan URL lewat WM_COPYDATA.
+/// Hanya instance Velora lain dengan path biner identik yang boleh menitipkan URL lewat WM_COPYDATA.
 fn copydata_sender_ok(sender: HWND) -> bool {
     if sender.is_invalid() {
         return false;
@@ -110,8 +131,30 @@ fn copydata_sender_ok(sender: HWND) -> bool {
     pid != 0 && same_velora_image(pid)
 }
 
+/// Saring payload IPC agar hanya URL web atau dokumen lokal aman yang boleh dibuka dari proses luar.
+fn ipc_url_allowed(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 4096 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return Some(s.to_string());
+    }
+    if s.starts_with(r"\\") {
+        return None;
+    }
+    let p = std::path::Path::new(s);
+    let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    let ok_ext = matches!(
+        ext.as_deref(),
+        Some("htm" | "html" | "xhtml" | "shtml" | "pdf" | "svg" | "webp" | "png" | "jpg" | "jpeg")
+    );
+    (ok_ext && p.is_file()).then(|| s.to_string())
+}
+
 /// Serahkan alamat ke jendela yang sudah terbuka.
-unsafe fn hand_over(tag: &HSTRING, url: Option<String>) {
+unsafe fn hand_over(dir: &std::path::Path, tag: &HSTRING, url: Option<String>) {
     let mut after = None;
     while let Ok(hwnd) = FindWindowExW(None, after, CLASS, PCWSTR::null()) {
         after = Some(hwnd);
@@ -123,6 +166,12 @@ unsafe fn hand_over(tag: &HSTRING, url: Option<String>) {
         }
         let _ = SetForegroundWindow(hwnd);
         if let Some(u) = &url {
+            let tok = std::fs::read_to_string(dir.join(IPC_TOKEN_FILE)).unwrap_or_default();
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return;
+            }
+            let payload = format!("{tok}\n{u}");
             // Buat jendela message-only sementara agar `wParam` membawa HWND valid milik proses Velora pengirim
             // sehingga verifikasi `copydata_sender_ok` di proses penerima lolos.
             let sender = CreateWindowExW(
@@ -140,7 +189,7 @@ unsafe fn hand_over(tag: &HSTRING, url: Option<String>) {
                 None,
             )
             .unwrap_or_default();
-            let c = COPYDATASTRUCT { dwData: COPY_ID, cbData: u.len() as u32, lpData: u.as_ptr() as *mut _ };
+            let c = COPYDATASTRUCT { dwData: COPY_ID, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };
             SendMessageW(hwnd, WM_COPYDATA, Some(WPARAM(sender.0 as usize)), Some(LPARAM(&c as *const _ as isize)));
             if !sender.is_invalid() {
                 let _ = DestroyWindow(sender);
@@ -178,8 +227,14 @@ pub unsafe fn frame_mode(hwnd: HWND, dark: bool, bar: u32) {
 }
 
 unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -> windows::core::Result<()> {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
     gfx::startup();
+    let tok_path = dir.join(IPC_TOKEN_FILE);
+    if !private {
+        let tok = google::random_hex(16);
+        let _ = std::fs::write(&tok_path, &tok);
+        IPC_TOKEN.with_borrow_mut(|t| *t = tok);
+    }
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
     let base = WNDCLASSW {
         hInstance: inst,
@@ -204,6 +259,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     DragAcceptFiles(hwnd, true);
     if !private {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
+        PROP_TAG.with_borrow_mut(|slot| *slot = Some(tag.clone()));
     }
     let edit = CreateWindowExW(
         WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
@@ -254,6 +310,9 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+    if !private {
+        let _ = std::fs::remove_file(&tok_path);
     }
     Ok(())
 }
@@ -398,13 +457,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => Ev::Tick,
         }),
         WM_SETTINGCHANGE => dispatch(Ev::Theme),
-        WM_NCCALCSIZE if wp.0 != 0 => {
+        WM_NCCALCSIZE if wp.0 != 0 && lp.0 != 0 => {
             // Bingkai kiri, kanan, dan bawah tetap milik Windows; bagian atas dipakai bar tab.
-            let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
-            let top = p.rgrc[0].top;
+            // Pakai raw pointer tanpa `&mut` lintas `DefWindowProcW` agar tidak terjadi aliasing UB.
+            let p = lp.0 as *mut NCCALCSIZE_PARAMS;
+            let top = (*p).rgrc[0].top;
             let r = DefWindowProcW(hwnd, msg, wp, lp);
             let framed = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-            p.rgrc[0].top = top + if framed && IsZoomed(hwnd).as_bool() { frame_px(hwnd) } else { 0 };
+            (*p).rgrc[0].top = top + if framed && IsZoomed(hwnd).as_bool() { frame_px(hwnd) } else { 0 };
             return r;
         }
         WM_NCHITTEST => {
@@ -485,25 +545,37 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let c = &*(lp.0 as *const COPYDATASTRUCT);
                 if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
                     let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
-                    app::post(Ev::Go(String::from_utf8_lossy(b).into_owned()));
+                    let raw = String::from_utf8_lossy(b);
+                    if let Some((tok, rest)) = raw.split_once('\n') {
+                        let tok_ok = IPC_TOKEN.with_borrow(|expected| !expected.is_empty() && expected == tok);
+                        if tok_ok {
+                            if let Some(clean) = ipc_url_allowed(rest) {
+                                app::post(Ev::Go(clean));
+                            }
+                        }
+                    }
                 }
             }
             return LRESULT(1);
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wp.0 as _);
-            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            let n = DragQueryFileW(hdrop, u32::MAX, None).min(16);
             for i in 0..n {
                 let len = DragQueryFileW(hdrop, i, None);
                 if len > 0 && len < 4096 {
                     let mut buf = vec![0u16; len as usize + 1];
                     let got = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
-                    let p = PathBuf::from(String::from_utf16_lossy(&buf[..got]));
+                    let s = String::from_utf16_lossy(&buf[..got]);
+                    if s.starts_with(r"\\") {
+                        continue;
+                    }
+                    let p = PathBuf::from(&s);
                     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("crx")) {
                         app::post(Ev::Ext(app::ExtEv::InstallCrxFile(p)));
                         break;
                     } else if p.is_file() {
-                        app::post(Ev::Go(p.to_string_lossy().into_owned()));
+                        app::post(Ev::Go(s));
                     }
                 }
             }
@@ -512,6 +584,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ENDSESSION => dispatch(Ev::Save),
         WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
+            if let Some(tag) = PROP_TAG.with_borrow_mut(|slot| slot.take()) {
+                let _ = RemovePropW(hwnd, &tag);
+            }
             let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
             drop(app);
             PostQuitMessage(0);
@@ -707,8 +782,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copydata_sender_valid_untuk_jendela_sendiri_dan_tolak_null() {
+    fn copydata_tolak_null_self_spoof_dan_skema_berbahaya() {
         assert!(!copydata_sender_ok(HWND(std::ptr::null_mut())));
+        // Jendela milik proses sendiri harus ditolak agar proses luar tidak bisa memalsukan wParam = hwnd penerima.
         let sender = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -726,9 +802,14 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(copydata_sender_ok(sender));
+        assert!(!copydata_sender_ok(sender));
         unsafe {
             let _ = DestroyWindow(sender);
         }
+        assert_eq!(ipc_url_allowed("https://example.com/a?b=1").as_deref(), Some("https://example.com/a?b=1"));
+        assert!(ipc_url_allowed("velora://settings").is_none());
+        assert!(ipc_url_allowed("file:///C:/Windows/win.ini").is_none());
+        assert!(ipc_url_allowed(r"\\attacker\share\x.html").is_none());
+        assert!(ipc_url_allowed("https://example.com/\r\nX").is_none());
     }
 }

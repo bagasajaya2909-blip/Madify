@@ -1,16 +1,15 @@
 //! Pembaruan: baca rilis terbaru di GitHub, unduh installernya, dan cocokkan sidik SHA-256.
 //! Jika Velora yang sedang berjalan sudah ditandatangani Authenticode, installer baru wajib lolos WinVerifyTrust.
 //! Alamat repo diambil dari `repository` di Cargo.toml.
-use crate::google::{http, http_max, random_hex, sha256};
-use std::io::Read;
+use crate::google::{http, http_max, random_hex, sha256, sha256_reader};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Security::WinTrust::{
-    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
-    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
+    WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 
 #[derive(Clone)]
@@ -63,10 +62,9 @@ pub fn authenticode_ok(path: &Path) -> bool {
     let mut data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
         dwUnionChoice: WTD_CHOICE_FILE,
         dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
         ..Default::default()
     };
     data.Anonymous.pFile = &mut file;
@@ -151,12 +149,15 @@ pub fn launch_verified(file: &Path, expected_sha: &str, current_exe: &Path) -> R
         .share_mode(FILE_SHARE_READ)
         .open(file)
         .map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    locked.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    if !is_pe(&raw) {
+    let meta_len = locked.metadata().map_err(|e| e.to_string())?.len();
+    if meta_len > MAX_INSTALLER as u64 {
+        return Err("terlalu besar".into());
+    }
+    let (digest, total, head) = sha256_reader(&mut locked, MAX_INSTALLER)?;
+    if total < 2 || !is_pe(&head) {
         return Err("PE".into());
     }
-    let got: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if !ct_eq_hex(&got, expected_sha) {
         return Err("SHA-256".into());
     }

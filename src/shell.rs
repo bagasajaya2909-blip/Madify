@@ -30,7 +30,7 @@ pub fn is_default() -> bool {
 /// Daftarkan Velora sebagai browser, khusus pengguna ini. Uninstaller menghapus kunci yang sama.
 fn register(exe: &Path) -> windows::core::Result<()> {
     let exe = exe.display();
-    let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" \"%1\""));
+    let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" -- \"%1\""));
     let prog = format!("Software\\Classes\\{PROG}");
     let caps = format!("{CLIENT}\\Capabilities");
     let mut all: Vec<(String, &str, String)> = vec![
@@ -61,7 +61,10 @@ fn register(exe: &Path) -> windows::core::Result<()> {
 /// Windows hanya mengizinkan pengguna sendiri yang memilih, jadi halaman pengaturannya dibuka.
 pub fn ask_default() -> windows::core::Result<()> {
     register(&std::env::current_exe()?)?;
-    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Velora"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    let h = unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Velora"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if (h.0 as isize) <= 32 {
+        return Err(windows::core::Error::from_thread());
+    }
     Ok(())
 }
 
@@ -163,17 +166,23 @@ pub fn bookmarks_to_html(marks: &[Bookmark]) -> String {
 
 /// Berkas bookmark dari browser Chromium di komputer ini: nama browser dan profilnya.
 pub fn sources() -> Vec<(String, PathBuf)> {
-    let env = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_default());
+    let env = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
     let (local, roam) = (env("LOCALAPPDATA"), env("APPDATA"));
+    let mut roots: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(local) = local {
+        roots.extend([
+            ("Chrome", local.join("Google\\Chrome\\User Data")),
+            ("Edge", local.join("Microsoft\\Edge\\User Data")),
+            ("Brave", local.join("BraveSoftware\\Brave-Browser\\User Data")),
+            ("Vivaldi", local.join("Vivaldi\\User Data")),
+            ("Chromium", local.join("Chromium\\User Data")),
+        ]);
+    }
+    if let Some(roam) = roam {
+        roots.push(("Opera", roam.join("Opera Software\\Opera Stable")));
+    }
     let mut out = vec![];
-    for (name, root) in [
-        ("Chrome", local.join("Google\\Chrome\\User Data")),
-        ("Edge", local.join("Microsoft\\Edge\\User Data")),
-        ("Brave", local.join("BraveSoftware\\Brave-Browser\\User Data")),
-        ("Vivaldi", local.join("Vivaldi\\User Data")),
-        ("Chromium", local.join("Chromium\\User Data")),
-        ("Opera", roam.join("Opera Software\\Opera Stable")),
-    ] {
+    for (name, root) in roots {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).collect();
         dirs.push(root);
         dirs.sort();
@@ -310,13 +319,28 @@ pub fn read_html(raw: &[u8]) -> Vec<Bookmark> {
             pos = after_a;
             continue;
         }
-        let Some(gt_rel) = text[after_a..].find('>') else {
+        // Cari '>' penutup tag <a ...> sambil menghormati tanda kutip atribut.
+        let mut quote: Option<u8> = None;
+        let mut gt_pos = None;
+        for (idx, &b) in text.as_bytes()[after_a..].iter().enumerate() {
+            match quote {
+                Some(q) if b == q => quote = None,
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    gt_pos = Some(after_a + idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(gt_abs) = gt_pos else {
             break;
         };
-        let attrs = &text[after_a..after_a + gt_rel];
-        let body_start = after_a + gt_rel + 1;
+        let attrs = &text[after_a..gt_abs];
+        let body_start = gt_abs + 1;
         let Some(end_rel) = lower[body_start..].find("</a>") else {
-            break;
+            pos = body_start;
+            continue;
         };
         let raw_title = &text[body_start..body_start + end_rel];
         pos = body_start + end_rel + 4;
@@ -336,12 +360,21 @@ pub fn read_html(raw: &[u8]) -> Vec<Bookmark> {
     out
 }
 
+fn read_capped(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = f.take((max_bytes + 1) as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    (buf.len() <= max_bytes).then_some(buf)
+}
+
 /// Baca `session.startup_urls` dari berkas `Preferences` JSON di folder profil Chromium yang sama.
 pub fn read_chrome_startup(bookmarks_file: &Path) -> Vec<Bookmark> {
     let Some(prefs_path) = bookmarks_file.parent().map(|p| p.join("Preferences")) else {
         return Vec::new();
     };
-    let Ok(raw) = std::fs::read(&prefs_path) else {
+    let Some(raw) = read_capped(&prefs_path, 32 * 1024 * 1024) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
@@ -368,7 +401,7 @@ pub fn read_chrome_startup(bookmarks_file: &Path) -> Vec<Bookmark> {
 /// Baca berkas bookmark secara otomatis: JSON Chromium (`Bookmarks`) + `startup_urls` dari `Preferences`,
 /// atau Netscape HTML (`bookmarks.html`). URL duplikat disaring.
 pub fn read_any(path: &Path) -> Option<Vec<Bookmark>> {
-    let raw = std::fs::read(path).ok()?;
+    let raw = read_capped(path, 32 * 1024 * 1024)?;
     let trimmed = raw
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(&raw)

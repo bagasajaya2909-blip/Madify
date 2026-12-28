@@ -381,12 +381,22 @@ fn json(file: &Path) -> Option<Value> {
     serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).ok()
 }
 
+fn valid_locale(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && is_safe_slot(s)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Teks manifest; `__MSG_nama__` diambil dari folder bahasa ekstensi.
 fn text(dir: &Path, m: &Value, s: &str) -> String {
     let Some(key) = s.strip_prefix("__MSG_").and_then(|s| s.strip_suffix("__")) else { return s.into() };
     let code = crate::lang::code().replace('-', "_");
-    let own = m["default_locale"].as_str().unwrap_or("en");
+    let own = m["default_locale"].as_str().filter(|l| valid_locale(l)).unwrap_or("en");
     for l in [code.as_str(), code.split('_').next().unwrap_or("en"), own, "en"] {
+        if !valid_locale(l) {
+            continue;
+        }
         let Some(v) = json(&dir.join("_locales").join(l).join("messages.json")) else { continue };
         let hit = v.as_object().and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)));
         if let Some(t) = hit.and_then(|(_, v)| v["message"].as_str()) {
@@ -492,8 +502,8 @@ pub fn fetch(dir: &Path, id: &str) -> Result<Info, String> {
     unpack(dir, id, key, zip)
 }
 
-/// Ambil path entri dari satu baris keluaran `tar -tvf` (mendukung format bsdtar Windows & GNU tar).
-fn tar_entry_path(line: &str) -> Option<&str> {
+/// Ambil ukuran (byte) & path entri dari satu baris keluaran `tar -tvf` (bsdtar Windows & GNU tar).
+fn tar_entry_info(line: &str) -> Option<(u64, &str)> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() {
         return None;
@@ -502,12 +512,17 @@ fn tar_entry_path(line: &str) -> Option<&str> {
     let mut iter = trimmed.split_whitespace();
     let _mode = iter.next()?;
     let col1 = iter.next()?;
-    let _col2 = iter.next()?;
+    let col2 = iter.next()?;
     let col3 = iter.next()?;
+    let col4 = iter.next();
     // GNU tar: mode owner/group size YYYY-MM-DD HH:MM path (6 kolom).
-    if col1.contains('/') && col3.contains('-') && col3.len() == 10 {
+    let size = if col1.contains('/') && col3.contains('-') && col3.len() == 10 {
         skip_cols = 5;
-    }
+        col2.parse::<u64>().unwrap_or(0)
+    } else {
+        // bsdtar Windows: mode links owner group size Month Day Time/Year path (9 kolom).
+        col4.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    };
     let mut idx = 0usize;
     let mut in_ws = false;
     let mut seen = 0usize;
@@ -526,23 +541,35 @@ fn tar_entry_path(line: &str) -> Option<&str> {
     if seen < skip_cols {
         return None;
     }
-    Some(&trimmed[idx..])
+    Some((size, &trimmed[idx..]))
 }
 
-/// Tolak arsip bila berisi path absolut, komponen `..`, atau symlink/hardlink.
+/// Tolak arsip bila berisi path absolut, komponen `..`, symlink/hardlink, atau decompression bomb.
 fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 10_000;
+    const MAX_UNPACKED_BYTES: u64 = 150 * 1024 * 1024;
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
     for raw_line in listing.lines() {
         let line = raw_line.trim_start();
         if line.is_empty() {
             continue;
         }
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
         let mode_ch = line.chars().next().unwrap_or('\0');
         if matches!(mode_ch, 'l' | 'h' | 'L' | 'H') {
             return Err(tr("Paket ekstensinya rusak.").to_string());
         }
-        let Some(entry_path) = tar_entry_path(line) else {
+        let Some((sz, entry_path)) = tar_entry_info(line) else {
             return Err(tr("Paket ekstensinya rusak.").to_string());
         };
+        total_bytes = total_bytes.saturating_add(sz);
+        if total_bytes > MAX_UNPACKED_BYTES {
+            return Err(tr("Paket ekstensinya rusak.").to_string());
+        }
         if entry_path.is_empty()
             || entry_path.starts_with('/')
             || entry_path.starts_with('\\')
@@ -589,33 +616,35 @@ fn unpack(dir: &Path, id: &str, key: &[u8], zip: &[u8]) -> Result<Info, String> 
         return Err(tr("Paket ekstensinya rusak.").to_string());
     }
     let e = |e: std::io::Error| e.to_string();
-    let new = dir.join("ekstensi").join(format!("{id}.baru"));
+    let ext_root = dir.join("ekstensi");
+    let new = ext_root.join(format!("{id}.baru"));
     if new.exists() {
         std::fs::remove_dir_all(&new).map_err(e)?;
     }
     std::fs::create_dir_all(&new).map_err(e)?;
+    let archive = ext_root.join(format!("{id}.paket.zip"));
     let out = (|| {
-        let file = new.join("paket.zip");
-        std::fs::write(&file, zip).map_err(e)?;
+        std::fs::write(&archive, zip).map_err(e)?;
         // tar bawaan Windows membaca ZIP dan menolak nama berkas yang keluar dari folder tujuan.
-        let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\tar.exe");
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let tar = sys_root.join("System32\\tar.exe");
         let list = std::process::Command::new(&tar)
             .arg("-tvf")
-            .arg(&file)
+            .arg(&archive)
             .creation_flags(0x0800_0000)
             .output()
             .map_err(e)?;
         if !list.status.success() {
-            let _ = std::fs::remove_file(&file);
             return Err(tr("Paket ekstensinya rusak.").to_string());
         }
         let listing = String::from_utf8_lossy(&list.stdout);
         if validate_tar_listing(&listing).is_err() {
-            let _ = std::fs::remove_file(&file);
             return Err(tr("Paket ekstensinya rusak.").to_string());
         }
-        let run = std::process::Command::new(&tar).arg("-xf").arg(&file).arg("-C").arg(&new).creation_flags(0x0800_0000).output().map_err(e)?;
-        std::fs::remove_file(&file).map_err(e)?;
+        let run = std::process::Command::new(&tar).arg("-xf").arg(&archive).arg("-C").arg(&new).creation_flags(0x0800_0000).output().map_err(e)?;
         if !run.status.success() {
             return Err(tr("Paket ekstensinya rusak.").to_string());
         }
@@ -624,15 +653,16 @@ fn unpack(dir: &Path, id: &str, key: &[u8], zip: &[u8]) -> Result<Info, String> 
         let _ = std::fs::remove_dir_all(new.join("_metadata"));
         let info = read(&new)?;
         // Dengan kunci aslinya, id ekstensi sama seperti di Chrome.
-        let file = new.join("manifest.json");
-        let mut m = json(&file).unwrap_or_default();
+        let manifest_path = new.join("manifest.json");
+        let mut m = json(&manifest_path).ok_or_else(|| tr("Paket ekstensinya rusak.").to_string())?;
         m["key"] = b64(key).into();
         if let Some(o) = m.as_object_mut() {
             o.remove("update_url");
         }
-        std::fs::write(&file, m.to_string()).map_err(e)?;
+        std::fs::write(&manifest_path, m.to_string()).map_err(e)?;
         Ok(info)
     })();
+    let _ = std::fs::remove_file(&archive);
     if out.is_err() {
         let _ = std::fs::remove_dir_all(&new);
     }
@@ -678,18 +708,20 @@ fn offered(xml: &str) -> Option<&str> {
 
 /// Baca berkas `.crx` lokal, verifikasi tanda tangan CRX3, lalu siapkan di `<id>.baru`.
 pub fn fetch_file(dir: &Path, path: &Path) -> Result<(String, Info), String> {
+    use std::io::Read;
     let bad = || tr("Paket ekstensinya rusak.").to_string();
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() as usize > MAX {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    f.take((MAX + 1) as u64).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    if raw.len() > MAX {
         return Err(bad());
     }
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let (id, key, zip) = split(&raw, None).ok_or_else(bad)?;
     let info = unpack(dir, &id, key, zip)?;
     Ok((id, info))
 }
 
-fn copy_tree(src: &Path, dst: &Path, depth: u32) -> std::io::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, depth: u32, budget_files: &mut usize, budget_bytes: &mut u64) -> std::io::Result<()> {
     if depth > 32 {
         return Ok(());
     }
@@ -700,15 +732,31 @@ fn copy_tree(src: &Path, dst: &Path, depth: u32) -> std::io::Result<()> {
         if name == "_metadata" || name == ".git" {
             continue;
         }
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
             continue;
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                continue;
+            }
+        }
+        if *budget_files == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "terlalu banyak berkas"));
+        }
+        *budget_files -= 1;
         let target = dst.join(&name);
-        if ft.is_dir() {
-            copy_tree(&entry.path(), &target, depth + 1)?;
-        } else if ft.is_file() {
-            std::fs::copy(entry.path(), target)?;
+        if meta.is_dir() {
+            copy_tree(&path, &target, depth + 1, budget_files, budget_bytes)?;
+        } else if meta.is_file() {
+            if meta.len() > *budget_bytes {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ukuran folder ekstensi terlalu besar"));
+            }
+            *budget_bytes -= meta.len();
+            std::fs::copy(&path, target)?;
         }
     }
     Ok(())
@@ -725,7 +773,9 @@ pub fn stage_folder(dir: &Path, src: &Path, slot: &str) -> Result<Info, String> 
     if new.exists() {
         std::fs::remove_dir_all(&new).map_err(e)?;
     }
-    let res = copy_tree(src, &new, 0).map_err(e).and_then(|_| {
+    let mut files = 10_000usize;
+    let mut bytes = 150 * 1024 * 1024u64;
+    let res = copy_tree(src, &new, 0, &mut files, &mut bytes).map_err(e).and_then(|_| {
         let info = read(&new)?;
         swap(dir, slot).map_err(e)?;
         Ok(info)
@@ -770,6 +820,9 @@ fn is_newer_version(offered: &str, current: &str) -> bool {
 /// Siapkan versi baru sebuah ekstensi; dipakai saat Madify dibuka berikutnya.
 /// Bila versi baru meminta izin tambahan, paket tetap disimpan di `.baru` untuk diminta persetujuan pengguna.
 pub fn refresh(dir: &Path, id: &str, now: &Info) -> Refresh {
+    if parse_version_parts(&now.version).is_none() {
+        return Refresh::None;
+    }
     let ask = address(id, &format!("%26v%3D{}", now.version), "updatecheck");
     let Ok(raw) = http_max("GET", &ask, "", &[], 1_000_000) else { return Refresh::None };
     let xml = String::from_utf8_lossy(&raw);

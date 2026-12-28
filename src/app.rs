@@ -202,6 +202,8 @@ pub enum Ev {
     MemDiscard(usize),
     /// Lepas 1 tab latar dari RAM (0 MB, judul & ikon tetap di tab bar).
     DiscardTab(u64),
+    /// Renderer WebView2 untuk tab ini berhenti mendadak (OOM/crash): pulihkan agar tidak macet putih kosong.
+    TabCrashed(u64),
     Ext(ExtEv),
     ExtMsg,
     /// Cari di halaman & filter riwayat/bookmark.
@@ -543,7 +545,12 @@ pub struct App {
     sugg: Vec<Bookmark>,
     sugg_sel: i32,
     sugg_gen: u64,
+    sugg_gen_shared: std::sync::Arc<std::sync::atomic::AtomicU64>,
     sugg_rx: Option<std::sync::mpsc::Receiver<(u64, String, Vec<String>)>>,
+    last_edit_rect: RECT,
+    last_find_rect: RECT,
+    last_title: String,
+    last_split_bounds: Option<(u64, RECT, u64, RECT)>,
     /// Tooltip tab saat kursor diarahkan ke tab (id tab, kotak tab).
     pub(super) tab_tip: Option<(u64, RECT)>,
     minimized: bool,
@@ -849,7 +856,12 @@ impl App {
             sugg: vec![],
             sugg_sel: -1,
             sugg_gen: 0,
+            sugg_gen_shared: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sugg_rx: None,
+            last_edit_rect: RECT::default(),
+            last_find_rect: RECT::default(),
+            last_title: String::new(),
+            last_split_bounds: None,
             tab_tip: None,
             minimized: false,
             min_at: None,
@@ -1512,12 +1524,14 @@ impl App {
         }
         let i = self.add_tab(&clean, "");
         self.tabs[i].burn = burn;
-        // Letakkan di sebelah tab aktif, seperti browser lain.
+        let id = self.tabs[i].id;
+        // Tab baru di kanan tab aktif, tetapi tidak pernah menyisip di antara tab pin.
         let t = self.tabs.remove(i);
         self.session_dirty = true;
-        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
-        self.tabs.insert(at, t);
-        self.activate(at);
+        let at = insert_new_tab_at(self.active, self.tabs.iter().map(|tab| tab.pinned));
+        self.tabs.insert(at.min(self.tabs.len()), t);
+        self.reorder();
+        self.activate(self.index(id).unwrap_or(0));
     }
 
     fn navigate(&mut self, url: &str) {
@@ -2071,6 +2085,9 @@ impl App {
             group: 0,
         };
         self.workspaces[ws_idx].session.tabs.push(saved);
+        if self.tabs.len() == 1 {
+            self.add_tab("velora://home", "");
+        }
         self.close(i, true);
         self.session_dirty = true;
         self.save_all();
@@ -2158,7 +2175,9 @@ impl App {
             loaded += 1;
             if !self.icons.contains_key(h) {
                 if let Some(img) = Image::from_file(&store::icon_file(&self.dir, h)) {
-                    self.icons.insert(h.to_string(), Rc::new(img));
+                    let key = h.to_string();
+                    self.icons.insert(key.clone(), Rc::new(img));
+                    self.icon_order.push_back(key);
                 }
             }
         }
@@ -2185,6 +2204,7 @@ impl App {
 
     fn handle(&mut self, ev: Ev) {
         let mut paint = true;
+        let skip_sync = matches!(ev, Ev::Anim | Ev::PopMove(..) | Ev::DlTick);
         match ev {
             Ev::EnvReady(Ok(env)) => {
                 self.env_creating = false;
@@ -2217,6 +2237,20 @@ impl App {
                         self.modals.push(Modal::Msg(tr("Mesin web berhenti berulang kali. Tab dikembalikan ke home page.").into()));
                     } else {
                         self.entered_page();
+                    }
+                }
+            }
+            Ev::TabCrashed(id) => {
+                if let Some(i) = self.index(id) {
+                    let is_visible = i == self.active
+                        || self.split_active().is_some_and(|(l, r, _)| i == l || i == r);
+                    self.tabs[i].loading = false;
+                    self.tabs[i].shown = false;
+                    self.tabs[i].view = None;
+                    self.tabs[i].creating = false;
+                    if is_visible && self.tabs[i].page == Page::Web {
+                        // Bangun ulang WebView2 baru untuk tab aktif yang renderer-nya crash agar tidak blank putih.
+                        self.ensure_view(i);
                     }
                 }
             }
@@ -2345,9 +2379,18 @@ impl App {
                 }
             }
             Ev::OpenTab(id, u) => {
-                // Tautan dari Tab Bara tetap di Tab Bara, dengan sisa waktu yang sama.
-                let burn = self.index(id).and_then(|i| self.tabs[i].burn);
-                self.open_with(&u, burn);
+                // Tolak skema internal/lokal bila berasal dari halaman web (`id != 0`).
+                let low = u.trim().to_ascii_lowercase();
+                let allowed = id == 0
+                    || low.is_empty()
+                    || low == "about:blank"
+                    || low.starts_with("http://")
+                    || low.starts_with("https://");
+                if allowed {
+                    // Tautan dari Tab Bara tetap di Tab Bara, dengan sisa waktu yang sama.
+                    let burn = self.index(id).and_then(|i| self.tabs[i].burn);
+                    self.open_with(&u, burn);
+                }
             }
             Ev::CloseTab(engine::POP_ID) => self.ext_pop = None,
             Ev::CloseTab(id) => {
@@ -2797,6 +2840,7 @@ impl App {
                     self.sugg.truncate(7);
                 }
                 self.sugg_gen = self.sugg_gen.wrapping_add(1);
+                self.sugg_gen_shared.store(self.sugg_gen, std::sync::atomic::Ordering::Release);
                 let qt = q.trim();
                 let low = qt.to_ascii_lowercase();
                 let want_live = !self.private
@@ -2810,6 +2854,7 @@ impl App {
                     && !qt.contains('.');
                 if want_live {
                     let gen = self.sugg_gen;
+                    let shared_gen = self.sugg_gen_shared.clone();
                     let q_owned = q.clone();
                     let eng = self.set.engine;
                     let hwnd = self.hwnd.0 as isize;
@@ -2817,7 +2862,14 @@ impl App {
                     self.sugg_rx = Some(rx);
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(180));
+                        // Batalkan segera sebelum membuka koneksi HTTPS bila pengguna masih mengetik.
+                        if shared_gen.load(std::sync::atomic::Ordering::Acquire) != gen {
+                            return;
+                        }
                         let items = store::fetch_search_suggestions(&q_owned, eng);
+                        if shared_gen.load(std::sync::atomic::Ordering::Acquire) != gen {
+                            return;
+                        }
                         if !items.is_empty() && tx.send((gen, q_owned, items)).is_ok() {
                             let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
                         }
@@ -3053,6 +3105,7 @@ impl App {
             Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::PickImportBookmarks => self.modals.push(Modal::PickImportBookmarks),
             Ev::ForceQuit => {
+                self.stop_dls_for_exit();
                 self.vpn.stop();
                 self.maybe_auto_clean_cache();
                 self.flush_history_sync();
@@ -3249,7 +3302,9 @@ impl App {
             }
             Ev::VpnOpenProxy => self.modals.push(Modal::VpnProxy),
         }
-        self.sync();
+        if !skip_sync {
+            self.sync();
+        }
         self.drive();
         if paint {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -3691,18 +3746,44 @@ impl App {
         let split_pair = self.split_active().map(|(l, r, _)| (l, r));
         let is_visible_idx = |idx: usize| idx == self.active || split_pair.is_some_and(|(l, r)| idx == l || idx == r);
         let deep_min = self.minimized && self.min_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(60));
+        // Kumpulkan domain induk (mis. google.com) dari tab yang sedang aktif tampil:
+        // dengan `--process-per-site`, memanggil TrySuspend() pada tab latar yang berbagi domain induk
+        // bisa ikut membekukan tab aktif menjadi layar putih kosong!
+        let root_domain = |url: &str| -> String {
+            let h = host_of(url);
+            let mut it = h.rsplit('.');
+            match (it.next(), it.next()) {
+                (Some(a), Some(b)) => format!("{b}.{a}").to_ascii_lowercase(),
+                _ => h.to_ascii_lowercase(),
+            }
+        };
+        let mut active_roots: Vec<String> = Vec::new();
+        if !deep_min {
+            for (i, t) in self.tabs.iter().enumerate() {
+                if is_visible_idx(i) && t.page == Page::Web {
+                    let r = root_domain(&t.url);
+                    if !r.is_empty() && !active_roots.contains(&r) {
+                        active_roots.push(r);
+                    }
+                }
+            }
+        }
         let mut newly_slept = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if (!deep_min && t.shown) || t.audio || t.pip || t.downloads > 0 || t.loading {
                 t.seen = Instant::now();
                 continue;
             }
+            let shares_visible_site = !deep_min && {
+                let r = root_domain(&t.url);
+                !r.is_empty() && active_roots.contains(&r)
+            };
             let idle = t.seen.elapsed();
             let Some(v) = &mut t.view else { continue };
             if t.pinned {
                 // Tab tersemat tidak pernah dilepas (discard) diam-diam; bila sleep_pinned aktif atau diminimize lama, boleh ditidurkan (TrySuspend, tanpa reload).
                 if deep_min || idle >= sleep {
-                    if (deep_min || self.set.sleep_pinned) && !v.is_suspended() {
+                    if !shares_visible_site && (deep_min || self.set.sleep_pinned) && !v.is_suspended() {
                         v.suspend();
                         newly_slept = true;
                         changed = true;
@@ -3715,7 +3796,7 @@ impl App {
                 }
                 continue;
             }
-            if !v.is_suspended() && (deep_min || idle >= sleep) {
+            if !shares_visible_site && !v.is_suspended() && (deep_min || idle >= sleep) {
                 v.suspend();
                 newly_slept = true;
                 changed = true;
@@ -3898,6 +3979,14 @@ impl App {
         let (active, min, intro) = (self.active, self.minimized, self.intro.is_some());
         let split_pair = self.split_active();
         let split_bounds = self.split_rects(self.content);
+        let cur_split_key = match (split_pair, split_bounds) {
+            (Some((li, ri, _)), Some((lr, _, rr))) => Some((self.tabs[li].id, lr, self.tabs[ri].id, rr)),
+            _ => None,
+        };
+        let split_changed = cur_split_key != self.last_split_bounds;
+        if split_changed {
+            self.last_split_bounds = cur_split_key;
+        }
         for (i, t) in self.tabs.iter_mut().enumerate() {
             let target_rect = match (split_pair, split_bounds) {
                 (Some((li, _, _)), Some((lr, _, _))) if i == li => Some(lr),
@@ -3908,7 +3997,7 @@ impl App {
             let on = target_rect.is_some() && t.page == Page::Web && !min && !intro && t.err.is_none();
             let Some(v) = &mut t.view else { continue };
             if let Some(b) = target_rect.filter(|_| on) {
-                if resized || !t.shown || split_pair.is_some() {
+                if resized || !t.shown || split_changed {
                     v.bounds(b);
                 }
             }
@@ -3924,9 +4013,13 @@ impl App {
         }
         let o = self.omni_rect(r.right);
         let h = self.s(19);
-        let (x, w) = (o.left + self.s(34), o.right - o.left - self.s(72) - self.offer_w);
+        let (x, w) = (o.left + self.s(34), (o.right - o.left - self.s(72) - self.offer_w).max(0));
+        let edit_r = rect(x, o.top + (o.bottom - o.top - h) / 2, w, h);
         unsafe {
-            let _ = SetWindowPos(self.edit, None, x, o.top + (o.bottom - o.top - h) / 2, w.max(0), h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if edit_r != self.last_edit_rect {
+                let _ = SetWindowPos(self.edit, None, edit_r.left, edit_r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.last_edit_rect = edit_r;
+            }
             let want = !self.bar_hidden();
             if IsWindowVisible(self.edit).as_bool() != want && !min {
                 let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
@@ -3946,7 +4039,10 @@ impl App {
                 None
             };
             if let Some(fr) = find_rect {
-                let _ = SetWindowPos(self.find_edit, None, fr.left, fr.top, (fr.right - fr.left).max(0), (fr.bottom - fr.top).max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+                if fr != self.last_find_rect {
+                    let _ = SetWindowPos(self.find_edit, None, fr.left, fr.top, (fr.right - fr.left).max(0), (fr.bottom - fr.top).max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+                    self.last_find_rect = fr;
+                }
                 if !IsWindowVisible(self.find_edit).as_bool() && !min {
                     let text = if self.find_bar_visible() { self.find_term.clone() } else { self.list_filter.clone() };
                     self.set_find_edit(&text);
@@ -3957,18 +4053,32 @@ impl App {
             }
         }
         let t = &self.tabs[active];
-        let now = (t.id, t.address().to_string());
-        if now != self.shown_url && !(self.typed && now.0 == self.shown_url.0) {
-            self.set_edit(&now.1);
-            self.shown_url = now;
+        let addr = t.address();
+        if (t.id != self.shown_url.0 || addr != self.shown_url.1) && !(self.typed && t.id == self.shown_url.0) {
+            let owned = addr.to_string();
+            self.set_edit(&owned);
+            self.shown_url = (t.id, owned);
         }
-        let title = format!("{} - Velora{}", self.tabs[active].label(), if self.private { " (Privat)" } else { "" });
-        unsafe {
-            let mut buf = [0u16; 512];
-            let n = GetWindowTextW(self.hwnd, &mut buf) as usize;
-            let new: Vec<u16> = title.encode_utf16().take(500).collect();
-            if buf[..n] != new[..] {
-                let _ = SetWindowTextW(self.hwnd, &HSTRING::from_wide(&new));
+        let lbl = self.tabs[active].label();
+        let suffix = if self.private { " - Velora (Privat)" } else { " - Velora" };
+        if self.last_title.len() != lbl.len() + suffix.len()
+            || !self.last_title.starts_with(lbl)
+            || !self.last_title.ends_with(suffix)
+        {
+            self.last_title.clear();
+            self.last_title.push_str(lbl);
+            self.last_title.push_str(suffix);
+            let mut wide = Vec::with_capacity(self.last_title.len().min(500));
+            for ch in self.last_title.chars() {
+                let len = ch.len_utf16();
+                if wide.len() + len > 500 {
+                    break;
+                }
+                let mut tmp = [0u16; 2];
+                wide.extend_from_slice(ch.encode_utf16(&mut tmp));
+            }
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, &HSTRING::from_wide(&wide));
             }
         }
     }
@@ -4131,6 +4241,7 @@ impl App {
         self.drag_start = None;
         self.drag_delta = (0, 0);
         if dragged {
+            self.reorder();
             self.session_dirty = true;
             self.save_all();
             self.focus_content();
@@ -4280,10 +4391,15 @@ impl App {
                 }
                 if let Some(from) = self.index(id) {
                     let from_pinned = self.tabs[from].pinned;
+                    let pin_end = self.tabs.iter().filter(|tab| tab.pinned).count();
                     let target = self.hits.iter().rev().find_map(|(r, h)| match *h {
                         Hit::Tab(other_id) if other_id != id => {
                             let to = self.index(other_id)?;
                             if self.tabs[to].pinned != from_pinned {
+                                return None;
+                            }
+                            // Tab biasa tidak boleh menempati slot tab pin di kiri.
+                            if !from_pinned && to < pin_end {
                                 return None;
                             }
                             let hit_ok = if self.set.side_tabs && !from_pinned {
@@ -4467,8 +4583,18 @@ fn win_text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        EDIT_COLORS.set((COLORREF(0), COLORREF(0), HBRUSH::default()));
+        if !self.edit_brush.is_invalid() {
+            let _ = unsafe { DeleteObject(self.edit_brush.into()) };
+            self.edit_brush = HBRUSH::default();
+        }
+    }
+}
+
 fn when(unix: u64) -> String {
-    let ticks = (unix + 11_644_473_600) * 10_000_000;
+    let ticks = unix.saturating_add(11_644_473_600).saturating_mul(10_000_000);
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
@@ -4478,12 +4604,32 @@ fn when(unix: u64) -> String {
     format!("{} {:02}:{:02}", date(&loc, true), loc.wHour, loc.wMinute)
 }
 
-/// Kelompok hari untuk riwayat (`Hari ini`, `Kemarin`, `Minggu ini`, `Lebih lama`).
-fn history_bucket(unix: u64) -> &'static str {
+/// Indeks tab baru: di kanan tab aktif, tanpa masuk ke blok tab pin di kiri.
+fn insert_new_tab_at(active: usize, pinned: impl IntoIterator<Item = bool>) -> usize {
+    let flags: Vec<bool> = pinned.into_iter().collect();
+    if flags.is_empty() {
+        return 0;
+    }
+    let pin_end = flags.iter().filter(|pinned| **pinned).count();
+    let active = active.min(flags.len() - 1);
+    if flags[active] {
+        pin_end
+    } else {
+        (active + 1).max(pin_end).min(flags.len())
+    }
+}
+
+/// Ambil `(unix_sekarang, detik_berjalan_hari_ini)` sekali sebelum loop agar halaman Riwayat tidak memanggil syscall waktu ribuan kali per frame.
+fn history_time_anchor() -> (u64, u64) {
     let now_s = store::now();
-    let diff = now_s.saturating_sub(unix);
     let today = unsafe { GetLocalTime() };
     let secs_today = today.wHour as u64 * 3600 + today.wMinute as u64 * 60 + today.wSecond as u64;
+    (now_s, secs_today)
+}
+
+/// Kelompok hari untuk riwayat (`Hari ini`, `Kemarin`, `Minggu ini`, `Lebih lama`).
+fn history_bucket_at(unix: u64, now_s: u64, secs_today: u64) -> &'static str {
+    let diff = now_s.saturating_sub(unix);
     if diff <= secs_today {
         "Hari ini"
     } else if diff <= secs_today + 86_400 {
@@ -4576,6 +4722,19 @@ fn pick_import_bookmarks(owner: HWND) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_baru_tidak_masuk_blok_pin() {
+        // [pin, pin, biasa] — tab aktif pin, tab baru harus setelah semua pin.
+        assert_eq!(insert_new_tab_at(0, [true, true, false]), 2);
+        assert_eq!(insert_new_tab_at(1, [true, true, false]), 2);
+        // Tab aktif biasa tetap membuka tab baru di kanannya.
+        assert_eq!(insert_new_tab_at(2, [true, true, false]), 3);
+        assert_eq!(insert_new_tab_at(0, [false, false]), 1);
+        assert_eq!(insert_new_tab_at(0, []), 0);
+        // Semua tab pin: tab baru jatuh di ujung kanan blok pin.
+        assert_eq!(insert_new_tab_at(0, [true, true]), 2);
+    }
 
     #[test]
     fn pintasan() {

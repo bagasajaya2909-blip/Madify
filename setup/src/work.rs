@@ -15,25 +15,42 @@ const HIDDEN: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 /// Aplikasinya sedang terbuka, jadi berkasnya tidak bisa diganti.
 pub const BUSY: &str = "Tutup Velora dulu, lalu coba lagi";
 
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok().and_then(|p| unsafe {
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as _));
+        let pb = PathBuf::from(s);
+        pb.is_absolute().then_some(pb)
+    })
+}
+
 fn env(name: &str) -> PathBuf {
-    std::env::var_os(name).unwrap_or_default().into()
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| match name {
+            "LOCALAPPDATA" => known_folder(&FOLDERID_LocalAppData),
+            "APPDATA" => known_folder(&FOLDERID_RoamingAppData),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 pub fn home() -> PathBuf {
-    env("LOCALAPPDATA").join("Programs").join("Velora")
+    let base = env("LOCALAPPDATA");
+    if base.is_absolute() { base.join("Programs").join("Velora") } else { PathBuf::new() }
 }
 pub fn data() -> PathBuf {
-    env("LOCALAPPDATA").join("Velora")
+    let base = env("LOCALAPPDATA");
+    if base.is_absolute() { base.join("Velora") } else { PathBuf::new() }
 }
-fn links() -> [PathBuf; 2] {
-    let desk = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
-        .ok()
-        .map(|p| unsafe {
-            let s = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as _));
-            PathBuf::from(s)
-        })
-        .unwrap_or_default();
-    [desk.join("Velora Browser.lnk"), env("APPDATA").join("Microsoft\\Windows\\Start Menu\\Programs\\Velora Browser.lnk")]
+fn links() -> [Option<PathBuf>; 2] {
+    let desk = known_folder(&FOLDERID_Desktop).map(|d| d.join("Velora Browser.lnk"));
+    let start = {
+        let base = env("APPDATA");
+        base.is_absolute().then(|| base.join("Microsoft\\Windows\\Start Menu\\Programs\\Velora Browser.lnk"))
+    };
+    [desk, start]
 }
 
 /// WebView2 Runtime terpasang untuk semua pengguna atau pengguna ini.
@@ -67,31 +84,39 @@ pub fn has_media_tools() -> (bool, bool) {
     (has_tool("yt-dlp.exe"), has_tool("ffmpeg.exe"))
 }
 
-/// Pure-Rust SHA-256 (FIPS 180-4) untuk installer yang tidak mengaktifkan fitur kriptografi Win32.
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+/// Streaming pure-Rust SHA-256 (FIPS 180-4) agar verifikasi berkas besar (mis. FFmpeg ~90 MB) hanya memakai buffer 64 KB.
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    let mut w = [0u32; 64];
-    for chunk in msg.as_chunks::<64>().0 {
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
         }
@@ -100,7 +125,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -117,18 +142,70 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        h = [
-            h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d),
-            h[4].wrapping_add(e), h[5].wrapping_add(f), h[6].wrapping_add(g), h[7].wrapping_add(hh),
-        ];
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
     }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
-    out
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
 }
 
+#[cfg(test)]
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(data);
+    s.finalize()
+}
+
+#[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     sha256(data).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -168,11 +245,21 @@ fn parse_single_sha256(text: &str) -> Option<String> {
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    use std::io::Read;
     if !is_sha256_hex(expected_hex) {
         return false;
     }
-    let Ok(bytes) = std::fs::read(path) else { return false };
-    let got = sha256_hex(&bytes);
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     ct_eq_ascii_ci(&got, expected_hex)
 }
 
@@ -184,33 +271,105 @@ fn system32_exe(name: &str) -> PathBuf {
     root.join("System32").join(name)
 }
 
+fn tar_entry_info(line: &str) -> Option<(u64, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut skip_cols = 8;
+    let mut iter = trimmed.split_whitespace();
+    let _mode = iter.next()?;
+    let col1 = iter.next()?;
+    let col2 = iter.next()?;
+    let col3 = iter.next()?;
+    let col4 = iter.next();
+    let size = if col1.contains('/') && col3.contains('-') && col3.len() == 10 {
+        skip_cols = 5;
+        col2.parse::<u64>().unwrap_or(0)
+    } else {
+        col4.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    };
+    let mut idx = 0usize;
+    let mut in_ws = false;
+    let mut seen = 0usize;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            in_ws = true;
+        } else if in_ws {
+            seen += 1;
+            in_ws = false;
+            if seen == skip_cols {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if seen < skip_cols {
+        return None;
+    }
+    Some((size, &trimmed[idx..]))
+}
+
 fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 5_000;
+    const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+    let mut count = 0usize;
+    let mut total = 0u64;
     for raw_line in listing.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start();
         if line.is_empty() {
             continue;
         }
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err("Arsip memiliki terlalu banyak entri".into());
+        }
         let first = line.chars().next().unwrap_or(' ');
-        if matches!(first, 'l' | 'h') {
+        if matches!(first, 'l' | 'h' | 'L' | 'H') {
             return Err("Arsip mengandung symlink/hardlink".into());
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let rest_start = if parts.len() >= 9 {
-            8
-        } else if parts.len() >= 6 {
-            5
-        } else {
+        let Some((sz, entry_path)) = tar_entry_info(line) else {
             return Err("Format entri arsip tidak dikenali".into());
         };
-        for tok in &parts[rest_start..] {
-            if tok.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err("Arsip mengandung path traversal (..)".into());
+        total = total.saturating_add(sz);
+        if total > MAX_UNPACKED_BYTES {
+            return Err("Ukuran ekstraksi arsip melebihi batas".into());
+        }
+        if entry_path.is_empty()
+            || entry_path.starts_with('/')
+            || entry_path.starts_with('\\')
+            || entry_path.contains(':')
+            || entry_path.contains('\0')
+        {
+            return Err("Arsip mengandung path absolut atau tidak aman".into());
+        }
+        if entry_path.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err("Arsip mengandung path traversal (..)".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_no_reparse_points(dir: &Path, depth: u32) -> Result<(), String> {
+    if depth > 32 {
+        return Err("Struktur folder arsip terlalu dalam".into());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("Arsip mengandung symlink".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                return Err("Arsip mengandung reparse point".into());
             }
-            let tb = tok.as_bytes();
-            let has_drive = tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':';
-            if tok.starts_with('/') || tok.starts_with('\\') || has_drive {
-                return Err("Arsip mengandung path absolut".into());
-            }
+        }
+        if meta.is_dir() {
+            check_no_reparse_points(&path, depth + 1)?;
         }
     }
     Ok(())
@@ -237,12 +396,28 @@ fn extract_ffmpeg_zip(zip: &Path, ext_dir: &Path) -> Result<(), String> {
     if !status.success() {
         return Err(format!("Ekstraksi ffmpeg gagal ({status})"));
     }
+    check_no_reparse_points(ext_dir, 0)?;
     Ok(())
 }
 
 fn curl_download(url: &str, out: &Path, timeout: &str) -> bool {
     Command::new(system32_exe("curl.exe"))
-        .args(["-fsSL", "--connect-timeout", timeout, "-o", &out.to_string_lossy(), url])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            timeout,
+            "--max-time",
+            "180",
+            "--max-filesize",
+            "209715200",
+            "-o",
+            &out.to_string_lossy(),
+            url,
+        ])
         .creation_flags(HIDDEN)
         .status()
         .is_ok_and(|s| s.success())
@@ -280,20 +455,22 @@ pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) 
     if !ff_ok {
         status("Memasang FFmpeg…");
         step(0.88);
-        // 1. Coba WinGet (cepat, resmi, tanpa admin).
-        let wg_ok = Command::new("winget.exe")
-            .args([
-                "install",
-                "--id",
-                "Gyan.FFmpeg.Essentials",
-                "-e",
-                "--accept-source-agreements",
-                "--accept-package-agreements",
-                "--silent",
-            ])
-            .creation_flags(HIDDEN)
-            .status()
-            .is_ok_and(|s| s.success());
+        // 1. Coba WinGet resmi di WindowsApps (path penuh, hindari binary hijacking dari Downloads).
+        let winget_exe = env("LOCALAPPDATA").join("Microsoft\\WindowsApps\\winget.exe");
+        let wg_ok = winget_exe.is_file()
+            && Command::new(&winget_exe)
+                .args([
+                    "install",
+                    "--id",
+                    "Gyan.FFmpeg.Essentials",
+                    "-e",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                    "--silent",
+                ])
+                .creation_flags(HIDDEN)
+                .status()
+                .is_ok_and(|s| s.success());
         if wg_ok && has_tool("ffmpeg.exe") {
             ff_ok = true;
         } else {
@@ -327,10 +504,21 @@ pub fn install_media_tools(status: &impl Fn(&'static str), step: &impl Fn(f32)) 
 fn find_ffmpeg_in(root: &Path) -> Option<PathBuf> {
     for entry in std::fs::read_dir(root).ok()?.flatten() {
         let p = entry.path();
-        if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe")) {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x0400 != 0 {
+                continue;
+            }
+        }
+        if meta.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe")) {
             return Some(p);
         }
-        if p.is_dir() {
+        if meta.is_dir() {
             if let Some(found) = find_ffmpeg_in(&p) {
                 return Some(found);
             }
@@ -405,7 +593,7 @@ fn put(exe: &Path) -> Result<(), String> {
 /// Daftarkan Velora sebagai kandidat Web Browser di Windows Default Apps (HKCU, tanpa hak admin).
 fn register_browser(exe: &Path) {
     let exe = exe.display();
-    let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" \"%1\""));
+    let (icon, open) = (format!("\"{exe}\",0"), format!("\"{exe}\" -- \"%1\""));
     let prog = "Software\\Classes\\VeloraHTML";
     let client = "Software\\Clients\\StartMenuInternet\\Velora";
     let caps = format!("{client}\\Capabilities");
@@ -434,8 +622,20 @@ fn register_browser(exe: &Path) {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, status: impl Fn(&'static str), step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
+    if !dir.is_absolute() {
+        return Err("Folder LOCALAPPDATA tidak ditemukan".into());
+    }
     let exe = dir.join("Velora.exe");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !free(&exe, Duration::from_millis(1500)) {
@@ -450,10 +650,10 @@ pub fn install(desktop: bool, start: bool, media_tools: bool, lang: usize, statu
         std::fs::copy(&me, &un).map_err(|e| e.to_string())?;
     }
     step(0.55);
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    for (at, on) in links().iter().zip([desktop, start]) {
-        if on {
-            link(at, &exe).map_err(|e| e.to_string())?;
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    for (at, on) in links().into_iter().zip([desktop, start]) {
+        if let (Some(at), true) = (at, on) {
+            link(&at, &exe).map_err(|e| e.to_string())?;
         }
     }
     step(0.65);
@@ -517,6 +717,9 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
 /// Hanya berkas milik Velora yang dihapus; folder pemasangan dibuang bila sudah kosong.
 pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String> {
     let dir = home();
+    if !dir.is_absolute() {
+        return Err("Folder LOCALAPPDATA tidak ditemukan".into());
+    }
     let exe = dir.join("Velora.exe");
     if !free(&exe, Duration::from_millis(1500)) {
         return Err(BUSY.into());
@@ -532,16 +735,15 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
         // Mode diam-diam berjalan langsung dari sini. Exe yang berjalan tidak bisa dihapus, tapi bisa dipindah.
         let name = format!("velora-uninstall-{}.exe", std::process::id());
         let aside = std::env::temp_dir().join(&name);
-        let moved = match std::fs::rename(&un, &aside) {
-            Ok(()) => aside,
+        match std::fs::rename(&un, &aside) {
+            Ok(()) => delete_later(&aside, None),
             Err(_) => {
                 // Fallback lintas-volume saat %TEMP% berada di drive berbeda dari folder instalasi.
                 let same_dir = dir.join(&name);
                 std::fs::rename(&un, &same_dir).map_err(|e| e.to_string())?;
-                same_dir
+                delete_later(&same_dir, Some(&dir));
             }
-        };
-        delete_later(&moved);
+        }
     } else {
         // Uninstall.exe yang asli baru saja menutup diri; beri waktu sebentar.
         free(&un, Duration::from_secs(5));
@@ -549,7 +751,7 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
     }
     let _ = std::fs::remove_dir(&dir);
     step(0.5);
-    for l in links() {
+    for l in links().into_iter().flatten() {
         gone(&l)?;
     }
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, KEY) };
@@ -560,8 +762,9 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), w!("Velora"));
     }
     step(0.7);
-    if with_data && data().exists() {
-        std::fs::remove_dir_all(data()).map_err(|e| e.to_string())?;
+    let ddir = data();
+    if with_data && ddir.is_absolute() && ddir.exists() {
+        std::fs::remove_dir_all(ddir).map_err(|e| e.to_string())?;
     }
     step(1.0);
     Ok(dir)
@@ -570,7 +773,8 @@ pub fn uninstall(with_data: bool, step: impl Fn(f32)) -> Result<PathBuf, String>
 /// Exe tidak bisa menghapus dirinya sendiri, jadi pencopotan berjalan dari salinan di folder sementara.
 pub fn move_to_temp() -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
-    if me.parent() != Some(home().as_path()) {
+    let h = home();
+    if !h.is_absolute() || me.parent() != Some(h.as_path()) {
         return false;
     }
     let copy = std::env::temp_dir().join(format!("velora-uninstall-{}.exe", std::process::id()));
@@ -584,15 +788,19 @@ fn is_uninstall_temp_name(exe: &Path) -> bool {
     })
 }
 
-fn delete_later(exe: &Path) {
+fn delete_later(exe: &Path, remove_dir: Option<&Path>) {
     if !is_uninstall_temp_name(exe) {
         return;
     }
-    let _ = Command::new(system32_exe("cmd.exe"))
-        .env("VELORA_DEL", exe)
-        .raw_arg("/v:on /c \"ping -n 3 127.0.0.1 >nul & del \"!VELORA_DEL!\"\"")
-        .creation_flags(HIDDEN)
-        .spawn();
+    let mut cmd = Command::new(system32_exe("cmd.exe"));
+    cmd.env("VELORA_DEL", exe);
+    if let Some(d) = remove_dir {
+        cmd.env("VELORA_DIR", d);
+        cmd.raw_arg("/c \"ping -n 3 127.0.0.1 >nul & del /f /q \"%VELORA_DEL%\" & rd \"%VELORA_DIR%\" 2>nul\"");
+    } else {
+        cmd.raw_arg("/c \"ping -n 3 127.0.0.1 >nul & del /f /q \"%VELORA_DEL%\"\"");
+    }
+    let _ = cmd.creation_flags(HIDDEN).spawn();
 }
 
 /// Hapus salinan sementara sesaat setelah jendela ditutup.
@@ -600,7 +808,7 @@ pub fn forget_self() {
     if let Ok(me) = std::env::current_exe() {
         let ours = me.file_name().is_some_and(|n| n.to_string_lossy().starts_with("velora-uninstall-"));
         if ours && me.parent() == Some(std::env::temp_dir().as_path()) {
-            delete_later(&me);
+            delete_later(&me, None);
         }
     }
 }
@@ -690,6 +898,12 @@ drwxrwxr-x  0 0      0           0 Jan  1  2026 ffmpeg-7.0/
         assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 \\Windows\\System32\\evil.dll\n").is_err());
         assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 C:\\Temp\\evil.exe\n").is_err());
         assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 C:/Temp/evil.exe\n").is_err());
+
+        // Tolak path traversal pada GNU tar dengan nama mengandung banyak spasi (regression test)
+        assert!(validate_tar_listing("-rw-r--r-- root/root 10 2026-01-01 12:00 ../evil a b c\n").is_err());
+        // Tolak NTFS ADS (:) dan link uppercase (L/H)
+        assert!(validate_tar_listing("-rw-rw-r--  0 0 0 10 Jan  1  2026 normal.txt:ads\n").is_err());
+        assert!(validate_tar_listing("Lrwxrwxrwx  0 0 0 0 Jan  1  2026 bad\n").is_err());
 
         // Tolak format tidak dikenali
         assert!(validate_tar_listing("garbage\n").is_err());

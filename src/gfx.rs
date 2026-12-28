@@ -383,6 +383,20 @@ fn encode_utf16_fit(s: &str, buf: &mut [u16]) -> Option<usize> {
     Some(n)
 }
 
+/// Encode `s` ke UTF-16 hingga maksimal `max_units` code units tanpa membelah surrogate pair.
+fn encode_utf16_trunc(s: &str, max_units: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(s.len().min(max_units));
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if out.len() + len > max_units {
+            break;
+        }
+        let mut tmp = [0u16; 2];
+        out.extend_from_slice(ch.encode_utf16(&mut tmp));
+    }
+    out
+}
+
 impl Canvas {
     pub fn text(&self, s: &str, r: &RECT, font: &Font, rgb: u32, align: DRAW_TEXT_FORMAT) {
         if s.is_empty() {
@@ -409,7 +423,7 @@ impl Canvas {
 
     /// Teks beberapa baris.
     pub fn para(&self, s: &str, r: &RECT, font: &Font, rgb: u32) {
-        let mut buf: Vec<u16> = s.encode_utf16().take(1000).collect();
+        let mut buf = encode_utf16_trunc(s, 1000);
         let mut r = *r;
         unsafe {
             let old = SelectObject(self.dc, font.0.into());
@@ -421,7 +435,7 @@ impl Canvas {
     }
 
     pub fn para_height(&self, s: &str, w: i32, font: &Font) -> i32 {
-        let mut buf: Vec<u16> = s.encode_utf16().take(1000).collect();
+        let mut buf = encode_utf16_trunc(s, 1000);
         let mut r = rect(0, 0, w, 0);
         unsafe {
             let old = SelectObject(self.dc, font.0.into());
@@ -456,7 +470,9 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe { GdipDeleteGraphics(self.g) };
+        if !self.g.is_null() {
+            unsafe { GdipDeleteGraphics(self.g) };
+        }
     }
 }
 
@@ -484,9 +500,9 @@ mod tests {
         assert_eq!(&buf[..256], expected.as_slice());
 
         // 128 emoji (256 UTF-16 code units) -> muat; 129 emoji (258) -> None.
-        let emojis_128: String = std::iter::repeat('\u{1F525}').take(128).collect();
+        let emojis_128 = "\u{1F525}".repeat(128);
         assert_eq!(encode_utf16_fit(&emojis_128, &mut buf), Some(256));
-        let emojis_129: String = std::iter::repeat('\u{1F525}').take(129).collect();
+        let emojis_129 = "\u{1F525}".repeat(129);
         assert_eq!(encode_utf16_fit(&emojis_129, &mut buf), None);
     }
 }

@@ -181,7 +181,7 @@ impl App {
     }
 
     pub(super) fn moving(&self) -> bool {
-        !self.minimized && (self.easing() || self.intro.is_some() || self.tabs.iter().any(|t| t.loading))
+        !self.minimized && (self.easing() || (!self.bar_hidden() && self.tabs.iter().any(|t| t.loading)))
     }
     /// Ada tombol atau sakelar yang sedang berubah.
     pub(super) fn easing(&self) -> bool {
@@ -1631,50 +1631,51 @@ impl App {
                 self.toggle_row(&c, row(y), "\u{E81C}", "Bersihkan riwayat lama (> 30 hari)", "Hapus otomatis riwayat kunjungan yang lebih lama dari 30 hari", 16);
                 y += rh + gap;
                 {
-                    let list = self.custom_block.clone();
-                    let ch = s(58) + list.len() as i32 * s(36) + if list.is_empty() { s(26) } else { s(8) };
+                    let len = self.custom_block.len();
+                    let ch = s(58) + len as i32 * s(36) + if len == 0 { s(26) } else { s(8) };
                     let card = rect(x, y, w, ch);
                     self.card(&c, &card, 0.0);
                     c.text(tr("Filter blokir kustom"), &rect(x + s(18), y + s(14), w - s(160), s(26)), &self.fonts.bold, k.text, LEFT);
                     let bw = c.text_width(tr("Tambah domain"), &self.fonts.semi) + s(48);
                     self.pill(&c, rect(x + w - s(16) - bw, y + s(11), bw, s(32)), "\u{E710}", "Tambah domain", Hit::AddCustomBlock, false);
-                    if list.is_empty() {
+                    if len == 0 {
                         c.text(tr("Belum ada domain kustom. Tambahkan domain iklan/pengganggu sendiri."), &rect(x + s(18), y + s(46), w - s(36), s(24)), &self.fonts.small, k.dim, LEFT);
                     } else {
-                        for (ci, dom) in list.iter().enumerate() {
+                        for ci in 0..len {
                             let ry = y + s(52) + ci as i32 * s(36);
-                            c.text(dom, &rect(x + s(18), ry, w - s(76), s(30)), &self.fonts.ui, k.text, LEFT);
+                            c.text(&self.custom_block[ci], &rect(x + s(18), ry, w - s(76), s(30)), &self.fonts.ui, k.text, LEFT);
                             self.button(&c, rect(x + w - s(46), ry, s(30), s(30)), "\u{E711}", Hit::CustomBlockDel(ci), true, Some(k.dim));
                         }
                     }
                     y = card.bottom + gap;
                 }
                 if !self.allowlist.is_empty() {
-                    let hosts = self.allowlist.clone();
-                    let ch = s(48) + hosts.len() as i32 * s(36);
+                    let len = self.allowlist.len();
+                    let ch = s(48) + len as i32 * s(36);
                     let card = rect(x, y, w, ch);
                     self.card(&c, &card, 0.0);
                     c.text(tr("Situs dikecualikan"), &rect(x + s(18), y + s(12), w - s(36), s(24)), &self.fonts.bold, k.text, LEFT);
-                    for (ai, host) in hosts.iter().enumerate() {
+                    for ai in 0..len {
                         let ry = y + s(42) + ai as i32 * s(36);
-                        c.text(host, &rect(x + s(18), ry, w - s(76), s(30)), &self.fonts.ui, k.text, LEFT);
+                        c.text(&self.allowlist[ai], &rect(x + s(18), ry, w - s(76), s(30)), &self.fonts.ui, k.text, LEFT);
                         self.button(&c, rect(x + w - s(46), ry, s(30), s(30)), "\u{E711}", Hit::AllowDel(ai), true, Some(k.dim));
                     }
                     y = card.bottom + gap;
                 }
                 if !self.perms.is_empty() {
-                    let perms = self.perms.clone();
-                    let ch = s(48) + perms.len() as i32 * s(36);
+                    let len = self.perms.len();
+                    let ch = s(48) + len as i32 * s(36);
                     let card = rect(x, y, w, ch);
                     self.card(&c, &card, 0.0);
                     c.text(tr("Izin situs tersimpan"), &rect(x + s(18), y + s(12), w - s(36), s(24)), &self.fonts.bold, k.text, LEFT);
-                    for (pi, perm) in perms.iter().enumerate() {
+                    for pi in 0..len {
                         let ry = y + s(42) + pi as i32 * s(36);
-                        let lbl = format!("{}  ·  {}", perm.host, tr(engine::perm_label(&perm.kind)));
-                        let state = tr(if perm.allow { "Diizinkan" } else { "Ditolak" });
+                        let allow = self.perms[pi].allow;
+                        let lbl = format!("{}  ·  {}", self.perms[pi].host, tr(engine::perm_label(&self.perms[pi].kind)));
+                        let state = tr(if allow { "Diizinkan" } else { "Ditolak" });
                         let sw = c.text_width(state, &self.fonts.small) + s(18);
                         c.text(&lbl, &rect(x + s(18), ry, w - s(76) - sw, s(30)), &self.fonts.ui, k.text, LEFT);
-                        c.text(state, &rect(x + w - s(54) - sw, ry, sw, s(30)), &self.fonts.small, if perm.allow { self.ac() } else { k.dim }, RIGHT);
+                        c.text(state, &rect(x + w - s(54) - sw, ry, sw, s(30)), &self.fonts.small, if allow { self.ac() } else { k.dim }, RIGHT);
                         self.button(&c, rect(x + w - s(46), ry, s(30), s(30)), "\u{E711}", Hit::PermDel(pi), true, Some(k.dim));
                     }
                     y = card.bottom + gap;
@@ -1834,11 +1835,13 @@ impl App {
         c.text(text, &rect(r.left + s(16), r.top + s(94), r.right - r.left - s(32), s(32)), &self.fonts.bold, self.col().dim, CENTER);
     }
 
-    /// Gambar kecil semua tema, dibuat ulang bila ukurannya berubah.
-    pub(super) fn make_thumbs(&mut self, dc: HDC, w: i32, h: i32) {
-        if self.thumbs.first().is_none_or(|t| t.w != w || t.h != h) {
+    /// Gambar kecil semua tema, dirender sekali di ukuran ringkas tetap (240x135) agar resize jendela tidak macet.
+    pub(super) fn make_thumbs(&mut self, dc: HDC, _w: i32, _h: i32) {
+        if self.thumbs.len() != scene::NAMES.len() {
+            const TW: i32 = 240;
+            const TH: i32 = 135;
             self.thumbs = (0..scene::NAMES.len())
-                .map(|i| Surface::from_pixels(dc, &scene::render(i, 0.5, 3, w as usize, h as usize), w, h))
+                .map(|i| Surface::from_pixels(dc, &scene::render(i, 0.5, 3, TW as usize, TH as usize), TW, TH))
                 .collect();
         }
     }
@@ -1860,10 +1863,10 @@ impl App {
             c.text("\u{E710}", &r, &self.fonts.big, lerp(k.dim, ac, g), CENTER);
         } else if last {
             if let Some((_, t)) = &self.own_thumb {
-                t.copy_to(buf.dc, r.left, r.top);
+                t.stretch_to(buf.dc, r.left, r.top, r.right - r.left, r.bottom - r.top);
             }
         } else {
-            self.thumbs[i].copy_to(buf.dc, r.left, r.top);
+            self.thumbs[i].stretch_to(buf.dc, r.left, r.top, r.right - r.left, r.bottom - r.top);
         }
         c.corners(&r, s(14), op(bg));
         if on {
@@ -2156,8 +2159,13 @@ impl App {
                 0 => {
                     self.set.adblock = !self.set.adblock;
                     engine::ADBLOCK.set(self.set.adblock);
-                    for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
-                        v.set_adblock(self.set.adblock);
+                    for t in &self.tabs {
+                        if let Some(v) = &t.view {
+                            let is_ext = t.url.starts_with("chrome-extension://");
+                            let host = host_of(&t.url);
+                            let on = self.set.adblock && !is_ext && !store::is_allowed(host, &self.allowlist);
+                            v.set_adblock(on);
+                        }
                     }
                 }
                 1 => self.set.bookmark_bar = !self.set.bookmark_bar,
@@ -2272,6 +2280,7 @@ impl App {
         let mut cursor_y = y1;
         let mut prev_bucket: Option<&'static str> = None;
         let mut extra_h = 0i32;
+        let (now_s, secs_today) = if page == Page::History { history_time_anchor() } else { (0, 0) };
         let start_i = if page == Page::History { 0 } else { ((area.top - y1) / rh).max(0) as usize };
         if start_i > 0 {
             cursor_y = y1 + start_i as i32 * rh;
@@ -2280,7 +2289,7 @@ impl App {
             if page == Page::History {
                 let real = self.list_index(i).unwrap_or(i);
                 if let Some(v) = self.history.get(self.history.len().saturating_sub(1 + real)) {
-                    let b = history_bucket(v.time);
+                    let b = history_bucket_at(v.time, now_s, secs_today);
                     if prev_bucket != Some(b) {
                         prev_bucket = Some(b);
                         let hh = s(32);
@@ -3519,6 +3528,11 @@ impl App {
     }
 
     fn show_pop(&mut self, pop: Pop, p: POINT) {
+        // Tutup popup/dialog sebelumnya lebih dulu agar kontrol EDIT & pending_perm tidak bocor.
+        if self.pop.is_some() {
+            self.close_pop();
+            self.pop_closed = None;
+        }
         let (w, h) = (pop.w, pop.h);
         // Dialog dengan kotak EDIT jangan ditangkap tetikusnya, supaya kotaknya bisa diklik.
         let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::WsEdit { .. } | Kind::AddDl { .. } | Kind::AddBlock { .. } | Kind::VpnProxy { .. } | Kind::Palette { .. });
