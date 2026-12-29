@@ -614,6 +614,16 @@ pub(crate) fn chromium_args(ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy
     )
 }
 
+fn cdp_port() -> Option<u16> {
+    let from_cli = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--cdp-port=")
+            .or_else(|| arg.strip_prefix("--remote-debugging-port="))
+            .map(str::to_owned)
+    });
+    let raw = from_cli.or_else(|| std::env::var("VELORA_CDP_PORT").ok())?;
+    raw.trim().parse::<u16>().ok().filter(|&p| p >= 1024)
+}
+
 pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mode: u8, proxy_port: u16) -> Res<()> {
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
@@ -625,7 +635,7 @@ pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mo
         // - Batas proses renderer opsional & mode GPU adaptif / nonaktif
         // - V8 --optimize-for-size agar heap JS lebih ramping & GC lebih aktif
         // - Matikan BFCache, Prerender2, SpareRenderer, dan layanan latar Edge yang tidak dipakai Madify
-        let args = {
+        let mut args = {
             #[cfg(debug_assertions)]
             {
                 std::env::var("VELORA_ARGS").unwrap_or_else(|_| chromium_args(ram_cache, proc_limit, gpu_mode, proxy_port))
@@ -635,6 +645,11 @@ pub fn create_env(dir: &Path, dns: &str, ram_cache: bool, proc_limit: u8, gpu_mo
                 chromium_args(ram_cache, proc_limit, gpu_mode, proxy_port)
             }
         };
+        if let Some(port) = cdp_port() {
+            if !args.contains("--remote-debugging-port=") {
+                args.push_str(&format!(" --remote-debugging-port={port} --remote-debugging-address=127.0.0.1"));
+            }
+        }
         opts.set_additional_browser_arguments(args);
         opts.set_language(crate::lang::code().into());
         opts.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
